@@ -1,0 +1,21 @@
+diff --git c/squashfs-tools/endian_compat.h i/squashfs-tools/endian_compat.h
+index 65787e2..d928f83 100644
+--- c/squashfs-tools/endian_compat.h
++++ i/squashfs-tools/endian_compat.h
+@@ -23,7 +23,15 @@
+  *
+  * endian_compat.h
+  */
+-#ifndef linux
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++#define __BYTE_ORDER 1
++#define __BIG_ENDIAN 1
++#else
++#define __BYTE_ORDER 0
++#define __BIG_ENDIAN 1
++#endif
++#elif !defined(linux)
+ #include <sys/types.h>
+ #define __BYTE_ORDER BYTE_ORDER
+ #define __BIG_ENDIAN BIG_ENDIAN

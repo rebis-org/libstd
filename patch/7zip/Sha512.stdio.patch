@@ -1,0 +1,11 @@
+diff --git a/C/Sha512.c b/C/Sha512.c
+--- a/C/Sha512.c
++++ b/C/Sha512.c
+@@ -469,6 +469,7 @@
+ #ifdef Z7_SHA512_USE_LONGJMP
+ #include <signal.h>
+ #include <setjmp.h>
++#include <stdio.h>
+ static jmp_buf g_Sha512_jmp_buf;
+ // static int g_Sha512_Unsupported;
+ 

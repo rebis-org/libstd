@@ -1,0 +1,182 @@
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: Export the provider archives for the caller's release job.
+        type: boolean
+        required: false
+        default: false
+      scope:
+        description: Job set to run.
+        type: string
+        required: false
+        default: ALL
+      docs:
+        description: The change touches documentation only; every job skips.
+        type: boolean
+        required: false
+        default: false
+      full:
+        description: Run every matrix leg with every suite.
+        type: boolean
+        required: false
+        default: true
+      providers:
+        description: Run the distribution provider matrix.
+        type: boolean
+        required: false
+        default: true
+      runtime:
+        description: Run the host runtime matrix.
+        type: boolean
+        required: false
+        default: true
+      targets:
+        description: Run the support-target compile matrix.
+        type: boolean
+        required: false
+        default: true
+      suites:
+        description: Comma-separated oracle suites the change reaches; empty runs every suite.
+        type: string
+        required: false
+        default: ''
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Export the provider archives for the caller's release job.
+        type: boolean
+        default: false
+      full:
+        description: Run every matrix leg with every suite.
+        type: boolean
+        default: true
+      providers:
+        description: Run the distribution provider matrix.
+        type: boolean
+        default: true
+      runtime:
+        description: Run the host runtime matrix.
+        type: boolean
+        default: true
+      targets:
+        description: Run the support-target compile matrix.
+        type: boolean
+        default: true
+      suites:
+        description: Comma-separated oracle suites (empty runs every suite).
+        type: string
+        default: ''
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    if: ${{ !inputs.docs }}
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+      - id: plan
+        name: Build the leg matrix
+        env:
+          FULL: ${{ inputs.full }}
+          PROVIDERS: ${{ inputs.providers }}
+          RUNTIME: ${{ inputs.runtime }}
+          TARGETS: ${{ inputs.targets }}
+          SUITES: ${{ inputs.suites }}
+          RELEASE: ${{ inputs.release }}
+          SCOPE: ${{ inputs.scope }}
+        run: bash .github/scripts/ci.sh plan
+
+  verify:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: ${{ !inputs.docs && needs.plan.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: url.https://github.com/rebis-org/.insteadof
+      GIT_CONFIG_VALUE_0: https://git.savannah.gnu.org/git/
+      GIT_CONFIG_KEY_1: url.https://github.com/rebis-org/.insteadof
+      GIT_CONFIG_VALUE_1: git://git.sv.gnu.org/
+      KIND: ${{ matrix.kind }}
+      IMPL: ${{ matrix.impl }}
+      LEAF: ${{ matrix.leaf }}
+      GRAMMAR: ${{ matrix.grammar }}
+      PORTABLE: ${{ matrix.portable }}
+      DIST_PROVIDER: ${{ matrix.dist_provider }}
+      UBSAN_SHARD: ${{ matrix.ubsan_shard }}
+      SUITE_SET: ${{ matrix.suite_set }}
+      STRICT: ${{ matrix.strict }}
+      SUITES: ${{ inputs.suites }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/prepare
+        with:
+          reclaim-disk: ${{ matrix.reclaim }}
+          cache: ${{ !inputs.release }}
+      - uses: ./.github/actions/host/cache
+        if: ${{ matrix.profile != '' }}
+        with:
+          phase: restore
+          profile: ${{ matrix.profile }}
+          impl: ${{ matrix.impl }}
+          portable: ${{ matrix.portable }}
+          leaf_impl: ${{ matrix.leaf }}
+          grammar_impl: ${{ matrix.grammar }}
+          dist_provider: ${{ matrix.dist_provider }}
+          variant: ${{ matrix.variant }}
+          sanitizer: ${{ matrix.sanitizer }}
+          ubsan_shard: ${{ matrix.ubsan_shard }}
+          canonical: ${{ matrix.canonical }}
+      - name: Provision the system packages
+        if: ${{ matrix.apt != '' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.apt }}
+      - name: Run the verification leg
+        shell: bash
+        run: bash .github/scripts/ci.sh job
+      - uses: ./.github/actions/host/cache
+        if: ${{ matrix.profile != '' }}
+        with:
+          phase: save
+      - name: Export the provider archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ matrix.dist_provider != '' && (inputs.release || inputs.scope == 'publish') }}
+        with:
+          name: dist-${{ matrix.dist_provider }}
+          path: |
+            zig-out/*.zip
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  gate:
+    name: Gate
+    needs: [plan, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the verification matrix
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$NEEDS" | jq -e '
+            to_entries | all(.value.result == "success" or .value.result == "skipped")
+          ' > /dev/null || { echo "verification matrix is not green" >&2; exit 1; }
+          printf '%s' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'

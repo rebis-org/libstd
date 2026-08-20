@@ -1,0 +1,12 @@
+diff --git a/gzguts.h b/gzguts.h
+--- a/gzguts.h
++++ b/gzguts.h
+@@ -31,5 +31,8 @@
+ 
+ #include <stdio.h>
+ #include "zlib.h"
++#if !defined(_WIN32) && !defined(Z_SOLO)
++#  include <unistd.h>
++#endif
+ #ifdef STDC
+ #  include <string.h>

@@ -1,0 +1,44 @@
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+tab_width = 2
+
+[*.{c,h,cpp}]
+indent_style = tab
+indent_size = 8
+tab_width = 8
+max_line_length = 80
+
+[*.zig]
+indent_style = space
+indent_size = 4
+tab_width = 4
+
+[Makefile]
+indent_style = tab
+indent_size = 4
+tab_width = 4
+
+[*.{json}]
+indent_style = space
+indent_size = 2
+tab_width = 2
+max_line_length = off
+
+[*.{yml,toml}]
+indent_style = space
+indent_size = 2
+tab_width = 2
+max_line_length = 100
+
+[*.md]
+trim_trailing_whitespace = false
+max_line_length = off
+
+[*.patch]
+trim_trailing_whitespace = false
+max_line_length = off

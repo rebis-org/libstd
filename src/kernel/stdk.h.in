@@ -1,0 +1,188 @@
+#ifndef STDK_H
+#define STDK_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+#if __cplusplus >= 201703L || defined(_MSC_VER)
+#define STDK_NODISCARD [[nodiscard]]
+#elif defined(__GNUC__) || defined(__clang__)
+#define STDK_NODISCARD __attribute__((warn_unused_result))
+#else
+#define STDK_NODISCARD
+#endif
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define STDK_NODISCARD [[nodiscard]]
+#elif defined(__GNUC__) || defined(__clang__)
+#define STDK_NODISCARD __attribute__((warn_unused_result))
+#else
+#define STDK_NODISCARD
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+@STDK_STATUS@
+#ifdef __cplusplus
+#define STDK_ALIGNAS alignas
+#else
+#define STDK_ALIGNAS _Alignas
+#endif
+typedef struct stdk_id {
+	STDK_ALIGNAS(sizeof(uint64_t)) uint64_t low;
+	STDK_ALIGNAS(sizeof(uint64_t)) uint64_t high;
+} stdk_id;
+typedef struct stdk_node stdk_node;
+typedef struct stdk_call_envelope stdk_call_envelope;
+typedef uint32_t (*stdk_callback)(stdk_call_envelope *call);
+struct stdk_node {
+	uint32_t structure_size;
+	uint32_t flags;
+	stdk_id id;
+	uint64_t value_low;
+	uint64_t value_high;
+	uint8_t *bytes;
+	uint64_t byte_capacity;
+	uint64_t byte_length;
+	stdk_node *child;
+	stdk_node *next;
+	uint64_t reserved[2];
+};
+struct stdk_call_envelope {
+	uint32_t structure_size;
+	uint32_t flags;
+	stdk_id operation;
+	stdk_node *request;
+	stdk_node *response;
+	stdk_node *diagnostic;
+	uint8_t *workspace;
+	uint64_t workspace_capacity;
+	stdk_callback callback;
+	void *callback_context;
+	uint64_t reserved[4];
+};
+@STDK_LAYOUT@
+#ifdef __cplusplus
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define STDK_STATIC_ASSERT(condition, message) static_assert(condition, message)
+#else
+#define STDK_STATIC_ASSERT(condition, message) _Static_assert(condition, message)
+#endif
+@STDK_ASSERT@
+@STDK_CALL@
+
+@STDK_COMPLETION@
+struct stdk_completion {
+	uint32_t structure_size;
+	uint32_t state;
+	uint32_t status;
+	uint32_t reserved;
+};
+struct stdk_submission {
+	stdk_call_envelope *call;
+	struct stdk_completion *completion;
+};
+struct stdk_task {
+	void *context;
+	uint32_t (*invoke)(void *context);
+};
+struct stdk_executor_vtable {
+	uint32_t (*run)(void *ptr, struct stdk_task task);
+};
+struct stdk_executor {
+	void *ptr;
+	const struct stdk_executor_vtable *vtable;
+};
+@STDK_EXECUTION_ASSERT@
+STDK_NODISCARD uint32_t stdk_submit(stdk_call_envelope *call, struct stdk_completion *completion);
+STDK_NODISCARD uint32_t stdk_group(struct stdk_submission *submissions, uint64_t count,
+		    const struct stdk_executor *executor);
+STDK_NODISCARD uint32_t stdk_poll(struct stdk_completion *completion);
+STDK_NODISCARD uint32_t stdk_cancel(struct stdk_completion *completion);
+
+@STDK_PROVIDER@
+STDK_NODISCARD uint64_t stdk_session_storage(const char *component, const char *verb,
+					   uint32_t provider);
+STDK_NODISCARD uint32_t stdk_session_create(const char *component, const char *verb,
+			     void *storage, uint64_t storage_len,
+			     uint32_t provider);
+STDK_NODISCARD uint32_t stdk_session_bounded(const char *component, const char *verb,
+			      void *storage, uint64_t storage_len,
+			      uint64_t max_encoded, uint64_t max_decoded,
+			      uint64_t max_work, uint64_t max_entries,
+			      uint32_t provider);
+STDK_NODISCARD uint32_t stdk_session_step(void *session, const uint8_t *input,
+			   uint64_t input_len, uint8_t *output,
+			   uint64_t output_len, int end_of_input,
+			   uint64_t counts_out[2], int *state_out);
+STDK_NODISCARD uint32_t stdk_session_failure(void *session, uint32_t *status_out,
+			      uint64_t *detail_out);
+// NOLINTNEXTLINE(modernize-redundant-void-arg)
+STDK_NODISCARD const char *stdk_session_catalog(void);
+STDK_NODISCARD uint32_t stdk_session_destroy(void *session);
+
+@STDK_FOREIGN@
+struct stdk_foreign_version_info {
+	uint32_t structure_size;
+	uint32_t abi_version;
+	uint32_t descriptor_version;
+	uint32_t provider_mask;
+	uint32_t library_count;
+	uint32_t reserved;
+};
+STDK_STATIC_ASSERT(sizeof(struct stdk_foreign_version_info) ==
+			   STDK_SIZEOF_FOREIGN_VERSION,
+		   "stdk_foreign_version size mismatch: the ABI fixes 24 bytes");
+struct stdk_foreign_query_request {
+	uint32_t structure_size;
+	uint32_t abi_version;
+	uint32_t provider;
+	uint32_t library;
+	uint32_t kind;
+	uint32_t reserved;
+	uint8_t *output;
+	uint64_t output_capacity;
+	uint64_t *output_length;
+	uint64_t *output_required;
+	uint8_t *diagnostic;
+	uint64_t diagnostic_capacity;
+	uint64_t *diagnostic_length;
+	uint64_t reserved_tail;
+};
+STDK_STATIC_ASSERT(sizeof(struct stdk_foreign_query_request) ==
+			   STDK_SIZEOF_FOREIGN_QUERY,
+		   "stdk_foreign_query size mismatch: the ABI fixes 88 bytes");
+typedef uint32_t (*stdk_foreign_callback)(
+	void *context, uint64_t token, const uint8_t *arguments,
+	uint64_t arguments_length, uint8_t *result, uint64_t result_capacity,
+	uint64_t *result_length, uint8_t *diagnostic,
+	uint64_t diagnostic_capacity, uint64_t *diagnostic_length);
+struct stdk_foreign_call_request {
+	uint32_t structure_size;
+	uint32_t abi_version;
+	uint32_t provider;
+	uint32_t library;
+	uint32_t function;
+	uint32_t flags;
+	const uint8_t *arguments;
+	uint64_t arguments_length;
+	uint8_t *output;
+	uint64_t output_capacity;
+	uint64_t *output_length;
+	uint64_t *output_required;
+	uint8_t *diagnostic;
+	uint64_t diagnostic_capacity;
+	uint64_t *diagnostic_length;
+	uint8_t *workspace;
+	uint64_t workspace_capacity;
+	stdk_foreign_callback callback;
+	void *callback_context;
+};
+STDK_STATIC_ASSERT(sizeof(struct stdk_foreign_call_request) ==
+			   STDK_SIZEOF_FOREIGN_CALL,
+		   "stdk_foreign_call size mismatch: the ABI fixes 128 bytes");
+STDK_NODISCARD uint32_t stdk_foreign_version(struct stdk_foreign_version_info *version_out);
+STDK_NODISCARD uint32_t stdk_foreign_query(const struct stdk_foreign_query_request *query);
+STDK_NODISCARD uint32_t stdk_foreign_call(struct stdk_foreign_call_request *call);
+#ifdef __cplusplus
+}
+#endif
+#endif

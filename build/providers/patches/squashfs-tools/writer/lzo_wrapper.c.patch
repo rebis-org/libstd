@@ -1,0 +1,82 @@
+diff --git i/squashfs-tools/lzo_wrapper.c w/squashfs-tools/lzo_wrapper.c
+index 8be0107..7213ea6 100644
+--- i/squashfs-tools/lzo_wrapper.c
++++ w/squashfs-tools/lzo_wrapper.c
+@@ -30,7 +30,9 @@
+ #include "squashfs_fs.h"
+ #include "lzo_wrapper.h"
+ #include "compressor.h"
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ #include "print_pager.h"
++#endif
+ #include "alloc.h"
+ 
+ static struct lzo_algorithm lzo[] = {
+@@ -319,12 +321,41 @@ static int squashfs_lzo_init(void **strm, int block_size, int datablock)
+ {
+ 	struct lzo_stream *stream;
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++	(void) datablock;
++	stream = malloc(sizeof(struct lzo_stream));
++	if (stream == NULL)
++		return -1;
++	stream->workspace = malloc(lzo[algorithm].size);
++	stream->buffer = malloc(LZO_MAX_EXPANSION(block_size));
++	if (stream->workspace == NULL || stream->buffer == NULL) {
++		free(stream->workspace);
++		free(stream->buffer);
++		free(stream);
++		return -1;
++	}
++#else
+ 	stream = *strm = MALLOC(sizeof(struct lzo_stream));
+ 	stream->workspace = MALLOC(lzo[algorithm].size);
+ 	stream->buffer = MALLOC(LZO_MAX_EXPANSION(block_size));
++#endif
++	*strm = stream;
+ 	return 0;
+ }
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++void lzo_teardown(void *state)
++{
++	struct lzo_stream *stream = state;
++
++	if (stream == NULL)
++		return;
++	free(stream->workspace);
++	free(stream->buffer);
++	free(stream);
++}
++#endif
++
+ 
+ static int lzo_compress(void *strm, void *dest, void *src,  int size,
+ 	int block_size, int *error)
+@@ -380,6 +415,7 @@ static int lzo_uncompress(void *dest, void *src, int size, int outsize,
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ static void lzo_usage(FILE *stream, int cols)
+ {
+ 	int i;
+@@ -397,6 +433,7 @@ static void lzo_usage(FILE *stream, int cols)
+ 		"9 (default %d).  Only applies to lzo1x_999 algorithm\n",
+ 		SQUASHFS_LZO1X_999_COMP_DEFAULT);
+ }
++#endif
+ 
+ 
+ /*
+@@ -432,7 +469,9 @@ struct compressor lzo_comp_ops = {
+ 	.dump_options = lzo_dump_options,
+ 	.extract_options = lzo_extract_options,
+ 	.display_options = lzo_display_options,
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ 	.usage = lzo_usage,
++#endif
+ 	.option_args = option_args,
+ 	.id = LZO_COMPRESSION,
+ 	.name = "lzo",

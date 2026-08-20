@@ -1,0 +1,22 @@
+.{
+    .id = .{ .low = "0x6e6b82f092190701", .high = "0xa7a351053e709701" },
+    .name = "iso",
+    .class = "volume",
+    .verbs = .{ "inspect", "decode_ordinal", "encode_ordinal" },
+    .parameters_profile = "archive",
+    .capabilities = .{ "read", "write", "size", "replay" },
+    .sizing = "metadata_exact",
+    .commit = "irreversible",
+    .limits = .{ .window = 0, .block = 0, .history = 0 },
+    .benchmark = .{
+        .row = "iso",
+        .params = "store",
+        .kind = "iso",
+        .ext = "iso",
+        .archive = true,
+        .ref_params = "store",
+        .tunings = .{
+            .{},
+        },
+    },
+}

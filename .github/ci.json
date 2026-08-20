@@ -1,0 +1,33 @@
+{
+  "apt_packages": "zlib1g-dev libbz2-dev liblzma-dev libzstd-dev liblz4-dev libarchive-dev libzip-dev libssl-dev",
+  "providers": ["onprem", "offprem", "vendor", "mergeable", "system"],
+  "jobs": [
+    {"category": "always", "name": "Descriptors and host layers", "runner": "xcode-27", "profile": "layers", "impl": "onprem", "portable": false, "canonical": true, "reclaim": true, "kind": "layers"},
+    {"category": "always", "name": "Release modes", "runner": "xcode-27", "profile": "modes", "impl": "onprem", "portable": false, "reclaim": true, "kind": "modes"},
+    {"category": "targets", "name": "Support matrix", "runner": "ubuntu-latest", "kind": "targets"},
+    {"category": "suite", "name": "Test matrix (suite-onprem)", "runner": "xcode-27", "profile": "suite", "impl": "onprem", "portable": false, "canonical": true, "variant": "suite-onprem", "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (suite-offprem)", "runner": "xcode-27", "profile": "suite", "impl": "offprem", "portable": false, "variant": "suite-offprem", "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (suite-mergeable)", "runner": "xcode-27", "profile": "suite", "impl": "mergeable", "portable": false, "variant": "suite-mergeable", "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (suite-onprem-portable)", "runner": "xcode-27", "profile": "suite", "impl": "onprem", "portable": true, "variant": "suite-onprem-portable", "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (suite-mergeable-portable)", "runner": "xcode-27", "profile": "suite", "impl": "mergeable", "portable": true, "variant": "suite-mergeable-portable", "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (suite-mergeable-layers)", "runner": "xcode-27", "profile": "suite", "impl": "mergeable", "portable": false, "leaf": "mergeable", "grammar": "mergeable", "variant": "suite-mergeable-layers", "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (suite-vendor)", "runner": "xcode-27", "profile": "suite", "impl": "vendor", "portable": false, "leaf": "vendor", "grammar": "vendor", "variant": "suite-vendor", "suite_set": "provider", "strict": true, "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (suite-system)", "runner": "xcode-27", "profile": "suite", "impl": "system", "portable": false, "leaf": "system", "grammar": "onprem", "variant": "suite-system", "suite_set": "provider", "strict": true, "reclaim": true, "kind": "oracle"},
+    {"category": "suite", "name": "Test matrix (ubsan-archive)", "runner": "xcode-27", "profile": "suite", "impl": "onprem", "portable": false, "sanitizer": "ubsan", "ubsan_shard": "archive", "variant": "ubsan-archive", "reclaim": true, "kind": "ubsan"},
+    {"category": "suite", "name": "Test matrix (ubsan-codecs)", "runner": "xcode-27", "profile": "suite", "impl": "onprem", "portable": false, "sanitizer": "ubsan", "ubsan_shard": "codecs", "variant": "ubsan-codecs", "reclaim": true, "kind": "ubsan"},
+    {"category": "suite", "name": "Test matrix (ubsan-kernel)", "runner": "xcode-27", "profile": "suite", "impl": "onprem", "portable": false, "sanitizer": "ubsan", "ubsan_shard": "kernel", "variant": "ubsan-kernel", "reclaim": true, "kind": "ubsan"},
+    {"category": "suite", "name": "Test matrix (ubsan-vendor-codecs)", "runner": "xcode-27", "profile": "suite", "impl": "vendor", "portable": false, "leaf": "vendor", "grammar": "vendor", "sanitizer": "ubsan", "ubsan_shard": "codecs", "variant": "ubsan-vendor-codecs", "reclaim": true, "kind": "ubsan"},
+    {"category": "runtime", "name": "Provider build (macos-26)", "runner": "macos-26", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (macos-26-intel)", "runner": "macos-26-intel", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (ubuntu-26.04)", "runner": "ubuntu-26.04", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (ubuntu-26.04-arm)", "runner": "ubuntu-26.04-arm", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (windows-2025-vs2026)", "runner": "windows-2025-vs2026", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (windows-11-vs2026-arm)", "runner": "windows-11-vs2026-arm", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (macos-26 vendor)", "runner": "macos-26", "impl": "vendor", "leaf": "vendor", "grammar": "vendor", "variant": "vendor", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (macos-26 system)", "runner": "macos-26", "impl": "system", "leaf": "system", "grammar": "onprem", "variant": "system", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (macos-26 mergeable)", "runner": "macos-26", "impl": "mergeable", "leaf": "mergeable", "grammar": "mergeable", "variant": "mergeable", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (ubuntu-26.04 vendor)", "runner": "ubuntu-26.04", "impl": "vendor", "leaf": "vendor", "grammar": "vendor", "variant": "vendor", "kind": "provider"},
+    {"category": "runtime", "name": "Provider build (ubuntu-26.04 system)", "runner": "ubuntu-26.04", "impl": "system", "leaf": "system", "grammar": "onprem", "variant": "system", "apt": true, "kind": "provider"},
+    {"category": "providers", "name": "Provider (system)", "runner": "ubuntu-26.04", "apt": true, "kind": "system"}
+  ]
+}

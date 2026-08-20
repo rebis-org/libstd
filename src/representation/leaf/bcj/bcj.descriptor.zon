@@ -1,0 +1,14 @@
+.{
+    .id = .{ .low = "0x6e6b82f08d910413", .high = "0xa7a351053d6d4013" },
+    .name = "bcj",
+    .class = "filter",
+    .verbs = .{ "encode", "decode" },
+    .parameters = .{
+        .{ .name = "kind", .family = 10, .ordinal = 2, .representation = "scalar_words" },
+        .{ .name = "start_offset", .family = 10, .ordinal = 3, .representation = "scalar_words" },
+    },
+    .capabilities = .{},
+    .sizing = "unavailable",
+    .commit = "irreversible",
+    .limits = .{ .window = 0, .block = 0, .history = 0 },
+}

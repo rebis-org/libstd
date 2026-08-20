@@ -1,0 +1,24 @@
+const archive = @import("archive.zig");
+const filter = @import("filter.zig");
+
+pub const DecodeBuffers = archive.DecodeBuffers;
+pub const DecodeOptions = archive.DecodeOptions;
+pub const Family = archive.Family;
+pub const RarInfo = archive.RarInfo;
+pub const SplitPart = archive.SplitPart;
+pub const filter_scratch_extra = archive.filter_scratch_extra;
+pub const max_pending = archive.max_pending;
+pub const max_unpacker_bytes = archive.max_unpacker_bytes;
+pub const rar4_name_stage_max = archive.rar4_name_stage_max;
+pub const rar4_signature = archive.rar4_signature;
+pub const rar5_signature = archive.rar5_signature;
+pub const rarDecodeOrdinal = archive.rarDecodeOrdinal;
+pub const rarInspectCount = archive.rarInspectCount;
+pub const rarInspectCountOpts = archive.rarInspectCountOpts;
+pub const rarInspectOrdinalOpts = archive.rarInspectOrdinalOpts;
+pub const rarVolumeCount = archive.rarVolumeCount;
+pub const rarVolumeDecodeOrdinal = archive.rarVolumeDecodeOrdinal;
+pub const rarVolumeInspectOrdinal = archive.rarVolumeInspectOrdinal;
+pub const table_pool_words = archive.table_pool_words;
+pub const unpack29_min_window = archive.unpack29_min_window;
+pub const PendingFilter = filter.Pending;
