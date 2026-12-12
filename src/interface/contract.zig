@@ -1,7 +1,8 @@
-// Verbs name capability only. Type-safe binding to codec code lives in the drivers.
-pub const Id = struct {
-    low: u64,
-    high: u64,
+const std = @import("std");
+
+pub const Id = extern struct {
+    low: u64 align(8),
+    high: u64 align(8),
 };
 
 pub const Class = enum { slice, streaming, grammar, volume, filter, digest };
@@ -62,8 +63,8 @@ pub const SizingMode = enum {
 };
 
 pub const CommitMode = enum {
-    tentative,
-    confirmed,
+    irreversible,
+    revertible,
 };
 
 pub const Parameter = struct {
@@ -93,9 +94,8 @@ pub const Descriptor = struct {
     capabilities: u32 = 0,
     command_mask: u32 = 0,
     sizing: SizingMode = .unavailable,
-    commit: CommitMode = .tentative,
+    commit: CommitMode = .irreversible,
     limits: Limits = .{},
-    // Volume-set support per direction, as command-mask bits. Declared only where the specification defines a split-set shape; dispatch refuses archive_volumes elsewhere.
     volumes: u32 = 0,
     benchmark: ?Benchmark = null,
 };

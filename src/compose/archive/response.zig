@@ -3,7 +3,7 @@ const std = @import("std");
 const crypto = @import("../../common/primitive/crypto.zig");
 const abi = @import("../../kernel/envelope.zig");
 const vocabulary = @import("../../kernel/vocabulary.zig");
-const common = @import("../common.zig");
+const diagnostic = @import("../diagnostic.zig");
 const request = @import("request.zig");
 
 const Call = abi.Call;
@@ -11,7 +11,6 @@ const Id = abi.Id;
 const Node = abi.Node;
 const Exception = vocabulary.Exception;
 
-// A format fills only the fields its own record carries.
 pub const Info = struct {
     size: u64,
     name: ?[]const u8 = null,
@@ -20,7 +19,6 @@ pub const Info = struct {
     typeflag: ?u64 = null,
     link_name: ?[]const u8 = null,
     encrypted: ?bool = null,
-    // Where the archive already holds the entry's bytes.
     ready: ?Span = null,
 
     pub fn from(raw: anytype) Info {
@@ -45,14 +43,11 @@ pub const Info = struct {
 
 pub const Span = struct { offset: u64, len: u64 };
 
-// Only chained children are filled; a short buffer reports capacity.
 pub fn publishInfo(call: *Call, response: *Node, info: Info) Exception!void {
     try fillInfo(call, response.child, info);
     response.byte_length = info.size;
 }
 
-// A manifest group fills the same rows one level down; spare groups
-// stay untouched, short chains answer capacity upstream.
 pub fn publishGroupInfo(call: *Call, group: *Node, info: Info) Exception!void {
     return fillInfo(call, group.child, info);
 }
@@ -81,7 +76,7 @@ fn fillInfo(call: *Call, start: ?*Node, info: Info) Exception!void {
 
 fn writeBytes(call: *Call, node: *Node, text: []const u8) Exception!void {
     if (node.byte_capacity < text.len) {
-        common.writeCapacityDiagnostic(call, text.len, node.byte_capacity);
+        diagnostic.capacity(call, text.len, node.byte_capacity);
         return error.CapacityException;
     }
     const output = node.bytes orelse return error.CallException;
@@ -89,7 +84,6 @@ fn writeBytes(call: *Call, node: *Node, text: []const u8) Exception!void {
     node.byte_length = text.len;
 }
 
-// Fewer chained part nodes than parts is a capacity answer, not truncation.
 pub fn publishVolumeParts(call: *Call, response: *Node, tail: []const []const u8) Exception!void {
     var cursor = response.child;
     var index: usize = 0;
@@ -100,12 +94,11 @@ pub fn publishVolumeParts(call: *Call, response: *Node, tail: []const []const u8
         index += 1;
     }
     if (index < tail.len) {
-        common.writeCapacityDiagnostic(call, tail.len, index);
+        diagnostic.capacity(call, tail.len, index);
         return error.CapacityException;
     }
 }
 
-// A recorded crypto cause names the diagnostic; the status follows it.
 pub fn reportFailure(call: *Call, cause: crypto.FailureCause) void {
     const record: struct { id: Id, status: u32 } = switch (cause) {
         .none => return,
@@ -114,5 +107,5 @@ pub fn reportFailure(call: *Call, cause: crypto.FailureCause) void {
         .password_lifetime => .{ .id = vocabulary.ids.crypto_password_lifetime, .status = abi.Status.resource_limit },
         .unsupported_algorithm => .{ .id = vocabulary.ids.crypto_unsupported_algorithm, .status = abi.Status.unsupported },
     };
-    common.writeDiagnosticScalar(call, record.id, record.status);
+    diagnostic.scalar(call, record.id, record.status);
 }

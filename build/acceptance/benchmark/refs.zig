@@ -90,15 +90,15 @@ pub const BinaryRef = struct {
 
 pub const binary_refs = [_]BinaryRef{
     .{
-        .version = "26.02",
-        .url = "https://github.com/ip7z/7zip/releases/download/26.02/7z2602-mac.tar.xz",
-        .sha256 = "1cf6760579502f87e591ff5c73a005ec50b3e4d6f507e8b038382d563c3175b9",
+        .version = "26.06",
+        .url = "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz",
+        .sha256 = "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd",
         .installs = &.{.{ .member = "7zz", .binary = .sevenzz }},
     },
     .{
-        .version = "7.23",
-        .url = "https://www.rarlab.com/rar/rarmacos-arm-723.tar.gz",
-        .sha256 = "68b393c000758d477fde43c955ff7542f12f76f3f5e87cdda923152fc791bd4d",
+        .version = "7.30b2",
+        .url = "https://www.rarlab.com/rar/rarmacos-arm64-730b2.tar.gz",
+        .sha256 = "947076c3a04181d8684c7118fb079ff9c5b679b67128a9cd8cc733fb06315646",
         .installs = &.{
             .{ .member = "rar/rar", .binary = .rar },
             .{ .member = "rar/unrar", .binary = .unrar },
@@ -146,8 +146,6 @@ fn installOut(b: *std.Build, dep: *std.Build.Step, source: []const u8, name: []c
 }
 
 fn gnu(b: *std.Build, cwd: []const u8, argv: []const []const u8, dummy_dir: std.Build.LazyPath) *std.Build.Step.Run {
-    // The vendor builds probe $MAKEINFO/$TEXI2PDF only for --version.
-    // Absolute single-word paths: gnulib's get_version splits unquoted; recursive makes resolve from subdirs.
     const step = b.addSystemCommand(&.{
         "sh", "-c",
         \\dummy="$(cd "$1" && pwd)"
@@ -220,8 +218,6 @@ fn addBinaryRefs(b: *std.Build, ctx: *const common.Settings) struct { sevenzz: *
 }
 
 fn addSevenZz(b: *std.Build) struct { sevenzz: *std.Build.Step.InstallFile, lzma: *std.Build.Step.InstallFile } {
-    // The vendor/7zip 26.03 source trips clang/LLVM 22's -Weverything -Werror
-    // lifetime-safety suggestions (MyStpCpy intra-TU, IntToString.h cross-TU); CFLAGS_WARN_WALL disables them.
     const make_7zz = make(b, "vendor/7zip/CPP/7zip/Bundles/Alone2", &.{ "make", "-f", "../../cmpl_mac_arm64.mak", "DISABLE_RAR_COMPRESS=1", "CFLAGS_WARN_WALL=-Werror -Wall -Wextra -Wno-lifetime-safety-intra-tu-suggestions -Wno-lifetime-safety-cross-tu-suggestions" });
     const make_lzma = make(b, "vendor/7zip/CPP/7zip/Bundles/LzmaCon", &.{ "make", "-f", "makefile.gcc", "-j4" });
     return .{
@@ -233,8 +229,6 @@ fn addSevenZz(b: *std.Build) struct { sevenzz: *std.Build.Step.InstallFile, lzma
 fn addMakePair(b: *std.Build, cwd: []const u8, cmd_arg: []const u8, cmd_src: []const u8, cmd_name: []const u8, lib_arg: []const u8, lib_src: []const u8, lib_name: []const u8) MakePair {
     const make_cmd = make(b, cwd, &.{ "make", cmd_arg });
     const make_lib = make(b, cwd, &.{ "make", lib_arg });
-    // Both targets write one source tree, so they run in order: two parallel
-    // makes collided on the same object directory.
     make_lib.step.dependOn(&make_cmd.step);
     return .{
         .cmd = installOut(b, &make_cmd.step, cmd_src, cmd_name),
@@ -274,14 +268,11 @@ fn addBzip2(b: *std.Build) struct { cmd: *std.Build.Step.InstallFile, lib: std.B
     return .{
         .cmd = installOut(b, &bzip2.build.step, "zig-out/benchmark/build/bzip2/bzip2", "bzip2"),
         .lib = lib,
-        // Vendor dlltest suite links the static lib from this path.
         .lib_install = b.addInstallFileWithDir(lib, .{ .custom = "benchmark/bin" }, "libbz2.a"),
     };
 }
 
 fn addTexinfoDummy(b: *std.Build) std.Build.LazyPath {
-    // Vendor autotools builds probe the texinfo tools only for --version;
-    // real doc generation stays disabled.
     const texinfo = b.addSystemCommand(&.{
         "sh", "-c",
         \\set -eu
@@ -296,7 +287,20 @@ fn addTexinfoDummy(b: *std.Build) std.Build.LazyPath {
 }
 
 fn addGzip(b: *std.Build, dummy_dir: std.Build.LazyPath) *std.Build.Step.InstallFile {
-    const make_gzip = gnuChain(b, "vendor/gzip", dummy_dir, null, &.{ "./bootstrap", "--skip-po" }, &.{"./configure"}, &.{ "make", "-j4" });
+    const bootstrap = gnu(b, "vendor/gzip", &.{ "./bootstrap", "--skip-po" }, dummy_dir);
+    const patch = b.addSystemCommand(&.{
+        "sh", "-c",
+        \\if grep -q 'defined __cplusplus ?  : 0' vendor/gzip/lib/stdckdint.h 2>/dev/null; then
+        \\  git -C vendor/gzip apply ../../patch/gzip/stdckdint.patch
+        \\fi
+        ,
+        "sh",
+    });
+    patch.step.dependOn(&bootstrap.step);
+    const configure = gnu(b, "vendor/gzip", &.{"./configure"}, dummy_dir);
+    configure.step.dependOn(&patch.step);
+    const make_gzip = gnu(b, "vendor/gzip", &.{ "make", "-j4" }, dummy_dir);
+    make_gzip.step.dependOn(&configure.step);
     return installOut(b, &make_gzip.step, "vendor/gzip/gzip", "gzip");
 }
 
@@ -353,8 +357,6 @@ fn addFastLzma2(b: *std.Build) struct { lib: std.Build.LazyPath, test_run: *std.
 }
 
 fn addWimlib(b: *std.Build, dummy_dir: std.Build.LazyPath) *std.Build.Step.InstallFile {
-    // The CLI is the oracle; wimlib is the format's reference implementation.
-    // Autoreconf needs the Homebrew libtool name.
     const make_wimlib = gnuChain(
         b,
         "vendor/wimlib",
@@ -368,11 +370,6 @@ fn addWimlib(b: *std.Build, dummy_dir: std.Build.LazyPath) *std.Build.Step.Insta
 }
 
 fn addSquashfsTools(b: *std.Build) struct { mksquashfs: *std.Build.Step.InstallFile, unsquashfs: *std.Build.Step.InstallFile } {
-    // Reference implementation with every compressor built in.
-    // 4.7.5 clears the atime through the Linux-only st_atim member; the
-    // patch ports the upstream __APPLE__ branch that uses st_atimespec.
-
-    // The patch carries the fix; reset-then-apply keeps reruns idempotent.
     const apply_patch = b.addSystemCommand(&.{
         "sh",                                                                                                                                                     "-c",
         "git -C vendor/squashfs-tools checkout -- squashfs-tools/mksquashfs.c && git -C vendor/squashfs-tools apply ../../patch/squashfs-tools/mksquashfs.patch",
@@ -389,16 +386,10 @@ fn addSquashfsTools(b: *std.Build) struct { mksquashfs: *std.Build.Step.InstallF
 }
 
 fn addDwarfsTools(b: *std.Build) struct { mkdwarfs: *std.Build.Step.InstallFile, dwarfsck: *std.Build.Step.InstallFile, dwarfsextract: *std.Build.Step.InstallFile } {
-    // Homebrew supplies boost, utf8cpp, nlohmann-json, and fmt.
-    // Keg-only libarchive needs PKG_CONFIG_PATH.
-
-    // The range-v3 checkout must postdate 0.12.0: its meta.hpp collides with
-    // Xcode 27 libc++. CI pins 5ba3911; date 43d052d supplies from_stream.
     var cfg = std.ArrayList([]const u8).empty;
     cfg.appendSlice(b.allocator, &.{
         "-DCMAKE_BUILD_TYPE=Release",
         "-DNIXPKGS_DWARFS_VERSION_OVERRIDE=v0.11.3",
-        // A restored tree caches libcrypto's Homebrew prefix, which a keg upgrade deletes; unset it so pkg-config answers.
         "-ULIBCRYPTO*",
         "-Upkgcfg_lib_LIBCRYPTO*",
         "-DWITH_FUSE_DRIVER=OFF",

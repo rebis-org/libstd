@@ -1,0 +1,38 @@
+diff --git i/squashfs-tools/lz4_wrapper.c w/squashfs-tools/lz4_wrapper.c
+index 2f8c2be..c73b42d 100644
+--- i/squashfs-tools/lz4_wrapper.c
++++ w/squashfs-tools/lz4_wrapper.c
+@@ -30,7 +30,9 @@
+ #include "squashfs_fs.h"
+ #include "lz4_wrapper.h"
+ #include "compressor.h"
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ #include "print_pager.h"
++#endif
+ 
+ /* LZ4 1.7.0 introduced new functions, and since r131,
+  * the older functions produce deprecated warnings.
+@@ -286,11 +288,13 @@ static int lz4_uncompress(void *dest, void *src, int size, int outsize,
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ static void lz4_usage(FILE *stream, int cols)
+ {
+ 	autowrap_print(stream, "\t  -Xhc\n", cols);
+ 	autowrap_print(stream, "\t\tCompress using LZ4 High Compression\n", cols);
+ }
++#endif
+ 
+ 
+ struct compressor lz4_comp_ops = {
+@@ -301,7 +305,9 @@ struct compressor lz4_comp_ops = {
+ 	.extract_options = lz4_extract_options,
+ 	.check_options = lz4_check_options,
+ 	.display_options = lz4_display_options,
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ 	.usage = lz4_usage,
++#endif
+ 	.id = LZ4_COMPRESSION,
+ 	.name = "lz4",
+ 	.supported = 1

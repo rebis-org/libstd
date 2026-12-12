@@ -111,8 +111,6 @@ pub fn limitReject(comptime extra: Params, r: *Runner) !void {
     try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.resource_limit, r.output);
 }
 
-// A source past the decoded limit must be rejected; the compressible,
-// replay-only input forces the replay path past its cap.
 pub fn writeLimitReject(comptime extra: Params, r: *Runner) !void {
     var input: [128]u8 = undefined;
     @memset(&input, 'A');
@@ -124,8 +122,6 @@ pub fn writeLimitReject(comptime extra: Params, r: *Runner) !void {
     try harness.reject(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.resource_limit, &sink);
 }
 
-// The scalar admits each side alone, not their sum: only the work limit
-// answers, pinning the routes that skipped it.
 pub fn workLimitReject(comptime extra: Params, r: *Runner) !void {
     var input: [128]u8 = undefined;
     @memset(&input, 'A');
@@ -136,8 +132,6 @@ pub fn workLimitReject(comptime extra: Params, r: *Runner) !void {
     const write_nodes = build(extra, r, &.{ harness.sourceSpan(&input), harness.sinkSpan(&sink), harness.resourceLimitParam(input.len) });
     try harness.reject(r, harness.ids.write, write_nodes.items[0..write_nodes.len], .{ .ctx = true }, abi.Status.resource_limit, &sink);
     if (r.encoded_len == 0) return error.NoEncodedData;
-    // The same ceiling on a query read: the size answer is refused before
-    // any sink sees a byte.
     const read_nodes = build(extra, r, &.{
         harness.paramTargetCommand(harness.ids.read),
         harness.sourceSpan(r.encoded[0..r.encoded_len]),

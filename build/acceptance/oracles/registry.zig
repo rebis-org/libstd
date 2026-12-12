@@ -39,10 +39,10 @@ const Expectation = struct {
 
 fn requireExpectations() !void {
     const expectations = [_]Expectation{
-        .{ .name = "deflate", .sizing = "measured", .commit = "tentative", .command_mask = 7 },
+        .{ .name = "deflate", .sizing = "measured", .commit = "irreversible", .command_mask = 7 },
         .{ .name = "tar", .sizing = "metadata_exact", .command_mask = 7 },
-        .{ .name = "zstd", .commit = "confirmed" },
-        .{ .name = "xz", .commit = "confirmed" },
+        .{ .name = "zstd", .commit = "revertible" },
+        .{ .name = "xz", .commit = "revertible" },
         .{ .name = "crypto", .kind = "profile" },
     };
     for (expectations) |expected| {

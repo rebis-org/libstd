@@ -1,0 +1,32 @@
+diff --git i/squashfs-tools/alloc.h w/squashfs-tools/alloc.h
+index 18c869e..e2ff000 100644
+--- i/squashfs-tools/alloc.h
++++ w/squashfs-tools/alloc.h
+@@ -28,6 +28,21 @@
+ 
+ #include "error.h"
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++#include "writer/error.h"
++
++#ifndef TRUE
++#define TRUE 1
++#define FALSE 0
++#endif
++
++#define CALLOC(num, size) stdk_sqw_calloc(ctx, num, size, __func__)
++#define MALLOC(size) stdk_sqw_alloc(ctx, size, __func__)
++#define REALLOC(ptr, size) stdk_sqw_realloc(ctx, ptr, size, __func__)
++#define STRDUP(s) stdk_sqw_strdup(ctx, s, __func__)
++#define STRNDUP(s, n) stdk_sqw_strndup(ctx, s, n, __func__)
++#else
++
+ #define TRUE 1
+ #define FALSE 0
+ 
+@@ -110,3 +125,5 @@ static inline void _asprintf(char **restrict strp, const char *func, const char
+ #define VASPRINTF(strp, fmt, ap) _vasprintf(strp, fmt, ap, __func__)
+ #define ASPRINTF(strp, fmt, args...) _asprintf(strp, __func__, fmt, ## args)
+ #endif
++
++#endif

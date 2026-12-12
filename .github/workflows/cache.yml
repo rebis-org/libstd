@@ -15,6 +15,31 @@ on:
         description: Restrict primitive seams to their portable paths.
         type: boolean
         required: true
+      leaf_impl:
+        description: Leaf layer implementation the build configures (empty follows impl).
+        type: string
+        required: false
+        default: ''
+      grammar_impl:
+        description: Grammar layer implementation the build configures (empty follows impl).
+        type: string
+        required: false
+        default: ''
+      dist_provider:
+        description: Focused distribution provider set for the providers profile.
+        type: string
+        required: false
+        default: ''
+      variant:
+        description: Provider variant that distinguishes this run's cache entries.
+        type: string
+        required: false
+        default: ''
+      recursive:
+        description: Run the fresh recursive-checkout source consumer acceptance.
+        type: boolean
+        required: false
+        default: false
       sanitizer:
         description: Sanitizer suite to run after the tests (empty for none).
         type: string
@@ -41,7 +66,6 @@ jobs:
     name: Cached run
     runs-on: xcode-27
     env:
-      GIT_CONFIG_COUNT: "2"
       GIT_CONFIG_KEY_0: url.https://github.com/rebis-org/.insteadof
       GIT_CONFIG_VALUE_0: https://git.savannah.gnu.org/git/
       GIT_CONFIG_KEY_1: url.https://github.com/rebis-org/.insteadof
@@ -107,7 +131,7 @@ jobs:
         uses: ./.github/actions/restore
         with:
           path: .zig-cache
-          key: zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.source }}
+          key: zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.source }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
           restore-keys: |
             zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-
       - id: brew
@@ -158,7 +182,7 @@ jobs:
         uses: ./.github/actions/restore
         with:
           path: zig-out/benchmark/build
-          key: vendor-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.brew }}-${{ steps.keys.outputs.pkg }}-${{ hashFiles('build/vendor.zig', 'build/acceptance/benchmark/refs.zig') }}-${{ inputs.impl }}-${{ inputs.portable }}-${{ inputs.sanitizer }}${{ inputs.ubsan_shard }}
+          key: vendor-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.brew }}-${{ steps.keys.outputs.pkg }}-${{ hashFiles('build/acceptance/benchmark/refs.zig') }}-${{ inputs.impl }}-${{ inputs.portable }}-${{ inputs.sanitizer }}${{ inputs.ubsan_shard }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
       - name: Provision the reference toolchains
         run: |
           missing=()
@@ -183,8 +207,9 @@ jobs:
       - name: Build and package
         if: inputs.profile == 'build'
         run: |
-          zig build exe -Doptimize=debug
-          zig build exe -Doptimize=safe
+          zig build abi -Doptimize=debug
+          zig build abi -Doptimize=safe
+          zig build foreign -Doptimize=safe
           zig build -Doptimize=fast
           zig build -Doptimize=small
           zig build abi
@@ -193,6 +218,17 @@ jobs:
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           zig build dist -Doptimize=fast
           zig build package -Doptimize=fast
+      - name: Build and package the provider set
+        if: inputs.profile == 'providers'
+        run: |
+          case "${{ inputs.dist_provider }}" in
+            onprem|offprem|vendor|system|mergeable) ;;
+            *) echo "unknown distribution provider: '${{ inputs.dist_provider }}'" >&2; exit 1 ;;
+          esac
+          zig build abi -Doptimize=safe
+          zig build dist -Doptimize=safe -Ddist_provider="${{ inputs.dist_provider }}"
+          zig build package -Doptimize=safe -Ddist_provider="${{ inputs.dist_provider }}"
+          zig build native -Doptimize=safe -Ddist_provider="${{ inputs.dist_provider }}"
       - name: Export the archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.export
@@ -203,26 +239,44 @@ jobs:
             zig-out/*.aar
           if-no-files-found: error
           retention-days: 7
-      - name: Run the test suites
+      - name: Run the recursive source consumer
+        if: inputs.recursive
+        run: zig build recursive
+      - name: Run the oracle suite
         if: inputs.profile == 'suite' && inputs.sanitizer == ''
+        env:
+          IMPL: ${{ inputs.impl }}
+          LEAF: ${{ inputs.leaf_impl }}
+          GRAMMAR: ${{ inputs.grammar_impl }}
         run: |
-          case "${{ inputs.impl }}" in
-            onprem|offprem|mergeable) ;;
-            *) echo "unknown primitive implementation" >&2; exit 1 ;;
+          case "$IMPL" in
+            onprem|offprem|mergeable|vendor|system) ;;
+            *) echo "unknown primitive implementation: '$IMPL'" >&2; exit 1 ;;
           esac
-          zig build unit -Dprimitives_impl=${{ inputs.impl }} -Dportable=${{ inputs.portable }}
-          zig build oracles -Dprimitives_impl=${{ inputs.impl }} -Dportable=${{ inputs.portable }} -Doptimize=safe
+          layers=()
+          [ -n "$LEAF" ] && layers+=("-Dleaf_impl=$LEAF")
+          [ -n "$GRAMMAR" ] && layers+=("-Dgrammar_impl=$GRAMMAR")
+          case "$IMPL:$LEAF:$GRAMMAR:${{ inputs.portable }}" in
+            onprem:::false)
+              zig build oracles "-Dprimitives_impl=$IMPL" "${layers[@]}" -Dportable=false -Doptimize=safe ;;
+            vendor:vendor:vendor:false|system:system:onprem:false)
+              zig build oracles "-Dprimitives_impl=$IMPL" "${layers[@]}" -Dportable=false -Doptimize=safe -- --suite provider --strict ;;
+          esac
       - id: ubsan
         name: Restore the UBSan cache
         if: inputs.profile == 'suite' && inputs.sanitizer == 'ubsan'
         uses: ./.github/actions/restore
         with:
           path: .zig-cache-ubsan-${{ inputs.ubsan_shard }}
-          key: zig-ubsan${{ inputs.ubsan_shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.source }}
+          key: zig-ubsan${{ inputs.ubsan_shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.source }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
           restore-keys: |
             zig-ubsan${{ inputs.ubsan_shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-
       - name: Run the sanitizer oracle suite
         if: inputs.profile == 'suite' && inputs.sanitizer == 'ubsan'
+        env:
+          IMPL: ${{ inputs.impl }}
+          LEAF: ${{ inputs.leaf_impl }}
+          GRAMMAR: ${{ inputs.grammar_impl }}
         run: |
           case "${{ inputs.ubsan_shard }}" in
             archive) suites="archive" ;;
@@ -230,8 +284,11 @@ jobs:
             kernel) suites="api bound checksum containers interop protocol provider transform" ;;
             *) echo "unknown ubsan shard: '${{ inputs.ubsan_shard }}'" >&2; exit 1 ;;
           esac
+          layers=("-Dprimitives_impl=${IMPL:-onprem}")
+          [ -n "$LEAF" ] && layers+=("-Dleaf_impl=$LEAF")
+          [ -n "$GRAMMAR" ] && layers+=("-Dgrammar_impl=$GRAMMAR")
           for suite in $suites; do
-            zig build ubsan -Dsuite="$suite" --cache-dir ".zig-cache-ubsan-${{ inputs.ubsan_shard }}"
+            zig build ubsan "-Dsuite=$suite" "${layers[@]}" --cache-dir ".zig-cache-ubsan-${{ inputs.ubsan_shard }}"
           done
       - name: Save the dependency cache
         uses: ./.github/actions/save
@@ -255,7 +312,7 @@ jobs:
         uses: ./.github/actions/save
         with:
           path: zig-out/benchmark/build
-          key: vendor-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.brew }}-${{ steps.keys.outputs.pkg }}-${{ hashFiles('build/vendor.zig', 'build/acceptance/benchmark/refs.zig') }}-${{ inputs.impl }}-${{ inputs.portable }}-${{ inputs.sanitizer }}${{ inputs.ubsan_shard }}
+          key: vendor-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.brew }}-${{ steps.keys.outputs.pkg }}-${{ hashFiles('build/acceptance/benchmark/refs.zig') }}-${{ inputs.impl }}-${{ inputs.portable }}-${{ inputs.sanitizer }}${{ inputs.ubsan_shard }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
           enabled: ${{ steps.vendor_build.outcome == 'success' && steps.vendor_build.outputs.cache-hit != 'true' }}
       - name: Save the benchmark cache
         uses: ./.github/actions/save

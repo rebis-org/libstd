@@ -1,8 +1,5 @@
-// FFI bindings for the libstd C ABI (stdk.h). Foreign declarations are
-// package-private; public wrappers encapsulate the unsafe calls.
 package stdk
 
-// Status codes (stdk.h STDK_STATUS_*).
 public let STDK_ABI_EPOCH: UInt32 = 9
 public let STDK_STATUS_OK: UInt32 = 0
 public let STDK_STATUS_INVALID_CALL: UInt32 = 1
@@ -13,8 +10,6 @@ public let STDK_STATUS_INTEGRITY_FAILURE: UInt32 = 5
 public let STDK_STATUS_IO_FAILURE: UInt32 = 6
 public let STDK_STATUS_RESOURCE_LIMIT: UInt32 = 7
 public let STDK_STATUS_INTERNAL_FAILURE: UInt32 = 8
-
-// Fixed structure sizes (stdk.h STDK_SIZEOF_*).
 public let STDK_SIZEOF_ID: UInt32 = 16
 public let STDK_SIZEOF_NODE: UInt32 = 96
 public let STDK_SIZEOF_CALL: UInt32 = 112
@@ -50,15 +45,11 @@ public struct CallEnvelope {
     var diagnostic: CPointer<Node> = CPointer<Node>()
     var workspace: CPointer<UInt8> = CPointer<UInt8>()
     var workspace_capacity: UInt64 = 0
-    // The header types this as a stdk_callback; it stays opaque because
-    // hosts build it from a CFunc via unsafe cast.
     var callback: CPointer<Unit> = CPointer<Unit>()
     var callback_context: CPointer<Unit> = CPointer<Unit>()
     var reserved: VArray<UInt64, $4> = [0, 0, 0, 0]
 }
 
-// The C ABI fixes these parameter counts, so the parameter-list style
-// rule does not apply here.
 // cjlint-ignore -start !G.FUN.01
 foreign func stdk_call(call: CPointer<CallEnvelope>): UInt32
 
@@ -83,7 +74,6 @@ public func invoke(call: CPointer<CallEnvelope>): UInt32 {
     unsafe { stdk_call(call) }
 }
 
-// Session boundary: caller-owned storage, opaque handles, no allocator.
 public func sessionStorage(component: CString, verb: CString): UInt64 {
     unsafe { stdk_session_storage(component, verb) }
 }
@@ -111,7 +101,6 @@ public func sessionDestroy(session: CPointer<Unit>): UInt32 {
     unsafe { stdk_session_destroy(session) }
 }
 
-// Versioned "v1:component/verb,..." list; the prefix is the retirement mechanism.
 public func sessionCatalog(): String {
     unsafe { stdk_session_catalog().toString() }
 }

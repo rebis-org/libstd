@@ -1,0 +1,127 @@
+# Defined globals of a pristine no-prefix compile of the vendor closure.
+# Regenerate from the pinned revision's host, aarch64-linux-gnu and
+# x86_64-linux-gnu nm output; the union also covers preemptive entries.
+# x86_64-windows-gnu cannot build: the closure header surface needs the
+# POSIX regex.h header the MinGW headers lack.
+stdk_sqw_alloc
+stdk_sqw_buffer_new
+stdk_sqw_buffer_release
+stdk_sqw_calloc
+stdk_sqw_create
+stdk_sqw_create_with_options
+stdk_sqw_destroy
+stdk_sqw_dpos_add
+stdk_sqw_dpos_get
+stdk_sqw_dpos_set
+stdk_sqw_encode
+stdk_sqw_fail
+stdk_sqw_flush_map
+stdk_sqw_free
+stdk_sqw_live_allocations
+stdk_sqw_live_bytes
+stdk_sqw_measure
+stdk_sqw_note
+stdk_sqw_put_block
+stdk_sqw_realloc
+stdk_sqw_run
+stdk_sqw_set_fail_at
+stdk_sqw_sink_write
+stdk_sqw_strdup
+stdk_sqw_strndup
+stdk_sqw_virt_get
+stdk_sqw_virt_map
+stdk_sqw_vpos_add
+stdk_sqw_vpos_get
+stdk_sqw_vpos_inc
+stdk_sqw_vpos_is_marked
+stdk_sqw_vpos_mark
+stdk_sqw_vpos_marked
+stdk_sqw_vpos_unmark
+add_dir_entry
+compressor
+compressor_teardown
+create_dir
+create_dir_entry
+create_id
+create_inode
+free_fragment
+generic_write_table
+get_checksum
+get_checksum_mem
+get_guid
+get_uid
+gzip_comp_ops
+gzip_teardown
+lookup_compressor
+lookup_compressor_id
+lookup_name
+lz4_comp_ops
+lzo1x_999_wrapper
+lzo_comp_ops
+lzo_teardown
+mangle
+pathname
+prefix_table
+read_xattrs
+sort_directory
+subpathname
+valid_compressor
+write_destination
+write_file
+write_xattrs
+xz_comp_ops
+xz_teardown
+zstd_comp_ops
+zstd_teardown
+
+# The swap helpers exist only on big-endian targets; the little-endian rows that the gate compiles keep the entries preemptive.
+inswap_le16
+inswap_le16_num
+inswap_le32
+inswap_le32_num
+inswap_le64
+inswap_le64_num
+swap_le16
+swap_le16_num
+swap_le32
+swap_le32_num
+swap_le64
+swap_le64_num
+
+!dep zlib
+deflate
+deflateEnd
+deflateInit2_
+deflateParams
+deflateReset
+uncompress
+
+!dep lzo
+lzo1x_1_11_compress
+lzo1x_1_12_compress
+lzo1x_1_15_compress
+lzo1x_1_compress
+lzo1x_999_compress_level
+lzo1x_decompress_safe
+lzo1x_optimize
+
+!dep lz4
+LZ4_compress_HC
+LZ4_compress_default
+LZ4_decompress_safe
+
+!dep liblzma
+lzma_filter_encoder_is_supported
+lzma_lzma_preset
+lzma_stream_buffer_decode
+lzma_stream_buffer_encode
+
+!dep zstd
+ZSTD_compressCCtx
+ZSTD_createCCtx
+ZSTD_decompress
+ZSTD_freeCCtx
+ZSTD_getErrorCode
+ZSTD_isError
+ZSTD_maxCLevel
+ZSTD_minCLevel

@@ -1,0 +1,45 @@
+diff --git c/squashfs-tools/error.h i/squashfs-tools/error.h
+index b23f68b..c6171fa 100644
+--- c/squashfs-tools/error.h
++++ i/squashfs-tools/error.h
+@@ -24,6 +24,26 @@
+  * error.h
+  */
+ 
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++#include "reader/error.h"
++
++#define TRACE(s, args...)
++
++#define ERROR(s, args...) stdk_squashfs_reader_note(s, ## args)
++
++#define MEM_ERROR(func) \
++	do {\
++		stdk_squashfs_reader_fatal(STDK_SQUASHFS_READER_CAPACITY, \
++			"FATAL ERROR: Out of memory (%s)\n", func); \
++	} while(0)
++
++#define BAD_ERROR(s, args...) \
++	do {\
++		stdk_squashfs_reader_fatal( \
++			STDK_SQUASHFS_READER_INVALID_DATA, \
++			"FATAL ERROR: " s, ##args); \
++	} while(0)
++#else
+ extern void progressbar_error(char *fmt, ...)
+ 	__attribute__ ((format (printf, 1, 2)));
+ extern void progressbar_info(char *fmt, ...)
+@@ -43,7 +63,6 @@ extern void pre_exit_squashfs();
+ 		do {\
+ 			progressbar_error(s, ## args); \
+ 		} while(0)
+-#endif
+ 
+ #define MEM_ERROR(func) \
+ 	do {\
+@@ -59,3 +78,5 @@ extern void pre_exit_squashfs();
+ 		pre_exit_squashfs();\
+ 		exit(1); \
+ 	} while(0)
++#endif
++#endif

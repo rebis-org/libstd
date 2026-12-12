@@ -1,0 +1,26 @@
+diff --git c/squashfs-tools/alloc.h i/squashfs-tools/alloc.h
+index 18c869e..28d4dfd 100644
+--- c/squashfs-tools/alloc.h
++++ i/squashfs-tools/alloc.h
+@@ -31,6 +31,16 @@
+ #define TRUE 1
+ #define FALSE 0
+ 
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++#include "reader/error.h"
++
++#define CALLOC(num, size) stdk_squashfs_reader_calloc(num, size, __func__)
++#define MALLOC(size) stdk_squashfs_reader_alloc(size, __func__)
++#define REALLOC(ptr, size) stdk_squashfs_reader_realloc(ptr, size, __func__)
++#define STRDUP(s) stdk_squashfs_reader_strdup(s, __func__)
++#define STRNDUP(s, n) stdk_squashfs_reader_strndup(s, n, __func__)
++#else
++
+ static inline void *_calloc(size_t num, size_t size, const char *func)
+ {
+ 	void *mem = calloc(num, size);
+@@ -110,3 +120,4 @@ static inline void _asprintf(char **restrict strp, const char *func, const char
+ #define VASPRINTF(strp, fmt, ap) _vasprintf(strp, fmt, ap, __func__)
+ #define ASPRINTF(strp, fmt, args...) _asprintf(strp, __func__, fmt, ## args)
+ #endif
++#endif

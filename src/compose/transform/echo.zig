@@ -1,10 +1,10 @@
 const vocabulary = @import("../../kernel/vocabulary.zig");
-const common = @import("../common.zig");
+const diagnostic = @import("../diagnostic.zig");
+const resource = @import("../resource.zig");
 const run = @import("run.zig");
 
 const Exception = vocabulary.Exception;
 
-// The echo fixture probes the protocol: confirmed commits stage the payload, tentative ones stream it, exercising both publish routes.
 pub fn hook(running: *run.Run) Exception!void {
     const call = running.call();
     const response = running.response();
@@ -15,14 +15,14 @@ pub fn hook(running: *run.Run) Exception!void {
     const limits = running.limits();
     const workspace = running.workspace();
     const sink_resource = sink orelse return error.CallException;
-    const output_size = try common.planOutputSize(source_resource, sizing, limits, workspace);
-    try common.requireSink(sink_resource, call, output_size);
-    const staging_required: usize = if (commit == .confirmed) output_size else 0;
+    const output_size = try resource.planOutputSize(source_resource, sizing, limits, workspace);
+    try resource.requireSink(sink_resource, call, output_size);
+    const staging_required: usize = if (commit == .revertible) output_size else 0;
     if (workspace.bytes.len < staging_required) {
-        common.writeCapacityDiagnostic(call, staging_required, workspace.bytes.len);
+        diagnostic.capacity(call, staging_required, workspace.bytes.len);
         return error.CapacityException;
     }
-    if (commit == .confirmed) {
+    if (commit == .revertible) {
         const staging = try workspace.take(u8, output_size);
         var offset: usize = 0;
         while (offset < staging.len) {
@@ -31,7 +31,7 @@ pub fn hook(running: *run.Run) Exception!void {
             offset += n;
         }
         if (staging.len > 0 and staging[staging.len - 1] == 0xff) return error.IntegrityException;
-        try common.commitBytesToSink(sink_resource, call, staging);
+        try resource.commitBytesToSink(sink_resource, call, staging);
     } else {
         var buffer: [4096]u8 = undefined;
         var remaining = output_size;
@@ -39,7 +39,7 @@ pub fn hook(running: *run.Run) Exception!void {
             const chunk = @min(remaining, buffer.len);
             const n = try source_resource.read(buffer[0..chunk]);
             if (n == 0) return error.IoException;
-            try common.commitBytesToSink(sink_resource, call, buffer[0..n]);
+            try resource.commitBytesToSink(sink_resource, call, buffer[0..n]);
             remaining -= n;
         }
     }

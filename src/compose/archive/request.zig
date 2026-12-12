@@ -2,11 +2,11 @@ const std = @import("std");
 
 const crypto = @import("../../common/primitive/crypto.zig");
 const kernel_catalog = @import("../../kernel/catalog.zig");
-const discovery = @import("../../kernel/discovery.zig");
 const abi = @import("../../kernel/envelope.zig");
 const node_graph = @import("../../kernel/node.zig");
 const resource = @import("../../kernel/resource.zig");
 const vocabulary = @import("../../kernel/vocabulary.zig");
+const selectors = @import("../selectors.zig");
 
 const Id = abi.Id;
 const Node = abi.Node;
@@ -14,11 +14,10 @@ const Limits = resource.Limits;
 const Workspace = resource.Workspace;
 const Exception = vocabulary.Exception;
 
-// Family 2 is one selector space; tar declares every row of it.
-const family: u16 = discovery.parameter("tar", "entry").family;
+const family: u16 = kernel_catalog.parameter("tar", "entry").family;
 
 pub fn row(comptime name: []const u8) u16 {
-    return comptime discovery.parameter("tar", name).ordinal;
+    return comptime kernel_catalog.parameter("tar", name).ordinal;
 }
 
 pub fn find(nodes: ?*Node, comptime name: []const u8) ?*Node {
@@ -56,28 +55,23 @@ pub fn bytes(nodes: ?*Node, comptime name: []const u8) Exception![]const u8 {
     return resource.checkedConstBytes(node.bytes, node.byte_length);
 }
 
-// A row one component owns: age's recipient material, zip's descriptors.
 pub fn componentField(nodes: ?*Node, comptime component: []const u8, comptime name: []const u8) ?*Node {
-    const parameter = comptime discovery.parameter(component, name);
-    return node_graph.findSelector(nodes, parameter.family, parameter.ordinal);
+    return selectors.node(nodes, component, name);
 }
 
 pub fn componentBytes(nodes: ?*Node, comptime component: []const u8, comptime name: []const u8) Exception!?[]const u8 {
-    const node = componentField(nodes, component, name) orelse return null;
-    return try resource.checkedConstBytes(node.bytes, node.byte_length);
+    return selectors.bytes(nodes, component, name);
 }
 
 pub fn componentScalar(nodes: ?*Node, comptime component: []const u8, comptime name: []const u8) u64 {
-    const node = componentField(nodes, component, name) orelse return 0;
+    const node = selectors.node(nodes, component, name) orelse return 0;
     return node.value_low;
 }
 
-// A selector arrives as a u64; an unrepresentable value is malformed.
 pub fn narrow(comptime T: type, value: u64) Exception!T {
     return std.math.cast(T, value) orelse error.CallException;
 }
 
-// Absent reads as zero: only a projection requires the selector.
 pub fn ordinal(request: ?*Node) u64 {
     return scalar(request, "ordinal");
 }
@@ -92,15 +86,12 @@ pub const Projection = union(enum) { count, size: u64, metadata: u64, manifest }
 pub fn projection(request: ?*Node) Exception!Projection {
     if (find(request, "entry_size") != null) return .{ .size = try entryOrdinal(request) };
     if (find(request, "entry") != null) {
-        // An ordinal names one record; its absence names the whole-set
-        // manifest, answered in one walk.
         if (find(request, "ordinal")) |node| return .{ .metadata = node.value_low };
         return .manifest;
     }
     return .count;
 }
 
-// The source stays part 1, so the encoded budget holds per part.
 const max_parts = 64;
 
 pub fn volumeParts(request: ?*Node, limits: Limits, workspace: *Workspace) Exception![]const []const u8 {
@@ -113,7 +104,6 @@ pub fn volumeParts(request: ?*Node, limits: Limits, workspace: *Workspace) Excep
     while (cursor) |node| : (cursor = node.next) {
         if (!matches(node, "archive_volumes")) continue;
         const part = try resource.checkedConstBytes(node.bytes, node.byte_length);
-        // A part too small to carry a signature fails in the walk, as data.
         if (part.len > limits.encoded_bytes) return error.ResourceException;
         parts[index] = part;
         index += 1;
@@ -121,22 +111,19 @@ pub fn volumeParts(request: ?*Node, limits: Limits, workspace: *Workspace) Excep
     return parts;
 }
 
-// A zero granularity is malformed: presence names the split shape.
 pub fn volumeSize(request: ?*Node) Exception!u64 {
     const node = find(request, "archive_volume_size") orelse return 0;
     if (node.value_low == 0) return error.CallException;
     return node.value_low;
 }
 
-// 0 writes a plain header, 1 compresses it, 2 encrypts it.
 pub fn headerEncode(comptime component: []const u8, request: ?*Node) Exception!u64 {
-    const parameter = comptime discovery.parameter(component, "header_encode");
+    const parameter = comptime kernel_catalog.parameter(component, "header_encode");
     const node = node_graph.findSelector(request, parameter.family, parameter.ordinal) orelse return 0;
     if (node.value_low > 2) return error.CallException;
     return node.value_low;
 }
 
-// Four descriptors share these rows; each validates its own copy.
 pub const Credentials = struct {
     pub const default_algorithm: u8 = 3;
 
@@ -163,10 +150,10 @@ pub const Credentials = struct {
 };
 
 pub fn credentials(comptime component: []const u8, request: ?*Node, cause: *crypto.FailureCause) Exception!?Credentials {
-    const password_row = comptime discovery.parameter(component, "password");
-    const algorithm_row = comptime discovery.parameter(component, "algorithm");
-    const kdf_row = comptime discovery.parameter(component, "kdf_rounds_limit");
-    const lifetime_row = comptime discovery.parameter(component, "password_lifetime");
+    const password_row = comptime kernel_catalog.parameter(component, "password");
+    const algorithm_row = comptime kernel_catalog.parameter(component, "algorithm");
+    const kdf_row = comptime kernel_catalog.parameter(component, "kdf_rounds_limit");
+    const lifetime_row = comptime kernel_catalog.parameter(component, "password_lifetime");
 
     cause.* = .none;
     const profile_node = node_graph.findParameter(request, vocabulary.ids.crypto_profile);
@@ -183,7 +170,6 @@ pub fn credentials(comptime component: []const u8, request: ?*Node, cause: *cryp
     const password = try resource.checkedConstBytes(password_field.bytes, password_field.byte_length);
     if (password.len == 0) return error.CallException;
     const algorithm = if (node_graph.findSelector(request, algorithm_row.family, algorithm_row.ordinal)) |node| blk: {
-        // A stronger algorithm must never truncate to a weaker one.
         const value = std.math.cast(u8, node.value_low) orelse {
             cause.* = .unsupported_algorithm;
             return error.UnsupportedException;

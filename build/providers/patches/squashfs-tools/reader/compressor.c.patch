@@ -1,0 +1,27 @@
+diff --git c/squashfs-tools/compressor.c i/squashfs-tools/compressor.c
+index e618c05..831d064 100644
+--- c/squashfs-tools/compressor.c
++++ i/squashfs-tools/compressor.c
+@@ -26,7 +26,9 @@
+ 
+ #include "compressor.h"
+ #include "squashfs_fs.h"
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ #include "print_pager.h"
++#endif
+ 
+ #ifndef GZIP_SUPPORT
+ static struct compressor gzip_comp_ops =  {
+@@ -122,6 +124,7 @@ int valid_compressor(char *name)
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ void display_compressor_usage(FILE *stream, char *def_comp, int cols)
+ {
+ 	int i;
+@@ -178,3 +181,4 @@ void print_comp_options(FILE *stream, int cols, char *comp_name, char *prog_name
+ 			return;
+ 		}
+ }
++#endif

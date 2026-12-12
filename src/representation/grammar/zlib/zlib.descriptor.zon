@@ -6,7 +6,7 @@
     .parameters = .{},
     .capabilities = .{ "read", "replay" },
     .sizing = "measured",
-    .commit = "tentative",
+    .commit = "irreversible",
     .limits = .{ .window = 32768, .block = 0, .history = 0 },
     .benchmark = .{
         .row = "zlib",

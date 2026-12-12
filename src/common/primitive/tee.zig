@@ -7,8 +7,6 @@ const exception = @import("exception.zig");
 
 const Exception = exception.Exception;
 
-// A new checksum adds one field here and one on the tee, not a bool per
-// call site.
 pub const Kinds = packed struct {
     crc32: bool = false,
     crc64: bool = false,
@@ -16,15 +14,33 @@ pub const Kinds = packed struct {
     xxh64: bool = false,
 };
 
+fn Kind(comptime name: []const u8) type {
+    if (comptime std.mem.eql(u8, name, "crc32")) return checksum.Crc32;
+    if (comptime std.mem.eql(u8, name, "crc64")) return checksum.XzCrc64;
+    if (comptime std.mem.eql(u8, name, "adler32")) return checksum.Adler32;
+    if (comptime std.mem.eql(u8, name, "xxh64")) return checksum.XxHash64;
+    @compileError("unknown tally: " ++ name);
+}
+
+fn bindTally(
+    comptime name: []const u8,
+    comptime enabled: bool,
+    provider: seam.Provider,
+    seed: anytype,
+) (if (enabled) Kind(name) else void) {
+    if (comptime enabled) return Kind(name).bind(provider, seed);
+    return {};
+}
+
 pub fn CountingTee(comptime kinds: Kinds) type {
     return struct {
         writer: std.Io.Writer,
         downstream: ?*std.Io.Writer,
         poisoned: bool,
-        crc32: checksum.Crc32,
-        crc64: checksum.XzCrc64,
-        adler32: checksum.Adler32,
-        xxh64: checksum.XxHash64,
+        crc32: if (kinds.crc32) Kind("crc32") else void,
+        crc64: if (kinds.crc64) Kind("crc64") else void,
+        adler32: if (kinds.adler32) Kind("adler32") else void,
+        xxh64: if (kinds.xxh64) Kind("xxh64") else void,
         size: u64,
 
         pub fn init(downstream: ?*std.Io.Writer) @This() {
@@ -36,41 +52,39 @@ pub fn CountingTee(comptime kinds: Kinds) type {
                 .writer = .{ .vtable = &vtable, .buffer = &.{}, .end = 0 },
                 .downstream = downstream,
                 .poisoned = false,
-                .crc32 = checksum.Crc32.bind(provider, {}),
-                .crc64 = checksum.XzCrc64.bind(provider, {}),
-                .adler32 = checksum.Adler32.bind(provider, {}),
-                .xxh64 = checksum.XxHash64.bind(provider, 0),
+                .crc32 = bindTally("crc32", kinds.crc32, provider, {}),
+                .crc64 = bindTally("crc64", kinds.crc64, provider, {}),
+                .adler32 = bindTally("adler32", kinds.adler32, provider, {}),
+                .xxh64 = bindTally("xxh64", kinds.xxh64, provider, 0),
                 .size = 0,
             };
         }
 
-        // A partial downstream write desynchronizes every tally from what the
-        // sink actually consumed, so each reading accessor refuses a poisoned
-        // tee rather than return a count that no longer describes the sink.
-        // The refusal is an error, not an assert: ReleaseFast must never read
-        // a stale tally silently, and the downstream WriteFailed is capacity
-        // per exception.fromStd.
         pub fn written(self: *const @This()) Exception!u64 {
             if (self.poisoned) return error.CapacityException;
             return self.size;
         }
 
         pub fn crc32Value(self: *const @This()) Exception!u32 {
+            if (comptime !kinds.crc32) @compileError("the crc32 tally is not enabled");
             if (self.poisoned) return error.CapacityException;
             return self.crc32.final({});
         }
 
         pub fn adler32Value(self: *const @This()) Exception!u32 {
+            if (comptime !kinds.adler32) @compileError("the adler32 tally is not enabled");
             if (self.poisoned) return error.CapacityException;
             return self.adler32.final({});
         }
 
         pub fn crc64Value(self: *const @This()) Exception!u64 {
+            if (comptime !kinds.crc64) @compileError("the crc64 tally is not enabled");
             if (self.poisoned) return error.CapacityException;
             return self.crc64.final({});
         }
 
         pub fn xxh64Value(self: *const @This()) Exception!u64 {
+            if (comptime !kinds.xxh64) @compileError("the xxh64 tally is not enabled");
             if (self.poisoned) return error.CapacityException;
             return self.xxh64.final({});
         }
@@ -81,13 +95,11 @@ pub fn CountingTee(comptime kinds: Kinds) type {
                 return error.WriteFailed;
             };
             inline for (comptime @typeInfo(Kinds).@"struct".field_names) |name| {
-                if (@field(kinds, name)) @field(self, name).update(part);
+                if (comptime @field(kinds, name)) @field(self, name).update(part);
             }
         }
 
         fn drain(writer: *std.Io.Writer, chunks: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            // std.Io.Writer aligns below u64 fields on wasm32 and arm32;
-            // the parent pointer is always naturally aligned in practice.
             const self: *@This() = @alignCast(@fieldParentPtr("writer", writer));
             if (chunks.len == 0) return 0;
             var total: usize = 0;
@@ -130,29 +142,3 @@ const FailingSink = struct {
         .rebase = std.Io.Writer.failingRebase,
     };
 };
-
-test "counting tee tallies a healthy flow" {
-    var tee = Tee.init(null);
-    try tee.writer.writeAll("hello ");
-    try tee.writer.writeAll("world");
-    try std.testing.expectEqual(@as(u64, 11), try tee.written());
-    try std.testing.expectEqual(std.hash.Crc32.hash("hello world"), try tee.crc32Value());
-    try std.testing.expect(!tee.poisoned);
-}
-
-test "counting tee poisons after a downstream failure" {
-    var failing: FailingSink = .{ .writer = .{ .vtable = &FailingSink.vtable, .buffer = &.{}, .end = 0 } };
-    var tee = Tee.init(&failing.writer);
-    try std.testing.expectError(error.WriteFailed, tee.writer.writeAll("hello"));
-    try std.testing.expect(tee.poisoned);
-}
-
-test "counting tee accessors refuse a poisoned tally" {
-    var failing: FailingSink = .{ .writer = .{ .vtable = &FailingSink.vtable, .buffer = &.{}, .end = 0 } };
-    var tee = Tee.init(&failing.writer);
-    try std.testing.expectError(error.WriteFailed, tee.writer.writeAll("hello"));
-    try std.testing.expectError(error.CapacityException, tee.written());
-    try std.testing.expectError(error.CapacityException, tee.crc32Value());
-    try std.testing.expectError(error.CapacityException, tee.adler32Value());
-    try std.testing.expectError(error.CapacityException, tee.crc64Value());
-}

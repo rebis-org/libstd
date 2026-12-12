@@ -1,0 +1,10 @@
+.{
+    .name = .consumer,
+    .version = "0.0.0",
+    .fingerprint = 0x705b3727a6bbd6b2,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .libstd = .{ .path = "../repo" },
+    },
+    .paths = .{ "NOTICE", "LICENSE", "COPYING", "build.zig", "build.zig.zon", "main.zig" },
+}

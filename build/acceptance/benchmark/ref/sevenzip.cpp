@@ -77,8 +77,6 @@ class CMemStream : public IInStream, public IOutStream, public CMyUnknownImp {
 	Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition))
 	Z7_override
 	{
-		// Signed add would be UB near INT64_MAX (LLVM UB series, signed
-		// overflow class); compute in UInt64 with explicit negativity.
 		UInt64 target;
 		switch (seekOrigin) {
 		case STREAM_SEEK_SET:
@@ -93,7 +91,6 @@ class CMemStream : public IInStream, public IOutStream, public CMyUnknownImp {
 						    position_ :
 						    (UInt64)size_;
 			if (offset < 0) {
-				// -(offset + 1) + 1 avoids negating INT64_MIN.
 				const UInt64 back = (UInt64)(-(offset + 1)) + 1;
 				if (back > base) {
 					return MY_E_ERROR_NEGATIVE_SEEK;
