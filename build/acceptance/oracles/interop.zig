@@ -6,8 +6,6 @@ const harness = @import("harness.zig");
 const lib = @import("lib.zig");
 const steps = @import("steps.zig");
 
-// Pins agreement per corpus file both ways: ours decodes under the reference and vice versa.
-
 const ReferenceCodec = struct {
     encode: *const fn (input: []const u8, output: []u8) ?usize,
     decode: *const fn (input: []const u8, output: []u8) ?usize,
@@ -23,7 +21,7 @@ fn zstdRefDecode(input: []const u8, output: []u8) ?usize {
 }
 
 fn xzRefEncode(input: []const u8, output: []u8) ?usize {
-    return lib.xzEncode(input, output, 1, null, null, 1 << 20); // 1 is LZMA_CHECK_CRC32.
+    return lib.xzEncode(input, output, 1, null, null, 1 << 20);
 }
 
 fn zstdParams(_: *harness.Runner, out: *[steps.max_extra]harness.Node) usize {
@@ -80,8 +78,10 @@ fn run(r: *harness.Runner) anyerror!void {
     try checkBidirectional(harness.ids.zstd, harness.mode_xz, &zstdParams, r, .{ .encode = &lib.zstdCompress, .decode = &zstdRefDecode });
     try checkBidirectional(harness.ids.gzip, harness.mode_stream, &steps.noParams, r, .{ .encode = &lib.gzipCompress, .decode = &lib.gzipDecompress });
     try checkBidirectional(harness.ids.bzip2, harness.mode_stream, &steps.noParams, r, .{ .encode = &lib.bzip2Compress, .decode = &lib.bzip2Decompress });
-    r.lzma_dictionary = 1 << 20; // Matches xzRefEncode's dictionary.
-    try checkBidirectional(harness.ids.xz, harness.mode_xz, &xzParams, r, .{ .encode = &xzRefEncode, .decode = &lib.lzmaBufferDecode });
+    r.lzma_dictionary = 1 << 20;
+    if (!harness.leafVendorSkip(r, "the xz interop leg decodes through the raw lzma leaf, which the vendor leaf implementation does not serve.")) {
+        try checkBidirectional(harness.ids.xz, harness.mode_xz, &xzParams, r, .{ .encode = &xzRefEncode, .decode = &lib.lzmaBufferDecode });
+    }
 }
 
 pub const scenarios = harness.scenarios("interop", &.{

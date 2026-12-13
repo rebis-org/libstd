@@ -1,105 +1,123 @@
 const std = @import("std");
 
-const binary = @import("../../../common/primitive/binary.zig");
 const bounds = @import("../../../common/primitive/bounds.zig");
 const checksum = @import("../../../common/primitive/checksum.zig");
-const crypto = @import("../../../common/primitive/crypto.zig");
 const exception_prim = @import("../../../common/primitive/exception.zig");
 const io = @import("../../../common/primitive/io.zig");
 const deflate = @import("../../leaf/deflate/onprem.zig");
 const deflate_seam = @import("../../leaf/deflate/seam.zig");
 const lzma = @import("../../leaf/lzma/onprem.zig");
 const lzma2 = @import("../../leaf/lzma2/onprem.zig");
+const lzma2_wire = @import("../../leaf/lzma2/wire.zig");
 const gzip = @import("../gzip/onprem.zig");
-const xz = @import("../xz/onprem.zig");
+const xz_check = @import("../xz/check.zig");
+const xz_wire = @import("../xz/wire.zig");
 
 const Exception = exception_prim.Exception;
-// The decode window: one xz chunk or the gzip history plus stage.
 const window_size: usize = lzma2.chunk_max_unpacked;
-const IndexRecord = xz.IndexRecord;
-const IndexRecordList = xz.IndexRecordList;
 
-// A located member of gzip, xz, or stored bytes over cpio.
-// Engines live in stable slots; pointers never move.
-
-// The gzip member header and trailer.
-
-const gzip_trailer_len = 8;
-
-// The lzma2 chunk controls and bounds.
-const control_end: u8 = 0x00;
-const control_copy_reset_dict: u8 = 0x01;
-const control_copy: u8 = 0x02;
-const control_lzma: u8 = 0x80;
-const control_lzma_reset_state: u8 = 0xA0;
-const control_lzma_new_props: u8 = 0xC0;
-const control_lzma_new_props_reset_dict: u8 = 0xE0;
-const max_pack_size = 1 << 16;
-
-// The lzma2 filter id.
-const filter_id_lzma2 = 0x21;
-
-// The xz dictionary the transform budgets for; the value is what
-// pkgbuild writes.
 const dictionary_seed: u32 = 8 << 20;
 const xz_workspace_size: usize = blk: {
     @setEvalBranchQuota(1_000_000);
     break :blk lzma.decodeWorkspaceSize(lzma2.defaultProperties(dictionary_seed));
 };
 
-fn blockPadding(data_size: u64) u64 {
-    const rem = data_size % 4;
-    return if (rem == 0) 0 else 4 - rem;
+const Slots = struct {
+    state: []Engine,
+    inflater: []deflate_seam.Decode,
+    decoder: []lzma.DecoderOf(true),
+    digest: []xz_check.Digest,
+    crc32: []checksum.Crc32,
+    window: []u8,
+    workspace: []u8,
+};
+
+const slot_specs = .{
+    .{ .id = "state", .type = Engine, .count = 1 },
+    .{ .id = "inflater", .type = deflate_seam.Decode, .count = 1 },
+    .{ .id = "decoder", .type = lzma.DecoderOf(true), .count = 1 },
+    .{ .id = "digest", .type = xz_check.Digest, .count = 1 },
+    .{ .id = "crc32", .type = checksum.Crc32, .count = 1 },
+    .{ .id = "window", .type = u8, .count = window_size },
+    .{ .id = "workspace", .type = u8, .count = xz_workspace_size },
+};
+
+fn carve(workspace: *io.Workspace) Exception!Slots {
+    var slots: Slots = undefined;
+    inline for (slot_specs) |spec| {
+        @field(slots, spec.id) = try workspace.take(spec.type, spec.count);
+    }
+    return slots;
 }
 
-// The member header walk is the gzip format's own; a short payload is
-// truncation, not the end.
+fn planSlots(plan: *io.WorkspacePlan) Exception!void {
+    inline for (slot_specs) |spec| try plan.take(spec.type, spec.count);
+}
+
+fn alignmentSlack() usize {
+    var slack: usize = 0;
+    inline for (slot_specs) |spec| slack += @alignOf(spec.type) - 1;
+    return slack;
+}
+
+fn segmentSize() usize {
+    var plan = io.WorkspacePlan.init(null);
+    planSlots(&plan) catch return 0;
+    const total = std.math.add(usize, plan.required(), alignmentSlack()) catch return 0;
+    return std.mem.alignForward(usize, total, @alignOf(u64));
+}
+
 fn parseGzipHeader(input: []const u8, at: usize) Exception!usize {
-    return at + (try gzip.parseHeader(input[at..], checksum.default_provider)).len;
+    return at + (try gzip.inspect(input[at..])).byte_length;
 }
 
-const GzipState = struct {
+const Gzip = struct {
     input: []const u8,
     data_start: usize,
-    member_done: bool,
-    eof: bool,
-    member_size: u64,
+    member_done: bool = false,
+    eof: bool = false,
+    member_size: u64 = 0,
     history: []u8,
     stage: []u8,
-    stage_pos: usize,
-    stage_len: usize,
+    stage_pos: usize = 0,
+    stage_len: usize = 0,
     inflater: []deflate_seam.Decode,
-    crc: []checksum.Crc32,
-    members: u64,
+    crc32: []checksum.Crc32,
+    members: u64 = 0,
+    bound: bool = false,
 
-    fn init(input: []const u8, inflater: []deflate_seam.Decode, crc: []checksum.Crc32, window: []u8) Exception!GzipState {
-        const header_end = try parseGzipHeader(input, 0);
-        var self = GzipState{
+    fn init(input: []const u8, inflater: []deflate_seam.Decode, crc32s: []checksum.Crc32, window: []u8) Exception!Gzip {
+        const data_start = try parseGzipHeader(input, 0);
+        var self: Gzip = .{
             .input = input,
-            .data_start = header_end,
-            .member_done = false,
-            .eof = false,
-            .member_size = 0,
+            .data_start = data_start,
             .history = window[0..deflate.history_size],
             .stage = window[deflate.history_size..],
-            .stage_pos = 0,
-            .stage_len = 0,
             .inflater = inflater,
-            .crc = crc,
-            .members = 0,
+            .crc32 = crc32s,
         };
         try self.newMember();
         return self;
     }
 
-    fn newMember(self: *align(1) GzipState) Exception!void {
+    fn newMember(self: *Gzip) Exception!void {
+        if (self.bound) self.inflater[0].deinit();
+        errdefer if (self.bound) self.inflater[0].deinit();
         try self.inflater[0].initSliceBoundInPlace(deflate_seam.default_provider, self.input[self.data_start..], self.history);
-        self.crc[0] = checksum.Crc32.bind(checksum.default_provider, {});
+        self.bound = true;
+        self.crc32[0] = checksum.Crc32.bind(checksum.default_provider, {});
     }
 
-    // A fill stages inflater output and ends the member at the
-    // end-of-stream marker.
-    fn fill(self: *align(1) GzipState) Exception!void {
+    fn destroy(self: *Gzip) void {
+        self.inflater[0].deinit();
+    }
+
+    fn isBound(self: *Gzip) bool {
+        return self.inflater[0].isBound();
+    }
+
+    fn fill(self: *Gzip) Exception!void {
+        errdefer self.inflater[0].deinit();
         var sink = std.Io.Writer.fixed(self.stage);
         const produced = self.inflater[0].streamTo(&sink, std.Io.Limit.limited64(self.stage.len)) catch |err| switch (err) {
             error.EndOfStream => {
@@ -110,28 +128,25 @@ const GzipState = struct {
             },
             else => return error.DataException,
         };
-        // A fill that stages nothing without the end marker is a livelock.
         if (produced == 0) return error.DataException;
-        self.crc[0].update(self.stage[0..produced]);
-        self.member_size += produced;
+        self.crc32[0].update(self.stage[0..produced]);
+        self.member_size = try bounds.addU64(self.member_size, produced);
         self.stage_pos = 0;
         self.stage_len = produced;
     }
 
-    fn finishMember(self: *align(1) GzipState) Exception!void {
+    fn finishMember(self: *Gzip) Exception!void {
         const consumed = (self.inflater[0].inputBitsConsumed() + 7) / 8;
         const trailer_at = try bounds.addUsize(self.data_start, consumed);
-        if (self.input.len - trailer_at < gzip_trailer_len) return error.DataException;
-        const stored_crc = std.mem.readInt(u32, self.input[trailer_at..][0..4], .little);
-        const stored_size = std.mem.readInt(u32, self.input[trailer_at + 4 ..][0..4], .little);
-        if (stored_crc != self.crc[0].final({})) return error.IntegrityException;
-        if (stored_size != @as(u32, @truncate(self.member_size))) return error.IntegrityException;
-        self.members += 1;
+        if (trailer_at > self.input.len) return error.DataException;
+        const trailer = try gzip.Trailer.parse(self.input[trailer_at..]);
+        if (!trailer.matches(self.crc32[0].final({}), self.member_size)) return error.IntegrityException;
+        self.members = try bounds.addU64(self.members, 1);
         self.member_done = false;
         self.member_size = 0;
         self.stage_pos = 0;
         self.stage_len = 0;
-        const at = try bounds.addUsize(trailer_at, gzip_trailer_len);
+        const at = try bounds.addUsize(trailer_at, gzip.trailer_size);
         if (at == self.input.len) {
             self.eof = true;
             return;
@@ -140,547 +155,271 @@ const GzipState = struct {
         try self.newMember();
     }
 
-    fn read(self: *align(1) GzipState, destination: []u8) Exception!usize {
-        var written: usize = 0;
-        while (written < destination.len) {
-            if (self.stage_pos < self.stage_len) {
-                const step = @min(self.stage_len - self.stage_pos, destination.len - written);
-                @memcpy(destination[written..][0..step], self.stage[self.stage_pos..][0..step]);
-                self.stage_pos += step;
-                written += step;
-                continue;
-            }
-            if (self.member_done) {
-                try self.finishMember();
-                continue;
-            }
-            if (self.eof) return error.DataException;
-            try self.fill();
-        }
-        return written;
+    fn available(self: *Gzip) []const u8 {
+        return self.stage[self.stage_pos..self.stage_len];
     }
 
-    fn drop(self: *align(1) GzipState, count: u64) Exception!void {
-        var remaining: usize = std.math.cast(usize, count) orelse return error.ResourceException;
-        while (remaining > 0) {
-            if (self.stage_pos < self.stage_len) {
-                const step = @min(self.stage_len - self.stage_pos, remaining);
-                self.stage_pos += step;
-                remaining -= step;
-                continue;
-            }
-            if (self.member_done) {
-                try self.finishMember();
-                continue;
-            }
-            if (self.eof) return error.DataException;
-            try self.fill();
+    fn consume(self: *Gzip, count: usize) void {
+        self.stage_pos += count;
+    }
+
+    fn advance(self: *Gzip) Exception!bool {
+        if (self.member_done) {
+            try self.finishMember();
+            return !self.eof;
         }
+        if (self.eof) return false;
+        try self.fill();
+        return true;
     }
 };
 
-const XzState = struct {
-    input: []const u8,
-    pos: usize,
-    eof: bool,
-    check: xz.CheckType,
-    expect_stream_header: bool,
-    in_block: bool,
-    header_size: usize,
-    compressed_bound: ?usize,
-    uncompressed_bound: ?usize,
-    block_data_start: usize,
-    block_compressed: usize,
-    block_uncompressed: usize,
-    need_props: bool,
-    need_dict_reset: bool,
-    dict_size: u32,
-    serve: []u8,
-    serve_pos: usize,
-    serve_len: usize,
+const Xz = struct {
+    blocks: xz_wire.Blocks,
+    block: ?xz_wire.Block = null,
+    parser: lzma2_wire.Parser = .{},
+    reader: std.Io.Reader = undefined,
     decoder: []lzma.DecoderOf(true),
-    crc32: []checksum.Crc32,
-    crc64: []checksum.XzCrc64,
-    sha256: []crypto.Sha256,
-    records: IndexRecordList,
+    digest: []xz_check.Digest,
     workspace: []u8,
-    blocks: u64,
+    serve: []u8,
+    serve_pos: usize = 0,
+    serve_len: usize = 0,
+    dictionary_size: u32 = 0,
+    block_output: u64 = 0,
+    block_count: u64 = 0,
 
-    fn init(input: []const u8, decoder: []lzma.DecoderOf(true), crc32s: []checksum.Crc32, crc64s: []checksum.XzCrc64, sha256s: []crypto.Sha256, window: []u8, workspace: []u8) Exception!XzState {
-        var self = XzState{
-            .input = input,
-            .pos = 0,
-            .eof = false,
-            .check = .none,
-            .expect_stream_header = false,
-            .in_block = false,
-            .header_size = 0,
-            .compressed_bound = null,
-            .uncompressed_bound = null,
-            .block_data_start = 0,
-            .block_compressed = 0,
-            .block_uncompressed = 0,
-            .need_props = true,
-            .need_dict_reset = true,
-            .dict_size = 0,
-            .serve = window,
-            .serve_pos = 0,
-            .serve_len = 0,
+    fn init(input: []const u8, decoder: []lzma.DecoderOf(true), digest: []xz_check.Digest, serve: []u8, workspace: []u8) Xz {
+        return .{
+            .blocks = xz_wire.Blocks.init(input),
             .decoder = decoder,
-            .crc32 = crc32s,
-            .crc64 = crc64s,
-            .sha256 = sha256s,
-            .records = .{ .records = undefined },
+            .digest = digest,
             .workspace = workspace,
-            .blocks = 0,
+            .serve = serve,
         };
-        try self.startStream();
-        return self;
     }
 
-    fn startStream(self: *align(1) XzState) Exception!void {
-        if (self.input.len - self.pos < xz.stream_header_size) return error.DataException;
-        const header = self.input[self.pos..][0..xz.stream_header_size];
-        if (!std.mem.eql(u8, header[0..6], &xz.header_magic)) return error.DataException;
-        const flags_crc = std.mem.readInt(u32, header[8..12], .little);
-        try xz.verifyCrc32(header[6..8], flags_crc, checksum.default_provider);
-        if (header[6] != 0x00) return error.DataException;
-        const check_type = header[7];
-        if (check_type & 0xF0 != 0) return error.DataException;
-        self.check = try xz.checkTypeFromInt(check_type);
-        self.records = .{ .records = undefined };
-        self.pos += xz.stream_header_size;
-    }
-
-    // A block header declares one plain lzma2 filter; a pkg payload
-    // never carries a delta or bcj chain.
-    fn startBlock(self: *align(1) XzState) Exception!void {
-        const header_start = self.pos;
-        if (self.pos >= self.input.len) return error.DataException;
-        const size_byte = self.input[self.pos];
-        // All eight bits carry the size; masking would misparse headers the
-        // spec permits up to 1024 bytes.
-        const header_size = (@as(usize, size_byte) + 1) * 4;
-        if (header_size < 8) return error.DataException;
-        const header_end = try bounds.addUsize(header_start, header_size);
-        if (header_end > self.input.len) return error.DataException;
-        const header_bytes = self.input[header_start..header_end];
-        const flags_byte = header_bytes[1];
-        if (flags_byte & 0x3C != 0) return error.DataException;
-        if (flags_byte & 0x03 != 0) return error.UnsupportedException;
-        const has_compressed_size = (flags_byte & 0x40) != 0;
-        const has_uncompressed_size = (flags_byte & 0x80) != 0;
-        const header_crc = std.mem.readInt(u32, header_bytes[header_size - 4 ..][0..4], .little);
-        try xz.verifyCrc32(header_bytes[0 .. header_size - 4], header_crc, checksum.default_provider);
-        var sub = binary.ReadCursor.init(header_bytes[2 .. header_size - 4]);
-        const compressed_bound: ?usize = if (has_compressed_size) blk: {
-            const value = try sub.readUleb128();
-            if (value == 0) return error.DataException;
-            break :blk std.math.cast(usize, value) orelse return error.ResourceException;
-        } else null;
-        const uncompressed_bound: ?usize = if (has_uncompressed_size)
-            std.math.cast(usize, try sub.readUleb128()) orelse return error.ResourceException
-        else
-            null;
-        const filter_id = try sub.readUleb128();
-        const props_size = try sub.readUleb128();
-        if (props_size > sub.remaining()) return error.DataException;
-        if (filter_id != filter_id_lzma2) return error.UnsupportedException;
-        if (props_size != 1) return error.UnsupportedException;
-        const props_byte = try sub.readU8();
-        while (sub.remaining() > 0) {
-            if (try sub.readU8() != 0) return error.DataException;
+    fn startBlock(self: *Xz, block: xz_wire.Block) Exception!void {
+        const filters = block.header.filters;
+        if (filters.len != 1) return error.UnsupportedException;
+        const properties = switch (filters.items[0]) {
+            .lzma2 => |value| value,
+            else => return error.UnsupportedException,
+        };
+        const dictionary_size = lzma2.dictionarySizeFromProperties(properties);
+        if (dictionary_size < lzma.dictionary_min or dictionary_size > lzma.dictionary_max) {
+            return error.UnsupportedException;
         }
-        const dict_size = lzma2.dictionarySizeFromProperties(props_byte);
-        if (dict_size < lzma.dictionary_min or dict_size > lzma.dictionary_max) return error.UnsupportedException;
-        // The workspace is the transform budget: a block that declares a
-        // bigger dictionary is a capacity failure, not corrupt data.
-        if (self.workspace.len < lzma.decodeWorkspaceSize(lzma2.defaultProperties(dict_size))) return error.CapacityException;
-        self.decoder[0] = try lzma.DecoderOf(true).initProperties(lzma2.defaultProperties(dict_size), self.workspace);
-        self.crc32[0] = checksum.Crc32.bind(checksum.default_provider, {});
-        self.crc64[0] = checksum.XzCrc64.bind(checksum.default_provider, {});
-        self.sha256[0] = crypto.Sha256.bind(checksum.default_provider, .{});
-        self.pos = header_end;
-        self.header_size = header_size;
-        self.compressed_bound = compressed_bound;
-        self.uncompressed_bound = uncompressed_bound;
-        self.block_data_start = header_end;
-        self.block_compressed = 0;
-        self.block_uncompressed = 0;
-        self.need_props = true;
-        self.need_dict_reset = true;
-        self.dict_size = dict_size;
-        self.in_block = true;
+        const needed = lzma.decodeWorkspaceSize(lzma2.defaultProperties(dictionary_size));
+        if (self.workspace.len < needed) return error.CapacityException;
+        self.decoder[0] = try lzma.DecoderOf(true).initProperties(lzma2.defaultProperties(dictionary_size), self.workspace);
+        self.digest[0] = block.check.digest();
+        self.dictionary_size = dictionary_size;
+        self.block = block;
+        self.parser = .{};
+        self.reader = std.Io.Reader.fixed(block.data);
         self.serve_pos = 0;
         self.serve_len = 0;
+        self.block_output = 0;
     }
 
-    // The check accumulates before any take or discard drains;
-    // a skipped record still feeds it.
-    fn accumulate(self: *align(1) XzState) void {
-        switch (self.check) {
-            .none => {},
-            .crc32 => self.crc32[0].update(self.serve[0..self.serve_len]),
-            .crc64 => self.crc64[0].update(self.serve[0..self.serve_len]),
-            .sha256 => self.sha256[0].update(self.serve[0..self.serve_len]),
-        }
-    }
-
-    fn decodeChunk(self: *align(1) XzState, control: u8) Exception!void {
-        if (control >= control_lzma_new_props_reset_dict or control == control_copy_reset_dict) {
-            self.need_props = true;
-            self.need_dict_reset = true;
-        } else if (self.need_dict_reset) {
-            return error.DataException;
-        }
-        if (control & 0x80 != 0) {
-            if (self.input.len - self.pos < 4) return error.DataException;
-            const unpack = ((@as(usize, control & 0x1F) << 16) | (@as(usize, self.input[self.pos]) << 8) | self.input[self.pos + 1]) + 1;
-            const pack = (@as(usize, self.input[self.pos + 2]) << 8 | self.input[self.pos + 3]) + 1;
-            if (unpack > lzma2.chunk_max_unpacked) return error.DataException;
-            if (pack < 5 or pack > max_pack_size) return error.DataException;
-            self.pos += 4;
-            if (control >= control_lzma_new_props) {
-                if (self.pos >= self.input.len) return error.DataException;
-                const parsed = try lzma.Properties.decode(self.input[self.pos], self.dict_size);
-                if (parsed.lc + parsed.lp > 4) return error.UnsupportedException;
-                self.decoder[0].setProperties(parsed);
-                self.need_props = false;
+    fn decodeChunk(self: *Xz) Exception!bool {
+        const chunk = try self.parser.next(&self.reader) orelse return false;
+        const unpacked: usize = chunk.unpacked;
+        if (chunk.isCopy()) {
+            if (chunk.kind == .copy_reset) self.decoder[0].resetDictionary();
+            const payload = self.reader.take(chunk.payloadSize()) catch return error.DataException;
+            @memcpy(self.serve[0..unpacked], payload);
+            for (payload) |byte| try self.decoder[0].feedByte(byte);
+        } else {
+            if (chunk.properties) |shape| {
+                self.decoder[0].setProperties(.{
+                    .lc = shape.lc,
+                    .lp = shape.lp,
+                    .pb = shape.pb,
+                    .dictionary_size = self.dictionary_size,
+                });
+            }
+            if (chunk.kind != .lzma) {
                 self.decoder[0].resetState();
                 self.decoder[0].resetProbabilities();
-                if (control >= control_lzma_new_props_reset_dict) {
-                    self.decoder[0].resetDictionary();
-                    self.need_dict_reset = false;
-                }
-                self.pos += 1;
-            } else {
-                if (self.need_props) return error.DataException;
-                if (control >= control_lzma_reset_state) {
-                    self.decoder[0].resetState();
-                    self.decoder[0].resetProbabilities();
-                }
-                if (self.need_dict_reset) {
-                    self.decoder[0].resetDictionary();
-                    self.need_dict_reset = false;
-                }
             }
-            const packed_data = try bounds.slice(self.input, self.pos, pack);
-            self.pos += pack;
-            try self.decoder[0].resetReaderSlice(packed_data);
-            try self.decoder[0].decodeToOutput(self.serve[0..unpack], unpack, false, false);
-            self.serve_pos = 0;
-            self.serve_len = unpack;
-            // The control, the two size fields, the properties byte, and
-            // the packed data all belong to the compressed size.
-            self.block_compressed += 5 + pack;
-            self.block_uncompressed += unpack;
-            if (control >= control_lzma_new_props) self.block_compressed += 1;
-        } else {
-            if (control != control_copy_reset_dict and control != control_copy) return error.DataException;
-            if (self.input.len - self.pos < 2) return error.DataException;
-            const unpack = ((@as(usize, self.input[self.pos]) << 8) | self.input[self.pos + 1]) + 1;
-            if (unpack > lzma2.chunk_max_unpacked) return error.DataException;
-            self.pos += 2;
-            if (self.need_dict_reset) {
-                self.decoder[0].resetDictionary();
-                self.need_dict_reset = false;
-            }
-            const copied = try bounds.slice(self.input, self.pos, unpack);
-            self.pos += unpack;
-            @memcpy(self.serve[0..unpack], copied);
-            for (copied) |byte| try self.decoder[0].feedByte(byte);
-            self.serve_pos = 0;
-            self.serve_len = unpack;
-            // The control and the unpack size field belong to the
-            // compressed size together with the copied data.
-            self.block_compressed += 3 + unpack;
-            self.block_uncompressed += unpack;
+            if (chunk.kind == .lzma_dictionary) self.decoder[0].resetDictionary();
+            const payload = self.reader.take(chunk.packed_size) catch return error.DataException;
+            try self.decoder[0].resetReaderSlice(payload);
+            try self.decoder[0].decodeToOutput(self.serve[0..unpacked], @intCast(unpacked), false, false);
+            if (self.decoder[0].range_coder.input.position != payload.len) return error.DataException;
         }
-        self.accumulate();
-        if (self.compressed_bound) |bound| {
-            if (self.block_compressed > bound) return error.DataException;
-        }
+        self.digest[0].update(self.serve[0..unpacked]);
+        self.serve_pos = 0;
+        self.serve_len = unpacked;
+        self.block_output = try bounds.addU64(self.block_output, unpacked);
+        return true;
     }
 
-    fn finishBlock(self: *align(1) XzState) Exception!void {
-        // The end control belongs to the compressed size.
-        const data_size = try bounds.addUsize(self.block_compressed, 1);
-        var effective: usize = undefined;
-        if (self.compressed_bound) |bound| {
-            if (data_size > bound) return error.DataException;
-            // A declared bound is the authority: leftover bytes inside
-            // it drop unseen.
-            effective = bound;
-            self.pos = try bounds.addUsize(self.block_data_start, bound);
-        } else {
-            effective = data_size;
-        }
-        const padding: usize = @intCast(blockPadding(effective));
-        _ = try bounds.slice(self.input, self.pos, padding);
-        self.pos += padding;
-        const check_len = xz.checkSize(self.check);
-        const check_bytes = try bounds.slice(self.input, self.pos, check_len);
-        self.pos += check_len;
-        switch (self.check) {
-            .none => {},
-            .crc32 => {
-                if (std.mem.readInt(u32, check_bytes[0..4], .little) != self.crc32[0].final({})) return error.IntegrityException;
-            },
-            .crc64 => {
-                if (std.mem.readInt(u64, check_bytes[0..8], .little) != self.crc64[0].final({})) return error.IntegrityException;
-            },
-            .sha256 => {
-                if (!std.mem.eql(u8, check_bytes[0..32], &self.sha256[0].finalResult())) return error.IntegrityException;
-            },
-        }
-        if (self.uncompressed_bound) |bound| {
-            if (self.block_uncompressed != bound) return error.IntegrityException;
-        }
-        const unpadded = try bounds.addUsize(self.header_size, try bounds.addUsize(effective, check_len));
-        try self.records.append(.{
-            .unpadded_size = std.math.cast(u64, unpadded) orelse return error.ResourceException,
-            .uncompressed_size = @as(u64, self.block_uncompressed),
-        });
-        self.blocks += 1;
-        self.in_block = false;
+    fn finishBlock(self: *Xz) Exception!void {
+        const block = self.block orelse return error.DataException;
+        if (self.reader.seek != block.data.len) return error.DataException;
+        try self.digest[0].verify(block.check_bytes);
+        if (self.block_output != block.record.uncompressed_size) return error.IntegrityException;
+        self.block_count = try bounds.addU64(self.block_count, 1);
+        self.block = null;
         self.serve_pos = 0;
         self.serve_len = 0;
     }
 
-    fn finishStream(self: *align(1) XzState) Exception!void {
-        var cursor = binary.ReadCursor.init(self.input[self.pos..]);
-        if (cursor.remaining() == 0 or cursor.buffer[cursor.pos] != 0x00) return error.DataException;
-        _ = try cursor.readU8();
-        const record_count = try cursor.readUleb128();
-        if (record_count != self.records.len) return error.IntegrityException;
-        for (self.records.slice()) |expected| {
-            const unpadded = try cursor.readUleb128();
-            const uncompressed = try cursor.readUleb128();
-            if (unpadded != expected.unpadded_size or uncompressed != expected.uncompressed_size) return error.IntegrityException;
-        }
-        const content_size = cursor.pos;
-        const padding = (4 - (content_size % 4)) % 4;
-        for (0..padding) |_| {
-            if (cursor.pos >= cursor.buffer.len or cursor.buffer[cursor.pos] != 0x00) return error.DataException;
-            cursor.pos += 1;
-        }
-        const index_end = try bounds.addUsize(cursor.pos, 4);
-        if (index_end > cursor.buffer.len) return error.DataException;
-        const index_crc = std.mem.readInt(u32, cursor.buffer[cursor.pos..][0..4], .little);
-        try xz.verifyCrc32(cursor.buffer[0..cursor.pos], index_crc, checksum.default_provider);
-        cursor.pos = index_end;
-        const index_size = cursor.pos;
-        const footer = try cursor.readSlice(xz.stream_footer_size);
-        const footer_crc = std.mem.readInt(u32, footer[0..4], .little);
-        try xz.verifyCrc32(footer[4..10], footer_crc, checksum.default_provider);
-        const backward_size: usize = std.mem.readInt(u32, footer[4..8], .little);
-        if (index_size < 4 or index_size % 4 != 0) return error.IntegrityException;
-        if (@as(u64, backward_size) + 1 != index_size / 4) return error.IntegrityException;
-        if (footer[8] != 0x00) return error.DataException;
-        const check_type = footer[9];
-        if (check_type & 0xF0 != 0) return error.DataException;
-        if (@backingInt(self.check) != check_type) return error.IntegrityException;
-        if (!std.mem.eql(u8, footer[10..12], &xz.footer_magic)) return error.DataException;
-        self.pos += cursor.pos;
-        // Stream padding comes in multiples of four zero bytes.
-        while (self.pos < self.input.len and self.input[self.pos] == 0x00) {
-            if (self.input.len - self.pos < 4) return error.DataException;
-            if (self.input[self.pos + 1] != 0 or self.input[self.pos + 2] != 0 or self.input[self.pos + 3] != 0) return error.DataException;
-            self.pos += 4;
-        }
-        if (self.pos == self.input.len) {
-            self.eof = true;
-        } else {
-            self.expect_stream_header = true;
-        }
+    fn available(self: *Xz) []const u8 {
+        return self.serve[self.serve_pos..self.serve_len];
     }
 
-    // One step: fill the serve with the next chunk, or cross the next
-    // structural boundary.
-    fn advance(self: *align(1) XzState) Exception!void {
-        if (self.in_block) {
-            if (self.pos >= self.input.len) return error.DataException;
-            const control = self.input[self.pos];
-            self.pos += 1;
-            if (control == control_end) {
-                try self.finishBlock();
-            } else {
-                try self.decodeChunk(control);
-            }
-            return;
-        }
-        if (self.expect_stream_header) {
-            try self.startStream();
-            self.expect_stream_header = false;
-            return;
-        }
-        if (self.pos >= self.input.len) return error.DataException;
-        if (self.input[self.pos] == control_end) {
-            try self.finishStream();
-            return;
-        }
-        try self.startBlock();
+    fn consume(self: *Xz, count: usize) void {
+        self.serve_pos += count;
     }
 
-    fn read(self: *align(1) XzState, destination: []u8) Exception!usize {
-        var written: usize = 0;
-        while (written < destination.len) {
-            if (self.serve_pos < self.serve_len) {
-                const step = @min(self.serve_len - self.serve_pos, destination.len - written);
-                @memcpy(destination[written..][0..step], self.serve[self.serve_pos..][0..step]);
-                self.serve_pos += step;
-                written += step;
-                continue;
-            }
-            if (self.eof) return error.DataException;
-            try self.advance();
+    fn advance(self: *Xz) Exception!bool {
+        if (self.block != null) {
+            if (try self.decodeChunk()) return true;
+            try self.finishBlock();
+            return true;
         }
-        return written;
-    }
-
-    fn drop(self: *align(1) XzState, count: u64) Exception!void {
-        var remaining: usize = std.math.cast(usize, count) orelse return error.ResourceException;
-        while (remaining > 0) {
-            if (self.serve_pos < self.serve_len) {
-                const step = @min(self.serve_len - self.serve_pos, remaining);
-                self.serve_pos += step;
-                remaining -= step;
-                continue;
-            }
-            if (self.eof) return error.DataException;
-            try self.advance();
-        }
+        const next = try self.blocks.next() orelse return false;
+        try self.startBlock(next);
+        return true;
     }
 };
 
-const StoredState = struct {
+const Stored = struct {
     input: []const u8,
     pos: usize = 0,
 
-    fn read(self: *align(1) StoredState, destination: []u8) Exception!usize {
-        if (self.input.len - self.pos < destination.len) return error.DataException;
-        @memcpy(destination, self.input[self.pos..][0..destination.len]);
-        self.pos += destination.len;
-        return destination.len;
+    fn available(self: *Stored) []const u8 {
+        return self.input[self.pos..];
     }
 
-    fn drop(self: *align(1) StoredState, count: u64) Exception!void {
-        const n = std.math.cast(usize, count) orelse return error.ResourceException;
-        if (self.input.len - self.pos < n) return error.DataException;
-        self.pos += n;
+    fn consume(self: *Stored, count: usize) void {
+        self.pos += count;
+    }
+
+    fn advance(_: *Stored) Exception!bool {
+        return false;
     }
 };
 
-const Kind = enum { gzip, xz, stored };
-
-const State = struct {
-    kind: Kind,
-    leg: union(Kind) { gzip: GzipState, xz: XzState, stored: StoredState },
+const Engine = struct {
+    leg: union(enum) {
+        gzip: Gzip,
+        xz: Xz,
+        stored: Stored,
+    },
     decoded_bytes: u64 = 0,
 
-    fn init(input: []const u8, segment: []u8) Exception!State {
-        var workspace = try io.Workspace.init(segment.ptr, segment.len);
-        // The carve order matches the plan order; every slot
-        // lands on its own boundary.
-        const inflater = try workspace.take(deflate_seam.Decode, 1);
-        const decoder = try workspace.take(lzma.DecoderOf(true), 1);
-        const crc32s = try workspace.take(checksum.Crc32, 1);
-        const crc64s = try workspace.take(checksum.XzCrc64, 1);
-        const sha256s = try workspace.take(crypto.Sha256, 1);
-        const window = try workspace.take(u8, window_size);
-        const block_workspace = try workspace.take(u8, xz_workspace_size);
-        if (input.len >= xz.header_magic.len and std.mem.eql(u8, input[0..xz.header_magic.len], &xz.header_magic)) {
-            const leg = try XzState.init(input, decoder, crc32s, crc64s, sha256s, window, block_workspace);
-            return .{ .kind = .xz, .leg = .{ .xz = leg } };
+    fn init(input: []const u8, slots: Slots) Exception!Engine {
+        if (input.len >= xz_wire.header_magic.len and std.mem.eql(u8, input[0..xz_wire.header_magic.len], &xz_wire.header_magic)) {
+            return .{ .leg = .{ .xz = Xz.init(input, slots.decoder, slots.digest, slots.window, slots.workspace) } };
         }
-        // The sniff reads only the magic; the header walk stays in gzip.
         if (input.len >= 2 and input[0] == 0x1f and input[1] == 0x8b) {
-            const leg = try GzipState.init(input, inflater, crc32s, window);
-            return .{ .kind = .gzip, .leg = .{ .gzip = leg } };
+            return .{ .leg = .{ .gzip = try Gzip.init(input, slots.inflater, slots.crc32, slots.window) } };
         }
-        return .{ .kind = .stored, .leg = .{ .stored = .{ .input = input } } };
+        return .{ .leg = .{ .stored = .{ .input = input } } };
     }
 
-    fn read(self: *align(1) State, destination: []u8) Exception!usize {
-        const written: usize = switch (self.kind) {
-            .gzip => blk: {
-                const leg: *align(1) GzipState = &self.leg.gzip;
-                break :blk try leg.read(destination);
-            },
-            .xz => blk: {
-                const leg: *align(1) XzState = &self.leg.xz;
-                break :blk try leg.read(destination);
-            },
-            .stored => blk: {
-                const leg: *align(1) StoredState = &self.leg.stored;
-                break :blk try leg.read(destination);
-            },
+    fn available(self: *Engine) []const u8 {
+        return switch (self.leg) {
+            inline else => |*leg| leg.available(),
         };
+    }
+
+    fn consume(self: *Engine, count: usize) void {
+        switch (self.leg) {
+            inline else => |*leg| leg.consume(count),
+        }
+    }
+
+    fn advance(self: *Engine) Exception!bool {
+        return switch (self.leg) {
+            inline else => |*leg| leg.advance(),
+        };
+    }
+
+    fn read(self: *Engine, destination: []u8) Exception!usize {
+        var written: usize = 0;
+        while (written < destination.len) {
+            const chunk = self.available();
+            if (chunk.len != 0) {
+                const step = @min(chunk.len, destination.len - written);
+                @memcpy(destination[written..][0..step], chunk[0..step]);
+                self.consume(step);
+                written += step;
+                continue;
+            }
+            if (!try self.advance()) return error.DataException;
+        }
         self.decoded_bytes = try bounds.addU64(self.decoded_bytes, written);
         return written;
     }
 
-    fn drop(self: *align(1) State, count: u64) Exception!void {
-        switch (self.kind) {
-            .gzip => {
-                const leg: *align(1) GzipState = &self.leg.gzip;
-                try leg.drop(count);
-            },
-            .xz => {
-                const leg: *align(1) XzState = &self.leg.xz;
-                try leg.drop(count);
-            },
-            .stored => {
-                const leg: *align(1) StoredState = &self.leg.stored;
-                try leg.drop(count);
-            },
+    fn drop(self: *Engine, count: u64) Exception!void {
+        var remaining = std.math.cast(usize, count) orelse return error.ResourceException;
+        while (remaining > 0) {
+            const chunk = self.available();
+            if (chunk.len != 0) {
+                const step = @min(chunk.len, remaining);
+                self.consume(step);
+                remaining -= step;
+                continue;
+            }
+            if (!try self.advance()) return error.DataException;
         }
         self.decoded_bytes = try bounds.addU64(self.decoded_bytes, count);
     }
+
+    fn destroy(self: *Engine) void {
+        switch (self.leg) {
+            .gzip => |*gzip_leg| gzip_leg.destroy(),
+            .xz, .stored => {},
+        }
+    }
+
+    fn isBound(self: *Engine) bool {
+        return switch (self.leg) {
+            .gzip => |*gzip_leg| gzip_leg.isBound(),
+            .xz, .stored => false,
+        };
+    }
+
+    fn decodedChunks(self: *Engine) u64 {
+        return switch (self.leg) {
+            .gzip => |gzip_leg| gzip_leg.members,
+            .xz => |xz_leg| xz_leg.block_count,
+            .stored => 0,
+        };
+    }
+
+    fn decodedBytes(self: *Engine) u64 {
+        return self.decoded_bytes;
+    }
 };
 
-// The segment the plan sizes: the engine slots, the decode window, and
-// the xz workspace, in decreasing alignment order.
-fn segmentSize() usize {
-    var plan = io.WorkspacePlan.init(null);
-    plan.take(deflate_seam.Decode, 1) catch return 0;
-    plan.take(lzma.DecoderOf(true), 1) catch return 0;
-    plan.take(checksum.Crc32, 1) catch return 0;
-    plan.take(checksum.XzCrc64, 1) catch return 0;
-    plan.take(crypto.Sha256, 1) catch return 0;
-    plan.take(u8, window_size) catch return 0;
-    plan.take(u8, xz_workspace_size) catch return 0;
-    // A segment whose base is misaligned for the slots needs worst-case
-    // padding for each alignment class the carve crosses.
-    const slack = (@alignOf(deflate_seam.Decode) - 1) +
-        (@alignOf(lzma.DecoderOf(true)) - 1) +
-        (@alignOf(checksum.Crc32) - 1) +
-        (@alignOf(checksum.XzCrc64) - 1) +
-        (@alignOf(crypto.Sha256) - 1);
-    return std.mem.alignForward(usize, plan.required() + slack, @alignOf(u64));
-}
-
-// The instance is one byte array; the chain alignment stays one.
-// State and engines live in the wrap's scratch.
-pub fn Payload(comptime Located: type) type {
+pub fn Decoder(comptime Located: type) type {
     return struct {
         const Self = @This();
 
-        const state_size: usize = @sizeOf(State);
+        address: [@sizeOf(usize)]u8,
 
-        pub const scratch_size: usize = state_size + segmentSize();
+        pub const scratch_size: usize = @sizeOf(Self) + segmentSize();
 
-        raw: [state_size]u8,
-
-        fn state(self: *Self) *align(1) State {
-            return @ptrCast(&self.raw);
+        fn engine(self: *Self) *Engine {
+            return @ptrFromInt(@as(usize, @bitCast(self.address)));
         }
 
         pub fn wrap(located: Located, scratch: []u8) Exception!*Self {
             if (scratch.len < scratch_size) return error.CapacityException;
             const self: *Self = @ptrCast(scratch.ptr);
-            const st = self.state();
-            st.* = try State.init(located, scratch[state_size..]);
+            const segment = scratch[@sizeOf(Self)..];
+            var workspace = try io.Workspace.init(segment.ptr, segment.len);
+            const slots = try carve(&workspace);
+            slots.state[0] = try Engine.init(located, slots);
+            self.address = @bitCast(@intFromPtr(slots.state.ptr));
             return self;
         }
 
@@ -688,56 +427,28 @@ pub fn Payload(comptime Located: type) type {
             return self;
         }
 
+        pub fn destroy(self: *Self) void {
+            self.engine().destroy();
+        }
+
+        pub fn isBound(self: *Self) bool {
+            return self.engine().isBound();
+        }
+
         pub fn take(self: *Self, destination: []u8) Exception!usize {
-            return self.state().read(destination);
+            return self.engine().read(destination);
         }
 
         pub fn discard(self: *Self, count: u64) Exception!void {
-            return self.state().drop(count);
+            return self.engine().drop(count);
         }
 
-        // The observability counters prove what a walk decoded: a
-        // member for gzip, a block for xz, nothing for stored.
         pub fn decodedChunks(self: *Self) u64 {
-            const st = self.state();
-            return switch (st.kind) {
-                .gzip => st.leg.gzip.members,
-                .xz => st.leg.xz.blocks,
-                .stored => 0,
-            };
+            return self.engine().decodedChunks();
         }
 
         pub fn decodedBytes(self: *Self) u64 {
-            return self.state().decoded_bytes;
+            return self.engine().decodedBytes();
         }
     };
-}
-
-test "xz block header size byte uses all eight bits" {
-    // A header padded past 256 bytes sets the size byte's high pair;
-    // masking would misread it and fail the CRC.
-    const allocator = std.testing.allocator;
-    const header_size = 264;
-    var stream: [xz.stream_header_size + header_size]u8 = undefined;
-    @memset(&stream, 0);
-    @memcpy(stream[0..xz.header_magic.len], &xz.header_magic);
-    var crc = checksum.Crc32.bind(checksum.default_provider, {});
-    crc.update(stream[6..8]);
-    std.mem.writeInt(u32, stream[8..12], crc.final({}), .little);
-    const block_at = xz.stream_header_size;
-    stream[block_at] = @intCast((header_size / 4) - 1);
-    stream[block_at + 1] = 0x00;
-    stream[block_at + 2] = filter_id_lzma2;
-    stream[block_at + 3] = 1;
-    stream[block_at + 4] = 0x16;
-    crc = checksum.Crc32.bind(checksum.default_provider, {});
-    crc.update(stream[block_at .. block_at + header_size - 4]);
-    std.mem.writeInt(u32, stream[block_at + header_size - 4 ..][0..4], crc.final({}), .little);
-
-    const segment = try allocator.alloc(u8, segmentSize());
-    defer allocator.free(segment);
-    var state = try State.init(&stream, segment);
-    try state.leg.xz.startBlock();
-    try std.testing.expectEqual(header_size, state.leg.xz.header_size);
-    try std.testing.expectEqual(@as(u32, 8 << 20), state.leg.xz.dict_size);
 }

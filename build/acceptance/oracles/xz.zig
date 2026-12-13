@@ -108,7 +108,6 @@ fn runCombined(r: *Runner) !void {
     var stream2: [4096]u8 = undefined;
     var combined: [8192]u8 = undefined;
     var output: [4096]u8 = undefined;
-    // Capture before this write replaces r.encoded_len.
     const stream1_size = r.encoded_len;
     @memcpy(stream1[0..stream1_size], r.encoded[0..stream1_size]);
     _ = harness.call(r, harness.ids.query, &.{
@@ -231,6 +230,7 @@ fn runEdgeCases(r: *Runner) !void {
 }
 
 pub fn runRoundtrip(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     setupXz(r);
     corpus.fillTiled(r.corpus_index, &xz_corpus);
     corpus.fillTiled(r.corpus_index, &xz_payload_a);
@@ -303,6 +303,7 @@ fn runFilterCases(r: *Runner) !void {
 }
 
 pub fn runFilters(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     setupXz(r);
     corpus.fillTiled(r.corpus_index, &xz_corpus);
     try runFilterCases(r);
@@ -416,6 +417,7 @@ fn runOptionalBody(r: *Runner) !void {
 }
 
 pub fn runOptional(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     setupXz(r);
     corpus.fillTiled(r.corpus_index, &xz_payload_a);
     corpus.fillTiled(r.corpus_index, &xz_payload_b);
@@ -480,8 +482,7 @@ fn runEncodeInvalidFilter(r: *Runner) !void {
 }
 
 fn runEncodeMultistream(r: *Runner) !void {
-    // Recorded incompleteness: stdlib lzma2 accumulates until a dictionary reset, and this encoder resets once.
-    if (harness.leaf_offprem_default) return;
+    if (harness.leafArmSkip(r, "the non-onprem leaf implementation resets its lzma2 dictionary before the multistream boundary.")) return;
     const allocator = std.heap.page_allocator;
     const big_payload = try allocator.alloc(u8, 6 * 1024 * 1024);
     defer allocator.free(big_payload);
@@ -510,6 +511,7 @@ fn runEncodeMultistream(r: *Runner) !void {
 }
 
 pub fn runEncode(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     setupXz(r);
     corpus.fillTiled(r.corpus_index, &xz_corpus);
     try runEncodeFilters(r);
@@ -518,10 +520,9 @@ pub fn runEncode(r: *Runner) anyerror!void {
     try runEncodeMultistream(r);
 }
 
-// Output and encoded sizes repeat across every row; workspace stays per row.
-const xz_base: harness.Spec = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 4096, .encoded_size = 16384 };
+const xz_base: harness.Plan = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 4096, .encoded_size = 16384 };
 
-pub const scenarios = harness.scenarios("xz", harness.specRows(xz_base, &.{
+pub const scenarios = harness.scenarios("xz", harness.planRows(xz_base, &.{
     .{ .label = "xz roundtrip", .run = runRoundtrip, .workspace_size = 8 * 1024 * 1024 },
     .{ .label = "xz filters", .run = runFilters, .workspace_size = 8 * 1024 * 1024 },
     .{ .label = "xz optional", .run = runOptional, .workspace_size = 8 * 1024 * 1024 },

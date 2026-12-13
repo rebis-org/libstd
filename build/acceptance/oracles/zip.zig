@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const options = @import("options");
+
 const abi = @import("abi.zig");
 const corpus = @import("corpus.zig");
 const fixtures = @import("fixtures.zig");
@@ -12,7 +14,6 @@ const entryWithMethod = harness.archiveEntryMethod;
 
 const zip_caps: u64 = harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay;
 
-// Output is poisoned first so a short write cannot match by luck.
 fn zipReadOrdinal0(r: *Runner, archive: []const u8, output: []u8, expected: []const u8) !void {
     @memset(output, 0xa5);
     try harness.spanProduce(r, harness.ids.read, &.{
@@ -25,8 +26,6 @@ fn zipReadOrdinal0(r: *Runner, archive: []const u8, output: []u8, expected: []co
     }
 }
 
-// The entry's check value, not the CRC, catches a wrong password.
-// Miss rates: 1/65536 WinZip AES, 1/256 ZipCrypto.
 fn expectWrongPasswordRejected(r: *Runner, diag: *harness.CryptoDiag) !void {
     if (r.status == abi.Status.integrity_failure) {
         if (diag.wrong_password.value_low != 0) return error.WrongPasswordDiagnosticMismatch;
@@ -66,13 +65,9 @@ var zip_trad_archive: [16384]u8 = undefined;
 var zip_trad_archive_size: usize = 0;
 var zip_methods_archive: [65536]u8 = undefined;
 
-// Archive-family ordinals 14 and 15 reach zip through the tar
-// convention: tail parts and split granularity.
 const archive_volumes: u32 = 14;
 const archive_volume_size: u32 = 15;
 
-// The split granularity doubles as the volume size: a full head
-// volume, then a short tail with the directory.
 const zip_span_volume: u64 = 4096;
 
 var zip_span_a: [32]u8 = undefined;
@@ -237,6 +232,7 @@ fn zipReadWithPasswordProvider(r: *Runner, archive: []const u8, ordinal: u64, ou
 }
 
 fn runProviderSelection(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
     if (!harness.offprem_servable) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
@@ -248,7 +244,6 @@ fn runProviderSelection(r: *Runner) anyerror!void {
     var entries = [_]harness.Node{ entry1, entry2 };
     harness.linkNodes(entries[0..]);
     zip_enc_archive_size = try zipWriteWithCrypto(r, entries[0], &zip_enc_archive, "s3cret", null, null, null);
-    // The archive carries a random salt, so providers compare plaintexts, not archives.
     var default_output: [zip_large.len]u8 = undefined;
     const default_len = try zipReadWithPassword(r, zip_enc_archive[0..zip_enc_archive_size], 1, &default_output, "s3cret");
     var provider_output: [zip_large.len]u8 = undefined;
@@ -259,6 +254,8 @@ fn runProviderSelection(r: *Runner) anyerror!void {
 }
 
 fn runEncrypted(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
     corpus.fillTiled(r.corpus_index, &zip_large);
@@ -355,8 +352,6 @@ fn runEncrypted(r: *Runner) anyerror!void {
     var diag3: harness.CryptoDiag = undefined;
     harness.cryptoDiag(&diag3);
     try expectCryptoRejection(r, &sink_buffer, password, harness.cryptoPasswordLifetimeParam(1), entries[0], abi.Status.resource_limit, &diag3, &diag3.password_lifetime);
-    // AES-128 write is a supported mode: the archive must carry strength 1
-    // in the AE record and round-trip.
     var aes128_archive: [4096]u8 = undefined;
     const aes128_size = try zipWriteWithCrypto(r, entries[0], &aes128_archive, password, 1, null, null);
     const aes128_extra = aes128_archive[30 + 5 ..];
@@ -368,7 +363,6 @@ fn runEncrypted(r: *Runner) anyerror!void {
     if (r.response.byte_length != zip_small.len or !std.mem.eql(u8, aes128_out[0..zip_small.len], &zip_small)) {
         return error.Aes128RoundtripMismatch;
     }
-    // Strengths beyond 3 stay refused with the unsupported_algorithm cause.
     var diag4: harness.CryptoDiag = undefined;
     harness.cryptoDiag(&diag4);
     try expectCryptoRejection(r, &sink_buffer, password, harness.cryptoAlgorithmParam(4), entries[0], abi.Status.unsupported, &diag4, &diag4.unsupported_algorithm);
@@ -448,6 +442,8 @@ fn makeTraditionalZip(r: *Runner, method: u64) !void {
 }
 
 fn runTraditional(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
     corpus.fillTiled(r.corpus_index, &zip_big);
@@ -493,6 +489,8 @@ var zip_methods_saved: [4][8192]u8 = undefined;
 var zip_methods_saved_sizes: [4]usize = @splat(0);
 
 fn runMethods(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_large);
     const crc = harness.crc32Ieee(&zip_large);
@@ -533,8 +531,6 @@ fn runMethods(r: *Runner) anyerror!void {
         }
     }
     if (zip_methods_saved_sizes[0] != 0) {
-        // The compose write emits a marker-terminated stream; the wrap sets
-        // the method-14 end-marker flag so the entry matches its payload.
         const archive_size = zipWrapOne(&zip_methods_archive, "in.txt", 14, 0x0002, zip_methods_saved[0][0..zip_methods_saved_sizes[0]], crc, @intCast(zip_large.len));
         try zipReadOrdinal0(r, zip_methods_archive[0..archive_size], &output, &zip_large);
     }
@@ -593,6 +589,8 @@ fn runMethods(r: *Runner) anyerror!void {
 }
 
 fn runEncodeMethods(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_encmethods_payload);
     const methods = [_]u16{ 12, 14, 93, 95, 9, 98 };
@@ -632,6 +630,8 @@ fn runEncodeMethods(r: *Runner) anyerror!void {
 }
 
 fn runRobust(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
     var store: EntryNodes = undefined;
@@ -689,9 +689,9 @@ fn runRobust(r: *Runner) anyerror!void {
     if (oracle == .mismatch) return error.ZipForeignRejected;
 }
 
-// The data-descriptor (streaming) shape: bit 3 in both headers, zeroed
-// local sizes, a trailing signature plus CRC and sizes.
 fn runDataDescriptor(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_large);
     var store: EntryNodes = undefined;
@@ -750,12 +750,8 @@ fn zipSpannedForeignFile(r: *Runner, out_path: []const u8, name: []const u8, exp
     if (!std.mem.eql(u8, got, expected)) return error.SpannedForeignExtractMismatch;
 }
 
-// A spanned set under the full ABI: the sizing answers the set total;
-// the response children carry the tail volumes.
-
-// The byte fields pin the directory to its volume; the read joins
-// the parts and 7-Zip extracts them.
 fn runZipSpannedSet(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_span_a);
     corpus.fillTiled(r.corpus_index, &zip_span_b);
@@ -766,8 +762,6 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
     var entries = [_]harness.Node{ entry1, entry2 };
     harness.linkNodes(entries[0..]);
 
-    // The granularity rides the write sizing query as well as the write, so
-    // the mask spans both directions.
     const gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, zip_span_volume);
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.write),
@@ -783,8 +777,6 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
     if (total <= zip_span_volume or total > zip_span_archive.len) return error.SpannedQueryShape;
     r.required = total;
 
-    // A granularity under the writer's floor answers invalid_call; the set
-    // never gets emitted.
     const under_floor = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, zip_span_volume / 4);
     try harness.expect(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.write),
@@ -796,15 +788,11 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
         entries[0],
     }, .{}, abi.Status.invalid_call);
 
-    // The write leaves the set contiguous in the sink; the response children
-    // carry the tail volumes as bytes.
     var tail_buffers: [4][4096]u8 = undefined;
     var tail_nodes: [4]harness.Node = undefined;
     for (&tail_nodes, &tail_buffers) |*t, *buf| {
         t.* = harness.node(buf, buf.len);
         t.*.id = harness.ids.parameter;
-        // Repeated out-bytes selector: the response carries one node per
-        // tail volume under the same ordinal.
         t.*.value_high = harness.paramSelector(harness.param_family_archive, archive_volumes, 0x26, 0);
     }
     harness.linkNodes(&tail_nodes);
@@ -836,15 +824,8 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
     }
     if (tails == 0 or total <= tail_bytes) return error.SpannedShapeMismatch;
     parts[0] = zip_span_archive[0 .. total - tail_bytes];
-    // The physical model: every volume but the last holds exactly the
-    // requested granularity.
     if (parts[0].len != zip_span_volume) return error.SpannedHeadVolumeMismatch;
 
-    // The fields share one coordinate system: the spanning marker opens
-    // the set and the EOCD sits on the last volume.
-
-    // The directory's (disk, relative) pair lands on the first central
-    // record in the joined stream.
     const set = zip_span_archive[0..total];
     if (std.mem.readInt(u32, set[0..4], .little) != 0x0807_4b50) return error.SpanningSignatureMismatch;
     const eocd = total - 22;
@@ -857,18 +838,13 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
     if (cd_absolute + 4 > eocd) return error.CentralPositionMismatch;
     if (std.mem.readInt(u32, set[cd_absolute..][0..4], .little) != 0x0201_4b50) return error.CentralPositionMismatch;
 
-    // The read rides the tail parts back in volume order, decoding both
-    // entries as a single archive would.
     var volume_nodes: [4]harness.Node = undefined;
     for (0..tails) |index| {
-        // Repeated in-bytes selector: one parameter per tail volume.
         volume_nodes[index] = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_read, parts[1 + index]);
     }
     try zipSpannedRead(r, parts[0], volume_nodes[0..tails], 0, &zip_span_a);
     try zipSpannedRead(r, parts[0], volume_nodes[0..tails], 1, &zip_span_b);
 
-    // 7-Zip extracts the set like a foreign reader: parts land under
-    // split naming; the walk starts at the last volume.
     const bin = "zig-out/benchmark/bin/7zz";
     const oracle_io = harness.oracle_io;
     std.Io.Dir.cwd().access(oracle_io, bin, .{}) catch return error.ReferenceToolUnavailable;
@@ -906,10 +882,102 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
     }
 }
 
-// Only output_size repeats across every row; workspace and encoded stay per row.
-const zip_base: harness.Spec = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 1024, .encoded_size = undefined };
+const zip_base: harness.Plan = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 1024, .encoded_size = undefined };
 
-pub const scenarios = harness.scenarios("zip", harness.specRows(zip_base, &.{
+const vendor_provider: u64 = 2;
+const grammar_vendor_servable = options.grammar_impl == .vendor or options.grammar_impl == .mergeable;
+
+var zip_vendor_archive: [64 * 1024]u8 = undefined;
+var zip_vendor_output: [64 * 1024]u8 = undefined;
+
+fn zipVendorWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
+    var nodes: [8]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &nodes };
+    list.push(harness.paramTargetCommand(harness.ids.write));
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.capabilityParam(zip_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(vendor_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.query, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    const size = std.math.cast(usize, r.response.byte_length) orelse return error.ZipVendorQueryCapacity;
+    if (size == 0 or size > archive.len) return error.ZipVendorQueryCapacity;
+    list.count = 0;
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(archive[0..size]));
+    list.push(harness.capabilityParam(zip_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(vendor_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.write, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (r.response.byte_length != size) return error.ZipVendorWriteLengthMismatch;
+    return size;
+}
+
+fn zipVendorRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
+    var nodes: [4]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &nodes };
+    list.push(harness.archiveOrdinalParam(ordinal));
+    list.push(harness.sourceSpan(archive));
+    list.push(harness.sinkSpan(output));
+    list.push(harness.providerParam(vendor_provider));
+    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
+    try harness.requireStatus(r, abi.Status.ok);
+    return std.math.cast(usize, r.response.byte_length) orelse error.ZipVendorReadLength;
+}
+
+fn runVendorRoundTrip(r: *Runner) anyerror!void {
+    setupZip(r);
+    corpus.fillTiled(r.corpus_index, &zip_small);
+    corpus.fillTiled(r.corpus_index, &zip_large);
+    var dir_nodes: EntryNodes = undefined;
+    var stored: EntryNodes = undefined;
+    var deflated: EntryNodes = undefined;
+    const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
+    const stored_entry = entryWithMethod(&stored, "dir/a.txt", &zip_small, 0);
+    const deflated_entry = entryWithMethod(&deflated, "dir/b.txt", &zip_large, 8);
+    var entries = [_]harness.Node{ directory, stored_entry, deflated_entry };
+    harness.linkNodes(entries[0..]);
+    const size = try zipVendorWrite(r, entries[0], &zip_vendor_archive);
+    const archive = zip_vendor_archive[0..size];
+    if (try zipVendorRead(r, archive, 1, &zip_vendor_output) != zip_small.len) return error.ZipVendorStoredLength;
+    if (!std.mem.eql(u8, zip_vendor_output[0..zip_small.len], &zip_small)) return error.ZipVendorStoredContent;
+    if (try zipVendorRead(r, archive, 2, &zip_vendor_output) != zip_large.len) return error.ZipVendorDeflatedLength;
+    if (!std.mem.eql(u8, zip_vendor_output[0..zip_large.len], &zip_large)) return error.ZipVendorDeflatedContent;
+    if (try zipVendorRead(r, archive, 0, &zip_vendor_output) != 0) return error.ZipVendorDirectoryLength;
+}
+
+fn runVendorUnsupported(r: *Runner) anyerror!void {
+    setupZip(r);
+    corpus.fillTiled(r.corpus_index, &zip_small);
+    var nodes: EntryNodes = undefined;
+    const lzma_entry = entryWithMethod(&nodes, "a.txt", &zip_small, 14);
+    var calls: [8]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.paramTargetCommand(harness.ids.write));
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(&zip_vendor_output));
+    list.push(harness.capabilityParam(zip_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(vendor_provider));
+    list.push(lzma_entry);
+    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &zip_vendor_output);
+}
+
+pub const vendor_scenarios: []const harness.Scenario = if (grammar_vendor_servable) blk: {
+    const rows = harness.scenarios("zip", &.{}, &.{
+        .{ .name = "zip vendor round trip", .run = runVendorRoundTrip, .workspace_size = 64 * 1024, .output_size = 1024, .encoded_size = 64 * 1024 },
+        .{ .name = "zip vendor unsupported method", .run = runVendorUnsupported, .workspace_size = 64 * 1024, .output_size = 1024, .encoded_size = 64 * 1024 },
+    });
+    break :blk &rows;
+} else &.{};
+
+pub const scenarios = harness.scenarios("zip", harness.planRows(zip_base, &.{
     .{ .label = "zip encrypted", .run = runEncrypted, .workspace_size = 65536 + 4096, .encoded_size = 65536 },
     .{ .label = "zip data descriptor", .run = runDataDescriptor, .workspace_size = 65536 + 4096, .encoded_size = 4096 },
     .{ .label = "zip encrypted provider", .run = runProviderSelection, .workspace_size = 65536 + 4096, .encoded_size = 65536 },
@@ -919,3 +987,102 @@ pub const scenarios = harness.scenarios("zip", harness.specRows(zip_base, &.{
     .{ .label = "zip robustness", .run = runRobust, .workspace_size = 32 * 1024 * 1024, .encoded_size = 65536 },
     .{ .label = "zip spanned set", .run = runZipSpannedSet, .workspace_size = 72 * 1024, .output_size = 8192, .encoded_size = 16384 },
 }), &.{});
+
+const system_provider: u64 = 3;
+const grammar_system_linked = options.grammar_system or options.grammar_impl == .mergeable;
+const grammar_system_zip_servable = grammar_system_linked and options.system_libzip;
+
+var zip_system_archive: [64 * 1024]u8 = undefined;
+var zip_system_output: [64 * 1024]u8 = undefined;
+
+fn zipSystemWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
+    var nodes: [8]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &nodes };
+    list.push(harness.paramTargetCommand(harness.ids.write));
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.capabilityParam(zip_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(system_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.query, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    const size = std.math.cast(usize, r.response.byte_length) orelse return error.ZipSystemQueryCapacity;
+    if (size == 0 or size > archive.len) return error.ZipSystemQueryCapacity;
+    list.count = 0;
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(archive[0..size]));
+    list.push(harness.capabilityParam(zip_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(system_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.write, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (r.response.byte_length != size) return error.ZipSystemWriteLengthMismatch;
+    return size;
+}
+
+fn zipSystemRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
+    var nodes: [4]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &nodes };
+    list.push(harness.archiveOrdinalParam(ordinal));
+    list.push(harness.sourceSpan(archive));
+    list.push(harness.sinkSpan(output));
+    list.push(harness.providerParam(system_provider));
+    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
+    try harness.requireStatus(r, abi.Status.ok);
+    return std.math.cast(usize, r.response.byte_length) orelse error.ZipSystemReadLength;
+}
+
+fn runSystemRoundTrip(r: *Runner) anyerror!void {
+    setupZip(r);
+    corpus.fillTiled(r.corpus_index, &zip_small);
+    corpus.fillTiled(r.corpus_index, &zip_large);
+    var dir_nodes: EntryNodes = undefined;
+    var stored: EntryNodes = undefined;
+    var deflated: EntryNodes = undefined;
+    const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
+    const stored_entry = entryWithMethod(&stored, "dir/a.txt", &zip_small, 0);
+    const deflated_entry = entryWithMethod(&deflated, "dir/b.txt", &zip_large, 8);
+    var entries = [_]harness.Node{ directory, stored_entry, deflated_entry };
+    harness.linkNodes(entries[0..]);
+    const size = try zipSystemWrite(r, entries[0], &zip_system_archive);
+    const archive = zip_system_archive[0..size];
+    if (try zipSystemRead(r, archive, 1, &zip_system_output) != zip_small.len) return error.ZipSystemStoredLength;
+    if (!std.mem.eql(u8, zip_system_output[0..zip_small.len], &zip_small)) return error.ZipSystemStoredContent;
+    if (try zipSystemRead(r, archive, 2, &zip_system_output) != zip_large.len) return error.ZipSystemDeflatedLength;
+    if (!std.mem.eql(u8, zip_system_output[0..zip_large.len], &zip_large)) return error.ZipSystemDeflatedContent;
+    if (try zipSystemRead(r, archive, 0, &zip_system_output) != 0) return error.ZipSystemDirectoryLength;
+}
+
+fn runSystemRejected(r: *Runner) anyerror!void {
+    setupZip(r);
+    corpus.fillTiled(r.corpus_index, &zip_small);
+    var nodes: EntryNodes = undefined;
+    const stored_entry = entryWithMethod(&nodes, "a.txt", &zip_small, 0);
+    var calls: [8]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.paramTargetCommand(harness.ids.write));
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(&zip_system_output));
+    list.push(harness.capabilityParam(zip_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(system_provider));
+    list.push(stored_entry);
+    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &zip_system_output);
+}
+
+pub const system_scenarios: []const harness.Scenario = if (grammar_system_linked) blk: {
+    const rows = harness.scenarios("zip", &.{}, &.{
+        .{
+            .name = if (grammar_system_zip_servable) "zip system round trip" else "zip system unprovisioned rejected",
+            .run = if (grammar_system_zip_servable) runSystemRoundTrip else runSystemRejected,
+            .workspace_size = 64 * 1024,
+            .output_size = 1024,
+            .encoded_size = 64 * 1024,
+        },
+    });
+    break :blk &rows;
+} else &.{};

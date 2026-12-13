@@ -1,0 +1,194 @@
+const std = @import("std");
+
+const exception = @import("../../../common/primitive/exception.zig");
+
+const Exception = exception.Exception;
+
+pub const default_pad_bytes: usize = 32;
+
+pub const BitReader = struct {
+    bytes: []const u8,
+    bit_pos: usize,
+    pending_bits: u64,
+    pending_bit_count: u7,
+    byte_pos: usize,
+    pad_bytes: usize,
+
+    pub fn init(bytes: []const u8) BitReader {
+        return initPadded(bytes, 0);
+    }
+
+    pub fn initPadded(bytes: []const u8, pad_bytes: usize) BitReader {
+        var reader = BitReader{
+            .bytes = bytes,
+            .bit_pos = 0,
+            .pending_bits = 0,
+            .pending_bit_count = 0,
+            .byte_pos = 0,
+            .pad_bytes = pad_bytes,
+        };
+        reader.refill();
+        return reader;
+    }
+
+    inline fn bitLimit(self: *const BitReader) usize {
+        return (self.bytes.len + self.pad_bytes) * 8;
+    }
+
+    fn refill(self: *BitReader) void {
+        if (self.pending_bit_count <= 56 and self.byte_pos + 8 <= self.bytes.len) {
+            const raw = std.mem.readInt(u64, self.bytes[self.byte_pos..][0..8], .big);
+            const shift: u6 = @intCast(self.pending_bit_count);
+            self.pending_bits |= raw >> shift;
+            const bytes_consumed: u7 = (64 - self.pending_bit_count) >> 3;
+            self.byte_pos += bytes_consumed;
+            self.pending_bit_count += bytes_consumed * 8;
+        } else {
+            while (self.pending_bit_count <= 56 and self.byte_pos < self.bytes.len) {
+                const shift: u6 = @intCast(56 - self.pending_bit_count);
+                self.pending_bits |= @as(u64, self.bytes[self.byte_pos]) << shift;
+                self.byte_pos += 1;
+                self.pending_bit_count += 8;
+            }
+        }
+    }
+
+    pub fn readBits(self: *BitReader, bit_count: u5) Exception!u32 {
+        const count: u7 = bit_count;
+        if (count == 0) return 0;
+        if (self.bit_pos + @as(usize, count) > self.bitLimit()) return error.DataException;
+        if (count > self.pending_bit_count) self.refill();
+        const shift: u6 = @intCast(64 - count);
+        const result: u32 = @intCast(self.pending_bits >> shift);
+        self.pending_bits <<= @intCast(count);
+        self.pending_bit_count -= @min(count, self.pending_bit_count);
+        self.bit_pos += count;
+        return result;
+    }
+
+    pub fn readBit(self: *BitReader) Exception!u1 {
+        return @intCast(try self.readBits(1));
+    }
+
+    pub fn peekBits(self: *BitReader, bit_count: u5) Exception!u32 {
+        const count: u7 = bit_count;
+        if (count == 0) return 0;
+        if (self.bit_pos + @as(usize, count) > self.bitLimit()) return error.DataException;
+        if (count > self.pending_bit_count) self.refill();
+        const shift: u6 = @intCast(64 - count);
+        return @intCast(self.pending_bits >> shift);
+    }
+
+    pub fn skipBits(self: *BitReader, bit_count: usize) void {
+        var remaining = bit_count;
+        while (remaining > 0) {
+            if (self.pending_bit_count == 0) {
+                self.refill();
+                if (self.pending_bit_count == 0) {
+                    self.bit_pos += remaining;
+                    break;
+                }
+            }
+            const can_skip: u7 = @intCast(@min(remaining, self.pending_bit_count));
+            self.pending_bits <<= @intCast(can_skip);
+            self.pending_bit_count -= can_skip;
+            self.bit_pos += can_skip;
+            remaining -= can_skip;
+        }
+    }
+
+    pub fn remainingBits(self: *const BitReader) usize {
+        const total_bits = self.bytes.len * 8;
+        return if (self.bit_pos < total_bits) total_bits - self.bit_pos else 0;
+    }
+
+    pub fn alignByte(self: *BitReader) void {
+        const bit_offset = self.bit_pos % 8;
+        if (bit_offset != 0) {
+            const skip: u7 = @intCast(8 - bit_offset);
+            if (skip <= self.pending_bit_count) {
+                self.pending_bits <<= @intCast(skip);
+                self.pending_bit_count -= skip;
+            } else {
+                self.pending_bit_count = 0;
+                self.pending_bits = 0;
+            }
+            self.bit_pos += skip;
+            self.refill();
+        }
+    }
+};
+
+pub const BitWriter = struct {
+    output: []u8,
+    pending_bits: u64,
+    pending_bit_count: u7,
+    byte_pos: usize,
+    total_bits: usize,
+
+    pub fn init(output: []u8) BitWriter {
+        return .{
+            .output = output,
+            .pending_bits = 0,
+            .pending_bit_count = 0,
+            .byte_pos = 0,
+            .total_bits = 0,
+        };
+    }
+
+    pub fn writeBits(self: *BitWriter, bit_value: u32, bit_count: u5) Exception!void {
+        const count: u7 = bit_count;
+        if (count == 0) return;
+        const value_mask: u32 = (@as(u32, 1) << bit_count) - 1;
+        const masked_value: u64 = bit_value & value_mask;
+        const shift: u6 = @intCast(64 - self.pending_bit_count - count);
+        self.pending_bits |= masked_value << shift;
+        self.pending_bit_count += count;
+        self.total_bits += count;
+        try self.flushBytes();
+    }
+
+    pub fn writeBit(self: *BitWriter, bit: u1) Exception!void {
+        try self.writeBits(bit, 1);
+    }
+
+    fn flushBytes(self: *BitWriter) Exception!void {
+        if (self.pending_bit_count >= 8) {
+            const bytes_to_flush: u7 = self.pending_bit_count >> 3;
+            if (bytes_to_flush > 0 and self.byte_pos + 8 <= self.output.len) {
+                std.mem.writeInt(u64, self.output[self.byte_pos..][0..8], self.pending_bits, .big);
+                self.byte_pos += bytes_to_flush;
+                if (bytes_to_flush < 8) {
+                    const shift: u6 = @intCast(@as(u7, bytes_to_flush) * 8);
+                    self.pending_bits <<= shift;
+                } else {
+                    self.pending_bits = 0;
+                }
+                self.pending_bit_count -= @as(u7, bytes_to_flush) * 8;
+            } else {
+                while (self.pending_bit_count >= 8) {
+                    if (self.byte_pos >= self.output.len) return error.CapacityException;
+                    self.output[self.byte_pos] = @intCast(self.pending_bits >> 56);
+                    self.byte_pos += 1;
+                    self.pending_bits <<= 8;
+                    self.pending_bit_count -= 8;
+                }
+            }
+        }
+    }
+
+    pub fn flush(self: *BitWriter) Exception!usize {
+        if (self.pending_bit_count > 0) {
+            if (self.byte_pos >= self.output.len) return error.CapacityException;
+            self.output[self.byte_pos] = @intCast(self.pending_bits >> 56);
+            self.byte_pos += 1;
+            self.pending_bits = 0;
+            self.pending_bit_count = 0;
+        }
+        return self.byte_pos;
+    }
+
+    pub fn totalBits(self: *const BitWriter) usize {
+        return self.total_bits;
+    }
+};

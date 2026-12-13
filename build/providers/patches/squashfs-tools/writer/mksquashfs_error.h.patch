@@ -1,0 +1,31 @@
+diff --git i/squashfs-tools/mksquashfs_error.h w/squashfs-tools/mksquashfs_error.h
+index b45d80c..7f7ae32 100644
+--- i/squashfs-tools/mksquashfs_error.h
++++ w/squashfs-tools/mksquashfs_error.h
+@@ -23,11 +23,13 @@
+  *
+  * mksquashfs_error.h
+  */
+-
+-#include <stdio.h>
+-
+-#include "error.h"
+-
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++#define INFO(s, args...)
++#define ERROR_START(s, args...)
++#define ERROR_EXIT(s, args...)
++#define EXIT_MKSQUASHFS() \
++	do { stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_INTERNAL, __func__); } while(0)
++#else
+ extern int exit_on_error;
+ extern void prep_exit();
+ extern int display_info;
+@@ -66,4 +68,7 @@ extern FILE *info_file;
+ 			prep_exit();\
+ 			exit(1);\
+ 		} while(0)
++
++#endif
++
+ #endif

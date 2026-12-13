@@ -2,7 +2,6 @@ const std = @import("std");
 
 const Exception = @import("../common/primitive/exception.zig").Exception;
 
-// Dynamic dispatch allowed here. Leaf inner loops stay comptime-specialized. Caller-owned storage keeps zero library state, so reentrancy holds by construction.
 pub const StepStatus = enum { open, done, failed };
 
 pub const StepResult = struct {
@@ -12,8 +11,6 @@ pub const StepResult = struct {
     committed: usize = 0,
     downstream: u32 = 0,
     exception: ?Exception = null,
-    // Driver-defined detail: the required capacity for insufficient_capacity,
-    // 0 where the exception carries no scalar.
     required_capacity: u64 = 0,
 };
 
@@ -52,20 +49,12 @@ pub const Ops = struct {
 };
 
 pub const Session = struct {
-    // The class marker leads the record: the C boundary reads it at offset 0
-    // to classify a handle without touching any later field, so even
-    // undersized storage never gets an out-of-bounds read past the marker.
     cookie: u64 = 0,
     state: *anyopaque,
     ops: *const Ops,
     alive: bool = true,
-    // Sticky failure state machine: once a step fails, later steps fail with
-    // CallException instead of depending on per-driver recovery conventions.
     failed: bool = false,
-    // The caller-declared storage extent, for overlap validation at step time.
     storage_len: u64 = 0,
-    // The boundary records the last failure's envelope status and driver
-    // detail; hosts read them through `stdk_session_failure` while the storage lives.
     failure_status: u32 = 0,
     failure_detail: u64 = 0,
 
@@ -80,3 +69,80 @@ pub const Session = struct {
         self.alive = false;
     }
 };
+
+pub const Driver = struct {
+    storage: *const fn () usize,
+    session: *const fn ([]u8, Budgets) Exception!Session,
+};
+
+pub fn stateSize(comptime T: type) usize {
+    return std.mem.alignForward(usize, @sizeOf(T), 16);
+}
+
+pub fn carveHistory(comptime T: type, storage: []u8, comptime history_len: usize) error{CapacityException}!struct { state: *T, history: []u8 } {
+    const size = stateSize(T);
+    if (storage.len < size + history_len) return error.CapacityException;
+    return .{
+        .state = @ptrCast(@alignCast(storage.ptr)),
+        .history = storage[size..][0..history_len],
+    };
+}
+
+fn OpsOf(
+    comptime DriverState: type,
+    comptime step: fn (*DriverState, []const u8, []u8, bool) StepResult,
+    comptime destroy: fn (*DriverState) void,
+) Ops {
+    return .{
+        .step = struct {
+            fn call(state: *anyopaque, input: []const u8, output: []u8, end_of_input: bool) StepResult {
+                return step(@ptrCast(@alignCast(state)), input, output, end_of_input);
+            }
+        }.call,
+        .destroy = struct {
+            fn call(state: *anyopaque) void {
+                destroy(@ptrCast(@alignCast(state)));
+            }
+        }.call,
+    };
+}
+
+fn noopDestroy(comptime DriverState: type) fn (*DriverState) void {
+    return struct {
+        fn destroy(state: *DriverState) void {
+            _ = state;
+        }
+    }.destroy;
+}
+
+pub fn Pair(comptime args: anytype) type {
+    const DriverState = args.state;
+    const destroy = if (@hasField(@TypeOf(args), "destroy")) args.destroy else noopDestroy(DriverState);
+    const ops = OpsOf(DriverState, args.step, destroy);
+    const init_return = @typeInfo(@TypeOf(args.init)).@"fn".return_type.?;
+    const InitError = @typeInfo(init_return).error_union.error_set;
+    return struct {
+        pub const storage = args.storage;
+        pub const init = args.init;
+        pub const session = struct {
+            fn open(storage_bytes: []u8, budgets: Budgets) InitError!Session {
+                const state = try @call(.auto, args.init, .{ storage_bytes, budgets });
+                return .{ .state = state, .ops = &ops };
+            }
+        }.open;
+        pub const driver: Driver = .{ .storage = args.storage, .session = session };
+    };
+}
+
+pub fn framingFailed(result: *StepResult, consumed: usize, exception: Exception) StepResult {
+    result.consumed = consumed;
+    result.status = .failed;
+    result.exception = exception;
+    return result.*;
+}
+
+pub fn encodeFailed(result: *StepResult, exception: Exception) StepResult {
+    result.status = .failed;
+    result.exception = exception;
+    return result.*;
+}

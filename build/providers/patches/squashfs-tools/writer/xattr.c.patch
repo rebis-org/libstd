@@ -1,0 +1,439 @@
+diff --git i/squashfs-tools/xattr.c w/squashfs-tools/xattr.c
+index d397930..fa66011 100644
+--- i/squashfs-tools/xattr.c
++++ w/squashfs-tools/xattr.c
+@@ -43,18 +43,57 @@
+ #include "squashfs_fs.h"
+ #include "squashfs_swap.h"
+ #include "mksquashfs.h"
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++#include "writer/writer.h"
++#endif
+ #include "xattr.h"
+-#include "mksquashfs_xattr.h"
+ #include "mksquashfs_error.h"
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
++#include "mksquashfs_xattr.h"
+ #include "progressbar.h"
+ #include "pseudo.h"
+ #include "tar.h"
+ #include "action.h"
++#include "caches-queues-lists.h"
++#endif
+ #include "merge_sort.h"
+ #include "alloc.h"
+-#include "caches-queues-lists.h"
+ #include "virt_disk_pos.h"
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++#define xattr_table	(ctx->run.xattr_table)
++#define xattr_size	(ctx->run.xattr_size)
++#undef data_cache
++#undef cache_bytes
++#undef cache_size
++#define data_cache	(ctx->run.xattr_data_cache)
++#define cache_bytes	(ctx->run.xattr_cache_bytes)
++#define cache_size	(ctx->run.xattr_cache_size)
++#define xattr_id_table	(ctx->run.xattr_id_table)
++#define XATTR_IDS	(ctx->run.xattr_ids)
++#define XATTR_DUPL_VALUE (ctx->run.xattr_dupl_value)
++#define XATTR_DUPL_ID	(ctx->run.xattr_dupl_id)
++#define xattr_bytes	(ctx->run.xattr_bytes)
++#define noX		0
++
++extern unsigned short get_checksum(STDK_CTX char *, int, unsigned short);
++extern void write_destination(STDK_CTX long long, long long, void *);
++extern long long generic_write_table(STDK_CTX long long, void *, int, void *,
++	int);
++extern int mangle(STDK_CTX char *, char *, int, int, int, int);
++extern char *pathname(STDK_CTX struct dir_ent *);
++
++struct prefix prefix_table[] = {
++	{ "user.", SQUASHFS_XATTR_USER },
++	{ "trusted.", SQUASHFS_XATTR_TRUSTED },
++	{ "security.", SQUASHFS_XATTR_SECURITY },
++	{ "", -1 }
++};
++#else
++#define XATTR_IDS	xattr_ids
++#define XATTR_DUPL_VALUE dupl_value
++#define XATTR_DUPL_ID	dupl_id
++
+ /* compressed xattr table */
+ static char *xattr_table = NULL;
+ static unsigned int xattr_size = 0;
+@@ -105,6 +158,17 @@ extern char *pathname(struct dir_ent *);
+ extern unsigned int read_xattrs_from_disk(int, struct squashfs_super_block *, int, long long *);
+ extern struct xattr_list *get_xattr(int, unsigned int *, int *);
+ extern struct prefix prefix_table[];
++#endif
++
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++#define XATTR_CTX	STDK_CTX
++#define XATTR_CTX_ONLY	STDK_CTX_ONLY
++#define XATTR_ARG	ctx,
++#else
++#define XATTR_CTX
++#define XATTR_CTX_ONLY
++#define XATTR_ARG
++#endif
+ 
+ 
+ static int xattr_get_type(char *name)
+@@ -121,7 +187,8 @@ static int xattr_get_type(char *name)
+ }
+ 
+ 
+-static void xattr_copy_prefix(struct xattr_list *xattr, int t, char *name)
++static void xattr_copy_prefix(XATTR_CTX struct xattr_list *xattr, int t,
++	char *name)
+ {
+ 	xattr->full_name = STRDUP(name);
+ 	xattr->name = xattr->full_name + strlen(prefix_table[t].prefix);
+@@ -129,6 +196,7 @@ static void xattr_copy_prefix(struct xattr_list *xattr, int t, char *name)
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ int xattr_get_prefix(struct xattr_list *xattr, char *name)
+ {
+ 	int type = xattr_get_type(name);
+@@ -138,6 +206,7 @@ int xattr_get_prefix(struct xattr_list *xattr, char *name)
+ 
+ 	return type;
+ }
++#endif
+ 
+ 
+ static int get_xattr_size(struct xattr_list *xattr)
+@@ -154,7 +223,7 @@ static int get_xattr_size(struct xattr_list *xattr)
+ }
+ 
+ 
+-static void *get_xattr_space(unsigned int req_size, long long *disk)
++static void *get_xattr_space(XATTR_CTX unsigned int req_size, long long *disk)
+ {
+ 	int data_space;
+ 	unsigned short c_byte;
+@@ -171,8 +240,8 @@ static void *get_xattr_space(unsigned int req_size, long long *disk)
+ 			xattr_size += (SQUASHFS_METADATA_SIZE << 1) + 2;
+ 		}
+ 
+-		c_byte = mangle(xattr_table + xattr_bytes + BLOCK_OFFSET, cur,
+-			SQUASHFS_METADATA_SIZE, SQUASHFS_METADATA_SIZE, noX, 0);
++		c_byte = mangle(XATTR_ARG xattr_table + xattr_bytes + BLOCK_OFFSET,
++			cur, SQUASHFS_METADATA_SIZE, SQUASHFS_METADATA_SIZE, noX, 0);
+ 		TRACE("Xattr block @ 0x%x, size %d\n", xattr_bytes, c_byte);
+ 		SQUASHFS_SWAP_SHORTS(&c_byte, xattr_table + xattr_bytes, 1);
+ 		xattr_bytes += SQUASHFS_COMPRESSED_SIZE(c_byte) + BLOCK_OFFSET;
+@@ -201,7 +270,8 @@ static void *get_xattr_space(unsigned int req_size, long long *disk)
+ }
+ 
+ 
+-static struct dupl_id *check_id_dupl(struct xattr_list *xattr_list, int xattrs)
++static struct dupl_id *check_id_dupl(XATTR_CTX struct xattr_list *xattr_list,
++	int xattrs)
+ {
+ 	struct dupl_id *entry;
+ 	int i;
+@@ -211,13 +281,13 @@ static struct dupl_id *check_id_dupl(struct xattr_list *xattr_list, int xattrs)
+ 	for(i = 0; i < xattrs; i++) {
+ 		struct xattr_list *xattr = &xattr_list[i];
+ 
+-		checksum = get_checksum(xattr->full_name,
++		checksum = get_checksum(XATTR_ARG xattr->full_name,
+ 					strlen(xattr->full_name), checksum);
+-		checksum = get_checksum(xattr->value,
++		checksum = get_checksum(XATTR_ARG xattr->value,
+ 					xattr->vsize, checksum);
+ 	}
+ 
+-	for(entry = dupl_id[checksum]; entry; entry = entry->next) {
++	for(entry = XATTR_DUPL_ID[checksum]; entry; entry = entry->next) {
+ 		if (entry->xattrs != xattrs)
+ 			continue;
+ 
+@@ -245,15 +315,15 @@ static struct dupl_id *check_id_dupl(struct xattr_list *xattr_list, int xattrs)
+ 		entry->xattrs = xattrs;
+ 		entry->xattr_list = xattr_list;
+ 		entry->xattr_id = SQUASHFS_INVALID_XATTR;
+-		entry->next = dupl_id[checksum];
+-		dupl_id[checksum] = entry;
++		entry->next = XATTR_DUPL_ID[checksum];
++		XATTR_DUPL_ID[checksum] = entry;
+ 	}
+ 		
+ 	return entry;
+ }
+ 
+ 
+-static void check_value_dupl(struct xattr_list *xattr)
++static void check_value_dupl(XATTR_CTX struct xattr_list *xattr)
+ {
+ 	struct xattr_list *entry;
+ 
+@@ -261,8 +331,9 @@ static void check_value_dupl(struct xattr_list *xattr)
+ 		return;
+ 
+ 	/* Check if this is a duplicate of an existing value */
+-	xattr->vchecksum = get_checksum(xattr->value, xattr->vsize, 0);
+-	for(entry = dupl_value[xattr->vchecksum]; entry; entry = entry->vnext) {
++	xattr->vchecksum = get_checksum(XATTR_ARG xattr->value, xattr->vsize, 0);
++	for(entry = XATTR_DUPL_VALUE[xattr->vchecksum]; entry;
++			entry = entry->vnext) {
+ 		if(entry->vsize != xattr->vsize)
+ 			continue;
+ 		
+@@ -275,8 +346,8 @@ static void check_value_dupl(struct xattr_list *xattr)
+ 		 * No duplicate exists, add to hash table, and mark as
+ 		 * requiring writing
+ 		 */
+-		xattr->vnext = dupl_value[xattr->vchecksum];
+-		dupl_value[xattr->vchecksum] = xattr;
++		xattr->vnext = XATTR_DUPL_VALUE[xattr->vchecksum];
++		XATTR_DUPL_VALUE[xattr->vchecksum] = xattr;
+ 		xattr->ool_value = SQUASHFS_INVALID_BLK;
+ 	} else {
+ 		/*
+@@ -295,13 +366,13 @@ static void check_value_dupl(struct xattr_list *xattr)
+ }
+ 
+ 
+-static int get_xattr_id(int xattrs, struct xattr_list *xattr_list,
++static int get_xattr_id(XATTR_CTX int xattrs, struct xattr_list *xattr_list,
+ 		long long xattr_disk, struct dupl_id *xattr_dupl)
+ {
+ 	int i, size = 0;
+ 	struct squashfs_xattr_id *xattr_id;
+ 
+-	xattr_id_table = REALLOC(xattr_id_table, (xattr_ids + 1) *
++	xattr_id_table = REALLOC(xattr_id_table, (XATTR_IDS + 1) *
+ 		sizeof(struct squashfs_xattr_id));
+ 
+ 	/* get total uncompressed size of xattr data, needed for stat */
+@@ -309,7 +380,7 @@ static int get_xattr_id(int xattrs, struct xattr_list *xattr_list,
+ 		size += strlen(xattr_list[i].full_name) + 1 +
+ 			xattr_list[i].vsize;
+ 
+-	xattr_id = &xattr_id_table[xattr_ids];
++	xattr_id = &xattr_id_table[XATTR_IDS];
+ 	xattr_id->xattr = xattr_disk;
+ 	xattr_id->count = xattrs;
+ 	xattr_id->size = size;
+@@ -320,12 +391,12 @@ static int get_xattr_id(int xattrs, struct xattr_list *xattr_list,
+ 	 */
+ 	total_xattr_bytes += size;
+ 
+-	xattr_dupl->xattr_id = xattr_ids ++;
++	xattr_dupl->xattr_id = XATTR_IDS ++;
+ 	return xattr_dupl->xattr_id;
+ }
+ 	
+ 
+-long long write_xattrs()
++long long write_xattrs(XATTR_CTX_ONLY)
+ {
+ 	unsigned short c_byte;
+ 	int i, avail_bytes;
+@@ -333,7 +404,7 @@ long long write_xattrs()
+ 	long long start_bytes;
+ 	struct squashfs_xattr_table header = {};
+ 
+-	if(xattr_ids == 0)
++	if(XATTR_IDS == 0)
+ 		return SQUASHFS_INVALID_BLK;
+ 
+ 	/*
+@@ -349,8 +420,8 @@ long long write_xattrs()
+ 
+ 		avail_bytes = cache_bytes > SQUASHFS_METADATA_SIZE ?
+ 			SQUASHFS_METADATA_SIZE : cache_bytes;
+-		c_byte = mangle(xattr_table + xattr_bytes + BLOCK_OFFSET, datap,
+-			avail_bytes, SQUASHFS_METADATA_SIZE, noX, 0);
++		c_byte = mangle(XATTR_ARG xattr_table + xattr_bytes + BLOCK_OFFSET,
++			datap, avail_bytes, SQUASHFS_METADATA_SIZE, noX, 0);
+ 		TRACE("Xattr block @ 0x%x, size %d\n", xattr_bytes, c_byte);
+ 		SQUASHFS_SWAP_SHORTS(&c_byte, xattr_table + xattr_bytes, 1);
+ 		xattr_bytes += SQUASHFS_COMPRESSED_SIZE(c_byte) + BLOCK_OFFSET;
+@@ -362,24 +433,26 @@ long long write_xattrs()
+ 	 * Write compressed xattr table to file system
+ 	 */
+ 	start_bytes = get_and_inc_dpos(xattr_bytes);
+-	write_destination(fd, start_bytes, xattr_bytes, xattr_table);
++	write_destination(XATTR_ARG start_bytes, xattr_bytes, xattr_table);
+ 
+ 	/*
+ 	 * Swap if necessary the xattr id table
+ 	 */
+-	for(i = 0; i < xattr_ids; i++)
++	for(i = 0; i < XATTR_IDS; i++)
+ 		SQUASHFS_INSWAP_XATTR_ID(&xattr_id_table[i]);
+ 
+-	header.xattr_ids = xattr_ids;
++	header.xattr_ids = XATTR_IDS;
+ 	header.xattr_table_start = start_bytes;
+ 	SQUASHFS_INSWAP_XATTR_TABLE(&header);
+ 
+-	return generic_write_table(xattr_ids * sizeof(struct squashfs_xattr_id),
+-		xattr_id_table, sizeof(header), &header, noX);
++	return generic_write_table(XATTR_ARG XATTR_IDS *
++		sizeof(struct squashfs_xattr_id), xattr_id_table,
++		sizeof(header), &header, noX);
+ }
+ 
+ 
+-static void free_xattr_list(int xattrs, struct xattr_list *xattr_list)
++static void free_xattr_list(XATTR_CTX int xattrs,
++	struct xattr_list *xattr_list)
+ {
+ 	int i;
+ 
+@@ -392,7 +465,8 @@ static void free_xattr_list(int xattrs, struct xattr_list *xattr_list)
+ }
+ 
+ 
+-static int generate_xattrs(int xattrs, struct xattr_list *xattr_list)
++static int generate_xattrs(XATTR_CTX int xattrs,
++	struct xattr_list *xattr_list)
+ {
+ 	int total_size, i;
+ 	int xattr_value_max;
+@@ -404,9 +478,9 @@ static int generate_xattrs(int xattrs, struct xattr_list *xattr_list)
+ 	 * check if the file xattrs are a complete duplicate of a pre-existing
+ 	 * id
+ 	 */
+-	xattr_dupl = check_id_dupl(xattr_list, xattrs);
++	xattr_dupl = check_id_dupl(XATTR_ARG xattr_list, xattrs);
+ 	if(xattr_dupl->xattr_id != SQUASHFS_INVALID_XATTR) {
+-		free_xattr_list(xattrs, xattr_list);
++		free_xattr_list(XATTR_ARG xattrs, xattr_list);
+ 		return xattr_dupl->xattr_id;
+ 	}
+ 	 
+@@ -469,7 +543,7 @@ static int generate_xattrs(int xattrs, struct xattr_list *xattr_list)
+ 	 * Check xattr values for duplicates
+ 	 */
+ 	for(i = 0; i < xattrs; i++) {
+-		check_value_dupl(&xattr_list[i]);
++		check_value_dupl(XATTR_ARG &xattr_list[i]);
+ 	}
+ 
+ 	/*
+@@ -483,7 +557,8 @@ static int generate_xattrs(int xattrs, struct xattr_list *xattr_list)
+ 				(xattr->ool_value == SQUASHFS_INVALID_BLK)) {
+ 			struct squashfs_xattr_val val;
+ 			int size = sizeof(val) + xattr->vsize;
+-			xp = get_xattr_space(size, &xattr->ool_value);
++			xp = get_xattr_space(XATTR_ARG size,
++				&xattr->ool_value);
+ 			val.vsize = xattr->vsize;
+ 			SQUASHFS_SWAP_XATTR_VAL(&val, xp);
+ 			memcpy(xp + sizeof(val), xattr->value, xattr->vsize);
+@@ -493,13 +568,14 @@ static int generate_xattrs(int xattrs, struct xattr_list *xattr_list)
+ 	/*
+ 	 * Create xattr list and add to file system xattr table
+ 	 */
+-	get_xattr_space(0, &xattr_disk);
++	get_xattr_space(XATTR_ARG 0, &xattr_disk);
+ 	for(i = 0; i < xattrs; i++) {
+ 		struct xattr_list *xattr = &xattr_list[i];
+ 		struct squashfs_xattr_entry entry;
+ 		struct squashfs_xattr_val val;
+ 
+-		xp = get_xattr_space(sizeof(entry) + xattr->size, NULL);
++		xp = get_xattr_space(XATTR_ARG sizeof(entry) + xattr->size,
++			NULL);
+ 		entry.type = xattr->type;
+ 		entry.size = xattr->size;
+ 		SQUASHFS_SWAP_XATTR_ENTRY(&entry, xp);
+@@ -507,14 +583,15 @@ static int generate_xattrs(int xattrs, struct xattr_list *xattr_list)
+ 
+ 		if(xattr->type & XATTR_VALUE_OOL) {
+ 			int size = sizeof(val) + XATTR_VALUE_OOL_SIZE;
+-			xp = get_xattr_space(size, NULL);
++			xp = get_xattr_space(XATTR_ARG size, NULL);
+ 			val.vsize = XATTR_VALUE_OOL_SIZE;
+ 			SQUASHFS_SWAP_XATTR_VAL(&val, xp);
+ 			SQUASHFS_SWAP_LONG_LONGS(&xattr->ool_value, xp +
+ 				sizeof(val), 1);
+ 		} else {
+ 			int size = sizeof(val) + xattr->vsize;
+-			xp = get_xattr_space(size, &xattr->ool_value);
++			xp = get_xattr_space(XATTR_ARG size,
++				&xattr->ool_value);
+ 			val.vsize = xattr->vsize;
+ 			SQUASHFS_SWAP_XATTR_VAL(&val, xp);
+ 			memcpy(xp + sizeof(val), xattr->value, xattr->vsize);
+@@ -524,10 +601,66 @@ static int generate_xattrs(int xattrs, struct xattr_list *xattr_list)
+ 	/*
+ 	 * Add to xattr id lookup table
+ 	 */
+-	return get_xattr_id(xattrs, xattr_list, xattr_disk, xattr_dupl);
++	return get_xattr_id(XATTR_ARG xattrs, xattr_list, xattr_disk,
++		xattr_dupl);
+ }
+ 
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++/*
++ */
++int read_xattrs(STDK_CTX void *d, int type)
++{
++	struct dir_ent *dir_ent = d;
++	struct inode_info *inode = dir_ent->inode;
++	struct xattr_list *xattr_list = NULL;
++	const struct stdk_sqw_xattr *record;
++	size_t index;
++	int i = 0;
++
++	if(ctx->options.xattrs == 0 || inode->xattr_count == 0)
++		return SQUASHFS_INVALID_XATTR;
++
++	for(index = 0; index < inode->xattr_count; index++) {
++		struct xattr_list *grown;
++		int prefix;
++		size_t length;
++
++		record = &inode->xattrs[index];
++		grown = REALLOC(xattr_list,
++			(i + 1) * sizeof(struct xattr_list));
++		if(grown == NULL)
++			return SQUASHFS_INVALID_XATTR;
++		xattr_list = grown;
++		prefix = xattr_get_type((char *) record->name);
++		if(prefix == -1) {
++			stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_INVALID_DATA,
++				"xattr");
++			return SQUASHFS_INVALID_XATTR;
++		}
++		if(prefix == SQUASHFS_XATTR_USER &&
++				type != SQUASHFS_FILE_TYPE &&
++				type != SQUASHFS_DIR_TYPE)
++			continue;
++		xattr_list[i].type = prefix;
++		xattr_copy_prefix(ctx, &xattr_list[i], prefix,
++			(char *) record->name);
++		length = record->value_length;
++		xattr_list[i].value = MALLOC(length ? length : 1);
++		if(xattr_list[i].value == NULL)
++			return SQUASHFS_INVALID_XATTR;
++		if(length)
++			memcpy(xattr_list[i].value, record->value, length);
++		xattr_list[i].vsize = (int) length;
++		i++;
++	}
++
++	if(i == 0)
++		return SQUASHFS_INVALID_XATTR;
++
++	return generate_xattrs(ctx, i, xattr_list);
++}
++#else
+ /*
+  * Instantiate two implementations of merge sort with different types and names
+  */
+@@ -1126,3 +1263,4 @@ void sort_xattr_add_list(void)
+ {
+ 	sort_list(&xattr_add_list, xattr_add_count);
+ }
++#endif /* STDK_SQUASHFS_WRITER_LIBRARY */

@@ -1,0 +1,110 @@
+diff --git c/squashfs-tools/unsquashfs.h i/squashfs-tools/unsquashfs.h
+index 5bfd2e5..410149f 100644
+--- c/squashfs-tools/unsquashfs.h
++++ i/squashfs-tools/unsquashfs.h
+@@ -28,23 +28,25 @@
+ #define FALSE 0
+ #include <stdio.h>
+ #include <sys/types.h>
+-#include <unistd.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
++#include <string.h>
++#include <time.h>
++#ifndef STDK_SQUASHFS_READER_LIBRARY
++#include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
+-#include <string.h>
+ #include <sys/mman.h>
+ #include <utime.h>
+ #include <pwd.h>
+ #include <grp.h>
+-#include <time.h>
+ #include <regex.h>
+ #include <signal.h>
+ #include <pthread.h>
+ #include <math.h>
+ #include <sys/ioctl.h>
+ #include <sys/time.h>
++#endif
+ 
+ #include "endian_compat.h"
+ #include "squashfs_fs.h"
+@@ -117,6 +119,7 @@ struct test {
+ };
+ 
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ /* Cache status struct.  Caches are used to keep
+   track of memory buffers passed between different threads */
+ struct cache {
+@@ -158,6 +161,7 @@ struct queue {
+ 	pthread_cond_t	full;
+ 	void		**data;
+ };
++#endif
+ 
+ /* default size of fragment buffer in Mbytes */
+ #define FRAGMENT_BUFFER_DEFAULT 256
+@@ -205,6 +209,7 @@ struct squashfs_file {
+ 	unsigned int	xattr;
+ };
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ struct path_entry {
+ 	char		*name;
+ 	int		type;
+@@ -221,6 +226,7 @@ struct pathnames {
+ 	int		count;
+ 	struct pathname	*path[0];
+ };
++#endif
+ 
+ #define PATHS_ALLOC_SIZE 10
+ #define PATH_TYPE_LINK 1
+@@ -283,6 +289,7 @@ struct directory_stack {
+ #define MAXIMUM_READ_SIZE 0x7ffff000
+ 
+ /* globals */
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ extern struct super_block sBlk;
+ extern int swap;
+ extern struct hash_table_entry *directory_table_hash[65536];
+@@ -298,18 +305,26 @@ extern struct compressor *comp;
+ extern int use_localtime;
+ extern unsigned int timeval;
+ extern int time_opt;
++#else
++extern int lookup_type[];
++extern int fd;
++extern unsigned int timeval;
++extern int time_opt;
++#endif
+ 
+ /* unsquashfs.c */
+ extern int read_inode_data(void *, long long *, unsigned int *, int);
+ extern int read_directory_data(void *, long long *, unsigned int *, int);
+ extern int read_fs_bytes(int fd, long long, long long, void *);
+ extern int read_block(int, long long, long long *, int, void *);
++extern long long read_bytes(int, void *, long long);
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ extern void enable_progress_bar();
+ extern void disable_progress_bar();
+ extern void dump_queue(struct queue *);
+ extern void dump_cache(struct cache *);
+ extern int write_bytes(int, char *, int);
+-extern long long read_bytes(int, void *, long long);
++#endif
+ 
+ /* unsquash-1.c */
+ int read_super_1(squashfs_operations **, void *);
+@@ -344,4 +361,8 @@ extern void sort_directory(struct dir_ent **, int);
+ 
+ /* date.c */
+ extern int exec_date(char *, unsigned int *, char **);
++
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++#include "reader/reader.h"
++#endif
+ #endif

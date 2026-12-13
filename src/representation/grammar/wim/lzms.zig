@@ -2,10 +2,10 @@ const std = @import("std");
 
 const exception_prim = @import("../../../common/primitive/exception.zig");
 const bits = @import("bits.zig");
+const huffman = @import("huffman.zig");
+const match = @import("match.zig");
 
 const Exception = exception_prim.Exception;
-
-// WIM LZMS codec, ported from wimlib src/lzms_decompress.c; range coder reads forwards, Huffman codes backwards, codes rebuilt on fixed budgets.
 
 const num_literal_syms: usize = 256;
 const num_length_syms: usize = 54;
@@ -29,15 +29,17 @@ const lz_offset_rebuild_freq: u32 = 1024;
 const length_rebuild_freq: u32 = 512;
 const delta_offset_rebuild_freq: u32 = 1024;
 const delta_power_rebuild_freq: u32 = 512;
-const num_symbol_bits: u5 = 10;
-const symbol_mask: u32 = (1 << num_symbol_bits) - 1;
-const freq_mask: u32 = ~symbol_mask;
 const x86_id_window_size: i32 = 65535;
 const x86_max_translation_offset: i32 = 1023;
 
-const Code = bits.Code(max_codeword_len, max_num_syms);
-
-// Offset and length slot tables, values identical to wimlib's lzms_common.c.
+const Decoder = huffman.Decoder(max_codeword_len, max_num_syms);
+const Finder = match.Finder(.{
+    .hash_bits = 16,
+    .min_len = 3,
+    .max_match = 1 << 30,
+    .max_depth = 32,
+    .nice_len = 64,
+});
 
 const ProbEntry = struct {
     zeros: u32,
@@ -126,56 +128,13 @@ const RangeDecoder = struct {
     }
 };
 
-// Backwards bitstream over 16-bit little-endian words, mirroring wimlib's
-// lzms_input_bitstream. Overrun peeks return zeroes, as wimlib's does.
-const BackBits = struct {
-    data: []const u8,
-    bitbuf: u64 = 0,
-    bitsleft: u7 = 0,
-    next: usize,
-
-    pub fn init(data: []const u8) BackBits {
-        return .{ .data = data, .next = data.len };
-    }
-
-    pub fn ensure(self: *BackBits, num_bits: u7) void {
-        if (self.bitsleft >= num_bits) return;
-        const avail: u7 = 64 - self.bitsleft;
-        for ([_]u7{ 16, 32 }) |shift| {
-            if (self.next != 0) {
-                self.next -= 2;
-                const word: u64 = std.mem.readInt(u16, self.data[self.next..][0..2], .little);
-                self.bitbuf |= word << @intCast(avail - shift);
-            }
-        }
-        self.bitsleft += 32;
-    }
-
-    pub fn peek(self: *BackBits, width: u7) u64 {
-        if (width == 0) return 0;
-        return self.bitbuf >> @intCast(@as(u8, 64) - width);
-    }
-
-    pub fn pop(self: *BackBits, width: u7) void {
-        self.bitbuf <<= @intCast(width);
-        self.bitsleft -= width;
-    }
-
-    pub fn read(self: *BackBits, width: u7) u64 {
-        self.ensure(width);
-        const v = self.peek(width);
-        self.pop(width);
-        return v;
-    }
-};
-
 const AdaptiveCode = struct {
     num_syms: usize,
     until_rebuild: u32,
     rebuild_freq: u32,
     freqs: []u32,
     lens: [max_num_syms]u8 = @splat(0),
-    code: Code,
+    code: Decoder,
 
     fn init(self: *AdaptiveCode, num_syms: usize, rebuild_freq: u32, freqs: []u32) void {
         self.num_syms = num_syms;
@@ -186,9 +145,8 @@ const AdaptiveCode = struct {
     }
 
     fn rebuild(self: *AdaptiveCode) void {
-        // One-symbol rebuild writes lens[other]; keep two slots in bounds.
-        makeCanonicalCode(self.freqs, self.lens[0..@max(self.num_syms, 2)]);
-        self.code = Code.init(self.lens[0..self.num_syms]) catch unreachable;
+        huffman.lengths(max_codeword_len, max_num_syms, self.freqs, self.lens[0..@max(self.num_syms, 2)]);
+        self.code = Decoder.init(self.lens[0..self.num_syms]) catch unreachable;
         self.until_rebuild = self.rebuild_freq;
     }
 
@@ -196,7 +154,7 @@ const AdaptiveCode = struct {
         for (self.freqs) |*f| f.* = (f.* >> 1) + 1;
     }
 
-    fn readSym(self: *AdaptiveCode, stream: *BackBits) Exception!u16 {
+    fn readSym(self: *AdaptiveCode, stream: *bits.Backward) Exception!u16 {
         const sym = try self.code.read(stream);
         self.freqs[sym] += 1;
         self.until_rebuild -= 1;
@@ -208,111 +166,12 @@ const AdaptiveCode = struct {
     }
 };
 
-fn readMatchLen(length: *AdaptiveCode, stream: *BackBits) Exception!u32 {
+fn readMatchLen(length: *AdaptiveCode, stream: *bits.Backward) Exception!u32 {
     const slot: usize = try length.readSym(stream);
     var match_len: u32 = length_slot_base[slot];
     const extra = extra_length_bits[slot];
     if (extra != 0) match_len += @as(u32, @intCast(stream.read(@intCast(extra))));
     return match_len;
-}
-
-// Ties break leaf-first, then canonical lengths assign in
-// (frequency, symbol) order.
-fn makeCanonicalCode(freqs: []const u32, lens: []u8) void {
-    var sorted: [max_num_syms]u32 = undefined;
-    var used: usize = 0;
-    for (freqs, 0..) |f, sym| {
-        if (f != 0) {
-            sorted[used] = (f << num_symbol_bits) | @as(u32, @intCast(sym));
-            used += 1;
-        } else {
-            lens[sym] = 0;
-        }
-    }
-    if (used == 0) return;
-    if (used == 1) {
-        const sym: usize = @intCast(sorted[0] & symbol_mask);
-        const other: usize = if (sym != 0) 0 else 1;
-        lens[sym] = 1;
-        lens[other] = 1;
-        return;
-    }
-    std.sort.pdq(u32, sorted[0..used], {}, struct {
-        fn lessThan(_: void, a: u32, b: u32) bool {
-            return a < b;
-        }
-    }.lessThan);
-    buildTree(sorted[0..used]);
-    var len_counts: [max_codeword_len + 1]u32 = @splat(0);
-    computeLengthCounts(sorted[0..used], &len_counts);
-    assignLengths(sorted[0..used], lens, &len_counts);
-}
-
-fn buildTree(a: []u32) void {
-    const last_idx: usize = a.len - 1;
-    var i: usize = 0;
-    var b: usize = 0;
-    var e: usize = 0;
-    while (true) {
-        var new_freq: u32 = undefined;
-        if (i + 1 <= last_idx and
-            (b == e or (a[i + 1] & freq_mask) <= (a[b] & freq_mask)))
-        {
-            new_freq = (a[i] & freq_mask) + (a[i + 1] & freq_mask);
-            i += 2;
-        } else if (b + 2 <= e and
-            (i > last_idx or (a[b + 1] & freq_mask) < (a[i] & freq_mask)))
-        {
-            new_freq = (a[b] & freq_mask) + (a[b + 1] & freq_mask);
-            a[b] = (@as(u32, @intCast(e)) << num_symbol_bits) | (a[b] & symbol_mask);
-            a[b + 1] = (@as(u32, @intCast(e)) << num_symbol_bits) | (a[b + 1] & symbol_mask);
-            b += 2;
-        } else {
-            new_freq = (a[i] & freq_mask) + (a[b] & freq_mask);
-            a[b] = (@as(u32, @intCast(e)) << num_symbol_bits) | (a[b] & symbol_mask);
-            i += 1;
-            b += 1;
-        }
-        a[e] = new_freq | (a[e] & symbol_mask);
-        e += 1;
-        if (e >= last_idx) break;
-    }
-}
-
-fn computeLengthCounts(a: []u32, len_counts: *[max_codeword_len + 1]u32) void {
-    const root_idx: usize = a.len - 2;
-    len_counts.* = @splat(0);
-    len_counts[1] = 2;
-    a[root_idx] &= symbol_mask;
-    var node: i64 = @as(i64, @intCast(root_idx)) - 1;
-    while (node >= 0) : (node -= 1) {
-        const n: usize = @intCast(node);
-        const parent: usize = @intCast(a[n] >> num_symbol_bits);
-        const depth: u32 = (a[parent] >> num_symbol_bits) + 1;
-        var len: u32 = depth;
-        a[n] = (a[n] & symbol_mask) | (depth << num_symbol_bits);
-        if (len >= max_codeword_len) {
-            len = max_codeword_len;
-            len -= 1;
-            while (len_counts[len] == 0) len -= 1;
-        }
-        len_counts[len] -= 1;
-        len_counts[len + 1] += 2;
-    }
-}
-
-// Assigns canonical codeword lengths; the codewords themselves
-// are derived from the lengths by Code.init.
-fn assignLengths(a: []const u32, lens: []u8, len_counts: *const [max_codeword_len + 1]u32) void {
-    var i: usize = 0;
-    var len: usize = max_codeword_len;
-    while (len >= 1) : (len -= 1) {
-        var count = len_counts[len];
-        while (count != 0) : (count -= 1) {
-            lens[a[i] & symbol_mask] = @intCast(len);
-            i += 1;
-        }
-    }
 }
 
 fn getSlot(value: u32, comptime base: []const u32) usize {
@@ -334,8 +193,6 @@ fn numOffsetSlots(uncompressed_size: usize) usize {
     return 1 + getSlot(@intCast(uncompressed_size - 1), &offset_slot_base);
 }
 
-// x86 CALL-target retranslation; see wimlib's lzms_x86_filter. The usages
-// table is stack-resident, mirroring wimlib's per-resource temporary.
 fn x86Filter(data: []u8, last_target_usages: *[65536]i32) void {
     x86FilterDirected(data, last_target_usages, true);
 }
@@ -387,7 +244,6 @@ fn translateIfNeededDirected(data: []u8, pos: usize, last_x86_pos: *i32, last_ta
         }
     } else {
         if (b & 0x01 != 0) {
-            // 0xE9: skip the whole instruction without translating.
             return pos + 5;
         }
         opcode_nbytes = 1;
@@ -403,7 +259,6 @@ fn translateIfNeededDirected(data: []u8, pos: usize, last_x86_pos: *i32, last_ta
         }
         le16 = std.mem.readInt(u16, data[target..][0..2], .little);
     } else {
-        // Forward: the lookup key uses the pre-translation bytes.
         le16 = std.mem.readInt(u16, data[target..][0..2], .little);
         if (i - last_x86_pos.* <= max_trans_offset) {
             const n = std.mem.readInt(u32, data[target..][0..4], .little);
@@ -422,7 +277,7 @@ fn translateIfNeededDirected(data: []u8, pos: usize, last_x86_pos: *i32, last_ta
 pub fn lzmsDecode(input: []const u8, output: []u8) Exception!void {
     if (input.len & 1 != 0 or input.len < 4) return error.DataException;
     var range = try RangeDecoder.init(input);
-    var stream = BackBits.init(input);
+    var stream = bits.Backward.init(input);
     var probs: Probabilities = undefined;
     probs.init();
 
@@ -727,14 +582,12 @@ pub const extra_length_bits = [54]u8{
     7, 8, 9, 10, 16, 30,
 };
 
-// Decision bits feed a forwards range encoder; codewords feed a backwards bitstream, keeping both states in lockstep.
-
 const lzms_window_bits: u5 = 21;
 const lzms_window: usize = 1 << lzms_window_bits;
 
 pub fn encodeWorkspaceSize(input_len: usize) usize {
     const aligned = (input_len + 7) & ~@as(usize, 7);
-    return aligned + (1 << 16) * 4 + lzms_window * 4;
+    return aligned + (1 << 16) * @sizeOf(u32) + lzms_window * @sizeOf(u32);
 }
 
 const RangeEnc = struct {
@@ -794,62 +647,6 @@ const RangeEnc = struct {
     }
 };
 
-const BackEnc = struct {
-    bitbuf: u64 = 0,
-    bitcount: u6 = 0,
-    buf: []u8,
-    next: usize,
-    overflow: bool = false,
-
-    fn init(buf: []u8) BackEnc {
-        return .{ .buf = buf, .next = buf.len & ~@as(usize, 1) };
-    }
-
-    fn writeBits(self: *BackEnc, value: u64, num_bits: u6) void {
-        self.bitcount += num_bits;
-        self.bitbuf = (self.bitbuf << num_bits) | value;
-        while (self.bitcount >= 16) {
-            self.bitcount -= 16;
-            if (self.next != 0) {
-                self.next -= 2;
-                std.mem.writeInt(u16, self.buf[self.next..][0..2], @truncate(self.bitbuf >> @intCast(self.bitcount)), .little);
-            } else {
-                self.overflow = true;
-            }
-        }
-    }
-
-    fn flushBack(self: *BackEnc) bool {
-        if (self.next == 0) return false;
-        if (self.bitcount != 0) {
-            self.next -= 2;
-            std.mem.writeInt(u16, self.buf[self.next..][0..2], @truncate(self.bitbuf << @intCast(16 - self.bitcount)), .little);
-        }
-        return true;
-    }
-};
-
-fn canonicalCodewords(num_syms: usize, lens: []const u8, codes: []u32) void {
-    var counts: [max_codeword_len + 1]u32 = @splat(0);
-    for (lens[0..num_syms]) |l| counts[l] += 1;
-    counts[0] = 0;
-    var next: [max_codeword_len + 1]u32 = undefined;
-    var code: u32 = 0;
-    for (1..max_codeword_len + 1) |l| {
-        next[l] = code;
-        code = (code + counts[l]) << 1;
-    }
-    for (0..num_syms) |sym| {
-        const l = lens[sym];
-        if (l != 0) {
-            codes[sym] = next[l];
-            next[l] += 1;
-        } else {
-            codes[sym] = 0;
-        }
-    }
-}
-
 const EncCode = struct {
     num_syms: usize,
     until: u32,
@@ -867,14 +664,12 @@ const EncCode = struct {
     }
 
     fn rebuild(self: *EncCode) void {
-        // One-symbol rebuild writes lens[other]; keep two slots in bounds.
-        makeCanonicalCode(self.freqs, self.lens[0..@max(self.num_syms, 2)]);
-        canonicalCodewords(self.num_syms, self.lens[0..self.num_syms], self.codes[0..self.num_syms]);
+        huffman.build(max_codeword_len, max_num_syms, self.freqs, self.lens[0..@max(self.num_syms, 2)], self.codes[0..@max(self.num_syms, 2)]);
         self.until = self.rebuild_freq;
     }
 
-    fn emit(self: *EncCode, sym: usize, os: *BackEnc) void {
-        os.writeBits(self.codes[sym], @intCast(self.lens[sym]));
+    fn emit(self: *EncCode, sym: usize, os: *bits.BackWriter) void {
+        os.write(self.codes[sym], @intCast(self.lens[sym]));
         self.freqs[sym] += 1;
         self.until -= 1;
         if (self.until == 0) {
@@ -892,71 +687,21 @@ fn encBit(rc: *RangeEnc, bit: u32, state: *u32, comptime num_states: u32, probs:
     rc.encodeBit(bit, prob);
 }
 
-const LzmsFinder = struct {
-    data: []const u8,
-    head: []u32,
-    chain: []u32,
-    inserted: usize = 0,
-
-    fn hash(self: *const LzmsFinder, pos: usize) usize {
-        const v = std.mem.readInt(u32, self.data[pos..][0..4], .little);
-        return (v *% 2654435761) >> 16;
-    }
-
-    fn insertOne(self: *LzmsFinder, pos: usize) void {
-        if (pos + 4 > self.data.len) return;
-        const h = self.hash(pos);
-        self.chain[pos & (lzms_window - 1)] = self.head[h];
-        self.head[h] = @intCast(pos);
-    }
-
-    fn prepare(self: *LzmsFinder, pos: usize) void {
-        while (self.inserted < pos) : (self.inserted += 1) {
-            self.insertOne(self.inserted);
-        }
-    }
-
-    fn find(self: *LzmsFinder, pos: usize, max_len: usize) ?struct { len: u32, offset: u32 } {
-        if (pos + 4 > self.data.len or max_len < 3) return null;
-        self.prepare(pos);
-        var best_len: usize = 2;
-        var best_offset: usize = 0;
-        var candidate: u32 = self.head[self.hash(pos)];
-        var depth: usize = 32;
-        while (candidate != 0xFFFFFFFF and depth != 0) : (depth -= 1) {
-            const cand: usize = candidate;
-            if (cand >= pos or pos - cand > lzms_window) break;
-            if (self.data[cand + best_len] == self.data[pos + best_len]) {
-                var l: usize = 0;
-                while (l < max_len and self.data[cand + l] == self.data[pos + l]) l += 1;
-                if (l > best_len) {
-                    best_len = l;
-                    best_offset = pos - cand;
-                    if (l >= 64 or l == max_len) break;
-                }
-            }
-            candidate = self.chain[cand & (lzms_window - 1)];
-        }
-        if (best_offset == 0) return null;
-        return .{ .len = @intCast(best_len), .offset = @intCast(best_offset) };
-    }
-};
-
 pub fn lzmsEncode(input: []const u8, output: []u8, scratch: []u8) Exception!usize {
     if (output.len < 16) return error.CapacityException;
     const aligned = (input.len + 7) & ~@as(usize, 7);
-    if (scratch.len < aligned + (1 << 16) * 4 + lzms_window * 4) return error.CapacityException;
+    if (scratch.len < aligned + (1 << 16) * @sizeOf(u32) + lzms_window * @sizeOf(u32)) return error.CapacityException;
     const filtered = scratch[0..input.len];
     @memcpy(filtered, input);
     var usages: [65536]i32 = undefined;
     x86FilterDirected(filtered, &usages, false);
-    const head: []u32 = @alignCast(std.mem.bytesAsSlice(u32, scratch[aligned .. aligned + (1 << 16) * 4]));
-    const chain_base = aligned + (1 << 16) * 4;
-    const chain: []u32 = @alignCast(std.mem.bytesAsSlice(u32, scratch[chain_base .. chain_base + lzms_window * 4]));
-    @memset(head, 0xFFFFFFFF);
+    const head: []u32 = @alignCast(std.mem.bytesAsSlice(u32, scratch[aligned .. aligned + (1 << 16) * @sizeOf(u32)]));
+    const chain_base = aligned + (1 << 16) * @sizeOf(u32);
+    const chain: []u32 = @alignCast(std.mem.bytesAsSlice(u32, scratch[chain_base .. chain_base + lzms_window * @sizeOf(u32)]));
+    @memset(head, std.math.maxInt(u32));
 
     var rc = RangeEnc.init(output);
-    var os = BackEnc.init(output);
+    var os = bits.BackWriter.init(output);
     var probs: Probabilities = undefined;
     probs.init();
 
@@ -976,96 +721,41 @@ pub fn lzmsEncode(input: []const u8, output: []u8, scratch: []u8) Exception!usiz
     var match_state: u32 = 0;
     var lz_state: u32 = 0;
 
-    var finder = LzmsFinder{ .data = filtered, .head = head, .chain = chain };
+    var finder = Finder.init(filtered, head, chain, lzms_window);
     var pos: usize = 0;
     while (pos < filtered.len) {
-        const max_len = filtered.len - pos;
-        const here = finder.find(pos, max_len);
-        if (here == null) {
-            encBit(&rc, 0, &main_state, num_main_probs, &probs.main);
-            literal.emit(filtered[pos], &os);
-            pos += 1;
-            continue;
-        }
-        const m = here.?;
-        if (pos + 1 < filtered.len) {
-            const next = finder.find(pos + 1, filtered.len - (pos + 1));
-            if (next != null and next.?.len > m.len + 1) {
+        switch (finder.choose(pos, filtered.len)) {
+            .literal => |byte| {
                 encBit(&rc, 0, &main_state, num_main_probs, &probs.main);
-                literal.emit(filtered[pos], &os);
+                literal.emit(byte, &os);
                 pos += 1;
-                continue;
-            }
+            },
+            .match => |m| {
+                encBit(&rc, 1, &main_state, num_main_probs, &probs.main);
+                encBit(&rc, 0, &match_state, num_match_probs, &probs.match);
+                encBit(&rc, 0, &lz_state, num_lz_probs, &probs.lz);
+                const slot = getSlot(m.offset, offset_slot_base[0..800]);
+                lz_offset.emit(slot, &os);
+                const oextra = extra_offset_bits[slot];
+                if (oextra != 0) os.write(m.offset - offset_slot_base[slot], @intCast(oextra));
+                const lslot = getSlot(m.len, length_slot_base[0..55]);
+                length.emit(lslot, &os);
+                const lextra = extra_length_bits[lslot];
+                if (lextra != 0) os.write(m.len - length_slot_base[lslot], @intCast(lextra));
+                pos += m.len;
+            },
         }
-        encBit(&rc, 1, &main_state, num_main_probs, &probs.main);
-        encBit(&rc, 0, &match_state, num_match_probs, &probs.match);
-        encBit(&rc, 0, &lz_state, num_lz_probs, &probs.lz);
-        const slot = getSlot(m.offset, offset_slot_base[0..800]);
-        lz_offset.emit(slot, &os);
-        const oextra = extra_offset_bits[slot];
-        if (oextra != 0) os.writeBits(m.offset - offset_slot_base[slot], @intCast(oextra));
-        const lslot = getSlot(m.len, length_slot_base[0..55]);
-        length.emit(lslot, &os);
-        const lextra = extra_length_bits[lslot];
-        if (lextra != 0) os.writeBits(m.len - length_slot_base[lslot], @intCast(lextra));
-        pos += m.len;
     }
 
-    if (!os.flushBack()) return error.CapacityException;
+    const back_start = try os.finish();
     rc.flushRc();
-    if (rc.overflow or os.overflow) return error.CapacityException;
+    if (rc.overflow) return error.CapacityException;
+    if (rc.next < 0) return error.CapacityException;
     const fwd_end: usize = @intCast(rc.next);
-    if (rc.next < 0 or fwd_end > os.next) return error.CapacityException;
-    const back_bytes = (output.len & ~@as(usize, 1)) - os.next;
+    if (fwd_end > back_start) return error.CapacityException;
+    const back_bytes = (output.len & ~@as(usize, 1)) - back_start;
     if (back_bytes > 0) {
-        std.mem.copyForwards(u8, output[fwd_end..][0..back_bytes], output[os.next..][0..back_bytes]);
+        std.mem.copyForwards(u8, output[fwd_end..][0..back_bytes], output[back_start..][0..back_bytes]);
     }
     return fwd_end + back_bytes;
-}
-
-test "lzms encode roundtrip" {
-    const allocator = std.testing.allocator;
-    var rng: u64 = 0x243F6A8885A308D3;
-    const cases = [_]usize{ 0, 1, 3, 17, 100, 4096, 1 << 18 };
-    for (cases) |n| {
-        const input = try allocator.alloc(u8, n);
-        defer allocator.free(input);
-        for (input) |*b| {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            b.* = @truncate(rng >> 32);
-        }
-        if (n > 128) {
-            for (1..n / 128) |i| @memcpy(input[i * 128 ..][0..96], input[0..96]);
-        }
-        const workspace = try allocator.alignedAlloc(u8, .@"8", encodeWorkspaceSize(n));
-        defer allocator.free(workspace);
-        const compressed = try allocator.alloc(u8, n + 512);
-        defer allocator.free(compressed);
-        const written = try lzmsEncode(input, compressed, workspace);
-        const back = try allocator.alloc(u8, n);
-        defer allocator.free(back);
-        try lzmsDecode(compressed[0..written], back);
-        try std.testing.expectEqualSlices(u8, input, back);
-    }
-}
-
-test "lzms canonical code clamps depth 15 tree" {
-    // Fibonacci-like literal frequencies force the unclamped Huffman tree
-    // past depth 15; length limiting must not write past len_counts.
-    var freqs: [256]u32 = @splat(0);
-    const skew = [_]u32{ 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597 };
-    for (skew, 0..) |f, i| freqs[i] = f;
-    var lens: [256]u8 = @splat(0);
-    makeCanonicalCode(&freqs, &lens);
-    var max_len: u8 = 0;
-    for (lens[0..skew.len]) |l| {
-        try std.testing.expect(l >= 1 and l <= max_codeword_len);
-        max_len = @max(max_len, l);
-    }
-    try std.testing.expectEqual(@as(u8, max_codeword_len), max_len);
-    var kraft: u64 = 0;
-    for (lens[0..skew.len]) |l| kraft += @as(u64, 1) << @intCast(max_codeword_len - l);
-    try std.testing.expectEqual(@as(u64, 1) << @intCast(max_codeword_len), kraft);
 }

@@ -85,7 +85,6 @@ pub const Call = extern struct {
 
 pub extern fn stdk_call(call: *Call) callconv(.c) u32;
 
-// The completion record is caller-owned storage and the ticket its pointer; both shapes are C-representable for host pools.
 pub const Completion = extern struct {
     structure_size: u32,
     state: u32,

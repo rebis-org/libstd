@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const discovery = @import("../../kernel/discovery.zig");
+const catalog = @import("../../kernel/catalog.zig");
 const abi = @import("../../kernel/envelope.zig");
 const node_graph = @import("../../kernel/node.zig");
 const resource = @import("../../kernel/resource.zig");
@@ -13,34 +13,18 @@ const bzip2 = @import("../../representation/leaf/bzip2/onprem.zig");
 const deflate = @import("../../representation/leaf/deflate/onprem.zig");
 const lz4 = @import("../../representation/leaf/lz4/onprem.zig");
 const lzma = @import("../../representation/leaf/lzma/onprem.zig");
-const ppmd = @import("../../representation/leaf/ppmd/onprem.zig");
 const zstd = @import("../../representation/leaf/zstd/onprem.zig");
+const selectors = @import("../selectors.zig");
+const ppmd = @import("../../representation/leaf/ppmd/codec.zig").variant_h;
 
 const Node = abi.Node;
 const Exception = vocabulary.Exception;
+const optBool = selectors.boolean;
+pub const optBytes = selectors.bytes;
+pub const optCast = selectors.cast;
+pub const optNode = selectors.node;
 
 const deflate_options: deflate.Options = .{ .good = 8, .nice = 128, .lazy = 16, .chain = 8 };
-
-// The one place a request node becomes a typed value; a projection only asks whether a selector is present.
-pub fn optNode(request: ?*Node, comptime component: []const u8, comptime name: []const u8) ?*Node {
-    const param = comptime discovery.parameter(component, name);
-    return node_graph.findSelector(request, param.family, param.ordinal);
-}
-
-pub fn optCast(request: ?*Node, comptime component: []const u8, comptime name: []const u8, comptime T: type) Exception!?T {
-    const node = optNode(request, component, name) orelse return null;
-    return std.math.cast(T, node.value_low) orelse error.CallException;
-}
-
-fn optBool(request: ?*Node, comptime component: []const u8, comptime name: []const u8) bool {
-    const node = optNode(request, component, name) orelse return false;
-    return node.value_low != 0;
-}
-
-pub fn optBytes(request: ?*Node, comptime component: []const u8, comptime name: []const u8) Exception!?[]const u8 {
-    const node = optNode(request, component, name) orelse return null;
-    return try resource.checkedConstBytes(node.bytes, node.byte_length);
-}
 
 pub fn parsePpmdOptions(request: ?*Node) Exception!ppmd.Options {
     var options: ppmd.Options = .{ .order = 6, .mem_size = 16 << 20 };
@@ -51,25 +35,15 @@ pub fn parsePpmdOptions(request: ?*Node) Exception!ppmd.Options {
 }
 
 pub fn parseGzipOptions(request: ?*Node, command_mask: u32) Exception!gzip.Options {
-    var options: gzip.Options = .{
-        .modification_time = 0,
-        .extra_flags = 0,
-        .operating_system = 255,
-        .text = false,
-        .header_crc = false,
-        .extra = &.{},
-        .name = &.{},
-        .comment = &.{},
-        .deflate = try parseDeflateOptions(request, command_mask),
-    };
-    if (try optCast(request, "gzip", "modification_time", u32)) |value| options.modification_time = value;
-    if (try optCast(request, "gzip", "extra_flags", u8)) |value| options.extra_flags = value;
-    if (try optCast(request, "gzip", "operating_system", u8)) |value| options.operating_system = value;
-    options.text = optBool(request, "gzip", "text");
-    options.header_crc = optBool(request, "gzip", "header_crc");
-    if (try optBytes(request, "gzip", "extra")) |value| options.extra = value;
-    if (try optBytes(request, "gzip", "name")) |value| options.name = value;
-    if (try optBytes(request, "gzip", "comment")) |value| options.comment = value;
+    var options: gzip.Options = .{ .deflate = try parseDeflateOptions(request, command_mask) };
+    if (try optCast(request, "gzip", "modification_time", u32)) |value| options.header.modification_time = value;
+    if (try optCast(request, "gzip", "extra_flags", u8)) |value| options.header.extra_flags = value;
+    if (try optCast(request, "gzip", "operating_system", u8)) |value| options.header.operating_system = value;
+    options.header.text = optBool(request, "gzip", "text");
+    options.header.header_crc = optBool(request, "gzip", "header_crc");
+    if (try optBytes(request, "gzip", "extra")) |value| options.header.extra = value;
+    if (try optBytes(request, "gzip", "name")) |value| options.header.name = value;
+    if (try optBytes(request, "gzip", "comment")) |value| options.header.comment = value;
     return options;
 }
 
@@ -155,9 +129,6 @@ pub fn parseBrotliOptions(request: ?*Node, command_mask: u32) Exception!brotli.O
     if (command_mask == vocabulary.command_mask_write or command_mask == vocabulary.command_mask_query) {
         if (try optCast(request, "brotli", "quality", u32)) |quality| {
             if (quality > 11) return error.CallException;
-            // The encoder implements one strategy, tuned against the vendor's
-            // quality 5; other levels stay format-valid but unimplemented, so
-            // they answer unsupported instead of silently ignoring the knob.
             if (quality != 5) return error.UnsupportedException;
             options.quality = quality;
         }
@@ -223,14 +194,13 @@ pub fn parseLzmaMatchParams(request: ?*Node, command_mask: u32) Exception!LzmaMa
             else => return error.CallException,
         };
     }
-    // BT4 defaults to lazy matching unless the caller explicitly opts into greedy.
     if (!params.lazy_set and params.match_finder == .bt4) {
         params.lazy = true;
     }
     return params;
 }
 
-pub fn parseXzCheck(node: ?*Node) Exception!xz.CheckType {
+pub fn parseXzCheck(node: ?*Node) Exception!xz.Check {
     const n = node orelse return .crc32;
     const value = n.value_low;
     return switch (value) {

@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const options = @import("options");
+
 const abi = @import("abi.zig");
 const corpus = @import("corpus.zig");
 const fixtures = @import("fixtures.zig");
@@ -117,7 +119,6 @@ fn sevenZipEntryCount(r: *Runner, archive: []const u8, expected: u64) !void {
     if (r.response.byte_length != expected) return error.SevenZipEntryCountMismatch;
 }
 
-// Output is poisoned first so a short write cannot match by luck.
 fn sevenZipReadExpected(r: *Runner, archive: []const u8, ordinal: u64, output: []u8, expected: []const u8, crypto: []const harness.Node) !void {
     @memset(output, 0xa5);
     _ = try sevenZipRead(r, archive, ordinal, output, crypto);
@@ -128,6 +129,7 @@ fn sevenZipReadExpected(r: *Runner, archive: []const u8, ordinal: u64, output: [
 }
 
 fn runDecoded(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_dec_data1_buf);
     corpus.fillTiled(r.corpus_index, &sz_dec_data2_buf);
@@ -187,6 +189,8 @@ fn runDecoded(r: *Runner) anyerror!void {
 }
 
 fn runCoded(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
+    if (harness.leafVendorSkip(r, "the seven_zip format's vendor grammar implementation does not serve this operation.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_coded_data2_buf);
     corpus.fillTiled(r.corpus_index, &sz_coded_data3_buf);
@@ -278,6 +282,8 @@ fn runCoded(r: *Runner) anyerror!void {
 }
 
 fn runEncodeAdvanced(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
+    if (harness.leafVendorSkip(r, "the seven_zip format's vendor grammar implementation does not serve this operation.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_adv_payload);
     corpus.fillTiled(r.corpus_index, &sz_small);
@@ -324,10 +330,10 @@ fn runEncodeAdvanced(r: *Runner) anyerror!void {
 const sz_enc_password = "secret";
 
 fn runFilters(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
+    if (harness.leafVendorSkip(r, "the seven_zip format's vendor grammar implementation does not serve this operation.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_filter_payload);
-    // Filter + LZMA1 folders (x86/delta under legacy LZMA) plus the modern
-    // LZMA2 pairing.
     const combos = [_]struct { filter: u64, method: u64 }{
         .{ .filter = 6, .method = 3 },
         .{ .filter = 5, .method = 3 },
@@ -348,6 +354,7 @@ fn runFilters(r: *Runner) anyerror!void {
 }
 
 fn runEncryptedProvider(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
     if (!harness.offprem_servable) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_enc_data);
@@ -367,6 +374,8 @@ fn runEncryptedProvider(r: *Runner) anyerror!void {
 }
 
 fn runEncrypted(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
+    if (harness.leafVendorSkip(r, "the seven_zip format's vendor grammar implementation does not serve this operation.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_enc_data);
     var store: PlainNodes = undefined;
@@ -465,9 +474,9 @@ fn runEncrypted(r: *Runner) anyerror!void {
     if (r.response.byte_length != 53) return error.Copy53FixtureMismatch;
 }
 
-// Encoded headers ride in a packed stream: -mhe inspect needs the password,
-// and the header bytes vanish.
 fn runEncodedHeaders(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
+    if (harness.leafVendorSkip(r, "the seven_zip format's vendor grammar implementation does not serve this operation.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_enc_data);
     var store: PlainNodes = undefined;
@@ -491,7 +500,6 @@ fn runEncodedHeaders(r: *Runner) anyerror!void {
         harness.cryptoPasswordParam(sz_enc_password),
     };
     const mhe_size = try sevenZipWrite(r, entry, &sz_enc_archive, &mhe_write_nodes);
-    // Without the password the encrypted header cannot even be enumerated.
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.read),
         harness.sourceSpan(sz_enc_archive[0..mhe_size]),
@@ -501,8 +509,6 @@ fn runEncodedHeaders(r: *Runner) anyerror!void {
     }, .{});
     try harness.requireStatus(r, abi.Status.unsupported);
     try sevenZipReadExpected(r, sz_enc_archive[0..mhe_size], 0, &sz_enc_output, &sz_enc_data, &mhe_read_nodes);
-    // The wrong password fails at the decoded-header CRC: an integrity
-    // failure carrying the wrong-password cause, with the sink untouched.
     var diag: harness.CryptoDiag = undefined;
     harness.cryptoDiag(&diag);
     @memset(&sz_enc_output, 0xa5);
@@ -517,8 +523,6 @@ fn runEncodedHeaders(r: *Runner) anyerror!void {
     if (diag.wrong_password.value_low != abi.Status.invalid_data) return error.EncodedHeaderWrongPasswordMismatch;
     if (!harness.allBytesEqual(&sz_enc_output, 0xa5)) return error.EncodedHeaderWrongPasswordWroteSink;
 
-    // 7-Zip-CLI fixtures pin the decoder against the reference byte shape;
-    // content is fixed, so only the length is asserted.
     @memset(&sz_enc_output, 0xa5);
     _ = try sevenZipRead(r, &fixtures.sz_encoded_header_fixture, 0, &sz_enc_output, &.{});
     try harness.requireStatus(r, abi.Status.ok);
@@ -529,8 +533,8 @@ fn runEncodedHeaders(r: *Runner) anyerror!void {
     if (r.response.byte_length != 97) return error.EncryptedHeaderFixtureMismatch;
 }
 
-// Three entries of one method pack into one folder: every ordinal reads its own bytes through the shared stream.
 fn runSolid(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_solid_data);
     const parts = [_][]const u8{ sz_solid_data[0..200], sz_solid_data[200..400], sz_solid_data[400..600] };
@@ -550,9 +554,8 @@ fn runSolid(r: *Runner) anyerror!void {
     }
 }
 
-// An entry larger than the sink must fail instead of truncating, and the
-// sink must keep every byte it held.
 fn runPpmdErrors(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_ppmd_data);
     var store: EntryNodes = undefined;
@@ -568,9 +571,8 @@ fn runPpmdErrors(r: *Runner) anyerror!void {
 
 var sz_ppmd_data: [600]u8 = undefined;
 
-// PPMd solid: consecutive same-method entries pack into one folder with a
-// single continuous PPMd stream.
 fn runPpmd(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation decodes the 7-Zip C SDK method set and writes stored archives only.")) return;
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_ppmd_data);
     const parts = [_][]const u8{ sz_ppmd_data[0..200], sz_ppmd_data[200..400], sz_ppmd_data[400..600] };
@@ -599,10 +601,102 @@ fn runPpmd(r: *Runner) anyerror!void {
     if (oracle == .unsupported) harness.unverified(r, "libarchive lacks solid PPMd; readback covers the archive.");
 }
 
-// Output and encoded sizes repeat across every row; workspace stays per row.
-const sz_base: harness.Spec = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 1024, .encoded_size = 65536 };
+const sz_base: harness.Plan = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 1024, .encoded_size = 65536 };
 
-pub const scenarios = harness.scenarios("seven_zip", harness.specRows(sz_base, &.{
+const vendor_provider: u64 = 2;
+const grammar_vendor_servable = options.grammar_impl == .vendor or options.grammar_impl == .mergeable;
+
+var sz_vendor_archive: [64 * 1024]u8 = undefined;
+var sz_vendor_output: [1024]u8 = undefined;
+var sz_vendor_payload: [512]u8 = undefined;
+
+fn szVendorWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
+    var calls: [8]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.paramTargetCommand(harness.ids.write));
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.capabilityParam(sz_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(vendor_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.query, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    const size = std.math.cast(usize, r.response.byte_length) orelse return error.SzVendorQueryCapacity;
+    if (size == 0 or size > archive.len) return error.SzVendorQueryCapacity;
+    list.count = 0;
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(archive[0..size]));
+    list.push(harness.capabilityParam(sz_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(vendor_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.write, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (r.response.byte_length != size) return error.SzVendorWriteLengthMismatch;
+    return size;
+}
+
+fn szVendorRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
+    var calls: [4]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.archiveOrdinalParam(ordinal));
+    list.push(harness.sourceSpan(archive));
+    list.push(harness.sinkSpan(output));
+    list.push(harness.providerParam(vendor_provider));
+    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
+    try harness.requireStatus(r, abi.Status.ok);
+    return std.math.cast(usize, r.response.byte_length) orelse error.SzVendorReadLength;
+}
+
+fn runVendorRoundTrip(r: *Runner) anyerror!void {
+    setup7z(r);
+    corpus.fillTiled(r.corpus_index, &sz_small);
+    corpus.fillTiled(r.corpus_index, &sz_solid_data);
+    var plain_a: PlainNodes = undefined;
+    var plain_b: PlainNodes = undefined;
+    var dir_nodes: EntryNodes = undefined;
+    const file = entryPlain(&plain_a, "a.txt", &sz_small);
+    const second = entryPlain(&plain_b, "b.bin", &sz_solid_data);
+    const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
+    var entries = [_]harness.Node{ file, second, directory };
+    harness.linkNodes(entries[0..]);
+    const size = try szVendorWrite(r, entries[0], &sz_vendor_archive);
+    const archive = sz_vendor_archive[0..size];
+    if (try szVendorRead(r, archive, 0, &sz_vendor_output) != 0) return error.SzVendorDirectoryLength;
+    if (try szVendorRead(r, archive, 1, &sz_vendor_output) != sz_small.len) return error.SzVendorFirstLength;
+    if (!std.mem.eql(u8, sz_vendor_output[0..sz_small.len], &sz_small)) return error.SzVendorFirstContent;
+    if (try szVendorRead(r, archive, 2, &sz_vendor_output) != sz_solid_data.len) return error.SzVendorSecondLength;
+    if (!std.mem.eql(u8, sz_vendor_output[0..sz_solid_data.len], &sz_solid_data)) return error.SzVendorSecondContent;
+}
+
+fn runVendorUnsupported(r: *Runner) anyerror!void {
+    setup7z(r);
+    corpus.fillTiled(r.corpus_index, &sz_vendor_payload);
+    var nodes: EntryNodes = undefined;
+    const entry = entryWithMethod(&nodes, "a.bin", &sz_vendor_payload, 1);
+    var calls: [7]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(&sz_vendor_output));
+    list.push(harness.capabilityParam(sz_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(vendor_provider));
+    list.push(entry);
+    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &sz_vendor_output);
+}
+
+pub const vendor_scenarios: []const harness.Scenario = if (grammar_vendor_servable) blk: {
+    const rows = harness.scenarios("seven_zip", &.{}, &.{
+        .{ .name = "seven_zip vendor round trip", .run = runVendorRoundTrip, .workspace_size = 64 * 1024, .output_size = 1024, .encoded_size = 64 * 1024 },
+        .{ .name = "seven_zip vendor unsupported method", .run = runVendorUnsupported, .workspace_size = 64 * 1024, .output_size = 1024, .encoded_size = 64 * 1024 },
+    });
+    break :blk &rows;
+} else &.{};
+
+pub const scenarios = harness.scenarios("seven_zip", harness.planRows(sz_base, &.{
     .{ .label = "seven_zip decoded", .run = runDecoded, .workspace_size = 65536 },
     .{ .label = "seven_zip coded", .run = runCoded, .workspace_size = 64 * 1024 * 1024 },
     .{ .label = "seven_zip encode advanced", .run = runEncodeAdvanced, .workspace_size = 48 * 1024 * 1024 },
@@ -615,3 +709,102 @@ pub const scenarios = harness.scenarios("seven_zip", harness.specRows(sz_base, &
 }), &.{
     .{ .name = "seven_zip ppmd errors", .run = runPpmdErrors, .workspace_size = 32 * 1024 * 1024, .output_size = 2048, .encoded_size = 16384 },
 });
+
+const system_provider: u64 = 3;
+const grammar_system_linked = options.grammar_system or options.grammar_impl == .mergeable;
+const grammar_system_sevenzip_servable = grammar_system_linked and options.system_libarchive;
+
+var sz_system_archive: [64 * 1024]u8 = undefined;
+var sz_system_output: [1024]u8 = undefined;
+
+fn szSystemWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
+    var calls: [8]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.paramTargetCommand(harness.ids.write));
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.capabilityParam(sz_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(system_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.query, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    const size = std.math.cast(usize, r.response.byte_length) orelse return error.SzSystemQueryCapacity;
+    if (size == 0 or size > archive.len) return error.SzSystemQueryCapacity;
+    list.count = 0;
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(archive[0..size]));
+    list.push(harness.capabilityParam(sz_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(system_provider));
+    list.push(entries);
+    _ = harness.call(r, harness.ids.write, list.items(), .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (r.response.byte_length != size) return error.SzSystemWriteLengthMismatch;
+    return size;
+}
+
+fn szSystemRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
+    var calls: [4]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.archiveOrdinalParam(ordinal));
+    list.push(harness.sourceSpan(archive));
+    list.push(harness.sinkSpan(output));
+    list.push(harness.providerParam(system_provider));
+    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
+    try harness.requireStatus(r, abi.Status.ok);
+    return std.math.cast(usize, r.response.byte_length) orelse error.SzSystemReadLength;
+}
+
+fn runSystemRoundTrip(r: *Runner) anyerror!void {
+    setup7z(r);
+    corpus.fillTiled(r.corpus_index, &sz_small);
+    corpus.fillTiled(r.corpus_index, &sz_solid_data);
+    var plain_a: PlainNodes = undefined;
+    var plain_b: PlainNodes = undefined;
+    var dir_nodes: EntryNodes = undefined;
+    const file = entryPlain(&plain_a, "a.txt", &sz_small);
+    const second = entryPlain(&plain_b, "b.bin", &sz_solid_data);
+    const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
+    var entries = [_]harness.Node{ file, second, directory };
+    harness.linkNodes(entries[0..]);
+    const size = try szSystemWrite(r, entries[0], &sz_system_archive);
+    const archive = sz_system_archive[0..size];
+    if (try szSystemRead(r, archive, 0, &sz_system_output) != sz_small.len) return error.SzSystemFirstLength;
+    if (!std.mem.eql(u8, sz_system_output[0..sz_small.len], &sz_small)) return error.SzSystemFirstContent;
+    if (try szSystemRead(r, archive, 1, &sz_system_output) != sz_solid_data.len) return error.SzSystemSecondLength;
+    if (!std.mem.eql(u8, sz_system_output[0..sz_solid_data.len], &sz_solid_data)) return error.SzSystemSecondContent;
+    if (try szSystemRead(r, archive, 2, &sz_system_output) != 0) return error.SzSystemDirectoryLength;
+}
+
+fn runSystemRejected(r: *Runner) anyerror!void {
+    setup7z(r);
+    corpus.fillTiled(r.corpus_index, &sz_small);
+    var nodes: PlainNodes = undefined;
+    const file = entryPlain(&nodes, "a.txt", &sz_small);
+    var calls: [8]harness.Node = undefined;
+    var list = harness.NodeList{ .nodes = &calls };
+    list.push(harness.paramTargetCommand(harness.ids.write));
+    list.push(harness.scalarNode(harness.ids.source));
+    list.push(harness.sinkSpan(&sz_system_output));
+    list.push(harness.capabilityParam(sz_caps));
+    list.push(harness.sizingModeParam(harness.size_metadata_exact));
+    list.push(harness.commitModeParam(harness.commit_confirmed));
+    list.push(harness.providerParam(system_provider));
+    list.push(file);
+    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &sz_system_output);
+}
+
+pub const system_scenarios: []const harness.Scenario = if (grammar_system_linked) blk: {
+    const rows = harness.scenarios("seven_zip", &.{}, &.{
+        .{
+            .name = if (grammar_system_sevenzip_servable) "seven_zip system round trip" else "seven_zip system unprovisioned rejected",
+            .run = if (grammar_system_sevenzip_servable) runSystemRoundTrip else runSystemRejected,
+            .workspace_size = 64 * 1024,
+            .output_size = 1024,
+            .encoded_size = 64 * 1024,
+        },
+    });
+    break :blk &rows;
+} else &.{};

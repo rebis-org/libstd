@@ -215,7 +215,6 @@ fn runArchive(r: *Runner, profile_id: harness.Id) anyerror!void {
 }
 
 inline fn isOffpremUnsupported() bool {
-    // Recorded incompleteness: no stdlib container exists, the offprem arm stays unsupported.
     return harness.grammar_offprem_default;
 }
 
@@ -228,6 +227,7 @@ pub fn runTar(r: *Runner) anyerror!void {
 }
 
 pub fn runZip(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     try runArchive(r, harness.ids.zip);
 }
 
@@ -238,7 +238,6 @@ pub fn runCpio(r: *Runner) anyerror!void {
 
 pub fn runInspectMetadata(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    // Projection answers ordinal queries from the child graph; name bytes land in host memory; a nested entry proves joined listing.
     inline for (.{ .{ harness.ids.xar, false, "m1.txt" }, .{ harness.ids.tar, true, "m1.txt" }, .{ harness.ids.squashfs, false, "sub/m1.txt" }, .{ harness.ids.dwarfs, false, "sub/m1.txt" } }) |pair| {
         const profile_id = pair[0];
         const is_tar = pair[1];
@@ -287,8 +286,6 @@ pub fn runInspectMetadata(r: *Runner) anyerror!void {
         req_nodes[3] = harness.capabilityParam(r.caps_query);
         req_nodes[4] = harness.sizingModeParam(r.sizing);
         req_nodes[5] = harness.commitModeParam(r.commit_read);
-        // The volume writers order root children by name, so the nested
-        // entry lands after m2.txt; the grammars keep caller order.
         const query_ordinal: u64 = if (expected_name.len != 6) 1 else 0;
         req_nodes[6] = harness.paramScalar(harness.param_family_archive, harness.archive_ordinal, harness.cmd_query, query_ordinal);
         req_nodes[7] = harness.scalarNode(harness.ids.parameter);
@@ -308,11 +305,9 @@ pub fn runInspectMetadata(r: *Runner) anyerror!void {
         if (is_tar) {
             if (out_nodes[2].value_low != '0' or out_nodes[3].value_low != 1000000000) return error.MetadataTarMismatch;
         } else {
-            // xar carries uid/mtime as zero here; the volumes fill no scalars.
             if (out_nodes[2].value_low != 0 or out_nodes[3].value_low != 0) return error.MetadataScalarMismatch;
         }
 
-        // A short name buffer reports capacity instead of truncating.
         var tiny: [2]u8 = undefined;
         out_nodes[0].bytes = &tiny;
         out_nodes[0].byte_capacity = tiny.len;
@@ -322,21 +317,15 @@ pub fn runInspectMetadata(r: *Runner) anyerror!void {
     }
 }
 
-// Ordinals 14 and 15 of the archive family: the volume tail parts and the
-// write-side split granularity.
 const archive_volumes: u32 = 14;
 const archive_volume_size: u32 = 15;
 
-// A split set crosses the boundary twice: writes report each volume's bytes; reads ride the parts back in order.
 pub fn runTarVolumeSet(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.tar);
     const volume_size: u64 = 1024;
-    // The granularity rides the write sizing query as well as the write, so the mask spans both directions.
     const gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, volume_size);
 
-    // The size pass answers the set total; the plain size would answer the
-    // single-archive length instead.
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.write),
         harness.scalarNode(harness.ids.source),
@@ -351,15 +340,11 @@ pub fn runTarVolumeSet(r: *Runner) anyerror!void {
     if (total == 0 or total > arc_state.archive.len) return error.ArchiveQueryCapacity;
     r.required = total;
 
-    // The write leaves the set contiguous in the sink; the response
-    // children carry the tail volumes as bytes.
     var tail_buffers: [8][4096]u8 = undefined;
     var tail_nodes: [8]harness.Node = undefined;
     for (&tail_nodes, &tail_buffers) |*t, *buf| {
         t.* = harness.node(buf, buf.len);
         t.*.id = harness.ids.parameter;
-        // Repeated out-bytes selector: the response carries one node per
-        // tail volume under the same ordinal.
         t.*.value_high = harness.paramSelector(harness.param_family_archive, archive_volumes, 0x26, 0);
     }
     harness.linkNodes(&tail_nodes);
@@ -392,10 +377,8 @@ pub fn runTarVolumeSet(r: *Runner) anyerror!void {
     if (tails == 0 or total <= tail_bytes) return error.VolumeShapeMismatch;
     parts[0] = arc_state.archive[0 .. total - tail_bytes];
 
-    // The read rides the tail parts back in volume order, decoding the first entry as a single archive would.
     var volume_nodes: [8]harness.Node = undefined;
     for (0..tails) |index| {
-        // Repeated in-bytes selector: one parameter per tail volume.
         volume_nodes[index] = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_read, parts[1 + index]);
     }
     var read_req: [16]harness.Node = @splat(abi.Node.init());
@@ -416,8 +399,6 @@ pub fn runTarVolumeSet(r: *Runner) anyerror!void {
         return error.VolumeReadMismatch;
     }
 
-    // The write granularity on a read is misuse, whatever the profile
-    // opts in for.
     const read_gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmd_write, volume_size);
     var rejected: [64]u8 = undefined;
     try harness.reject(r, harness.ids.read, &.{
@@ -427,8 +408,6 @@ pub fn runTarVolumeSet(r: *Runner) anyerror!void {
         harness.sinkSpan(&rejected),
     }, .{ .ctx = true }, abi.Status.unsupported, &rejected);
 
-    // Volume parts on a write are the read shape riding the wrong
-    // direction; a format answers neither.
     const stray_part = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_write, parts[1]);
     var rejected_write: [64]u8 = undefined;
     try harness.reject(r, harness.ids.write, &.{
@@ -444,11 +423,7 @@ pub fn runXar(r: *Runner) anyerror!void {
     try runArchive(r, harness.ids.xar);
 }
 
-// The xip driver answers the same read twice: a whole-archive span
-// and a forward-window callback must agree.
 const XipFixture = struct {
-    // One write-sized chunk of stored payload puts every small archive
-    // past a megabyte.
     archive: [1400 * 1024]u8,
 };
 
@@ -491,11 +466,9 @@ fn runXip(r: *Runner) anyerror!void {
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != archive_size) return error.ArchiveWriteLengthMismatch;
 
-    // The whole-archive path reads a direct span.
     try xipReadDirect(r, archive_size, 0, &arc_state.data1);
     try xipReadDirect(r, archive_size, 1, &arc_state.data2);
 
-    // The window path reads the same archive through a callback source.
     var source_ctx = harness.SourceCursor{ .data = xip_fixture.archive[0..archive_size] };
     const through_window = harness.CallOpts{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx };
     for ([_]struct { ordinal: u64, expected: []const u8 }{
@@ -513,8 +486,6 @@ fn runXip(r: *Runner) anyerror!void {
         }
     }
 
-    // The count agrees on both paths; the context options already carry
-    // the capabilities, sizing, and commit selectors.
     const count_ctx = harness.CallOpts{ .callback = harness.sourceCallback, .context = &source_ctx };
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.read),
@@ -526,8 +497,6 @@ fn runXip(r: *Runner) anyerror!void {
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != 2) return error.ArchiveEntryCountMismatch;
 
-    // A source that declares seek skips through the callback verb,
-    // pinning the seek offset's wire shape on an envelope call.
     var seek_ctx = harness.SourceCursor{ .data = xip_fixture.archive[0..archive_size] };
     const through_seek = harness.CallOpts{ .callback = harness.sourceCallback, .context = &seek_ctx };
     _ = harness.call(r, harness.ids.read, &.{
@@ -599,8 +568,6 @@ fn runWimForeign(r: *Runner) anyerror!void {
     setupArchive(r, harness.ids.wim);
     const bin = wimlib_path;
     try requireTool(bin);
-    // The wimlib oracle captures the corpus directory uncompressed;
-    // the envelope reads its image.
     const oracle_io = harness.oracle_io;
     const dir_path = try r.gpa.print("zig-out/oracles/wim-src-{d}", .{r.corpus_index});
     defer r.gpa.free(dir_path);
@@ -632,7 +599,6 @@ const squashfs_bin_dir = "zig-out/benchmark/bin";
 fn runIsoTree(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.iso);
-    // Park the second entry under a subdirectory for this scenario only.
     const saved_entry2 = arc_state.entry2;
     const saved_name2 = arc_state.name2;
     arc_state.name2 = undefined;
@@ -648,7 +614,6 @@ fn runIsoTree(r: *Runner) anyerror!void {
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
-    // The bsdtar oracle must reconstruct the subdirectory from our image.
     const bin = "/usr/bin/bsdtar";
     try requireTool(bin);
     const oracle_io = harness.oracle_io;
@@ -679,7 +644,6 @@ fn runApfs(r: *Runner) anyerror!void {
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
-    // 7-Zip must read our image back: extract and compare both payloads.
     const bin = squashfs_bin_dir ++ "/7zz";
     try requireTool(bin);
     const oracle_io = harness.oracle_io;
@@ -722,7 +686,6 @@ fn runAge(r: *Runner) anyerror!void {
     var store: harness.ArchiveEntryNodes = undefined;
     const entry = harness.archiveEntryNode(&store.name, &store.data, "m1.txt", payload[0..445]);
 
-    // X25519 round trip through the facade with the fixed test identity.
     const x25519_params = [_]harness.Node{
         ageParamBytes(6, age_recipient),
         ageParamWord(8, 1),
@@ -730,7 +693,6 @@ fn runAge(r: *Runner) anyerror!void {
     const x_size = try ageWrite(r, entry, &x25519_params);
     try ageReadBack(r, x_size, payload[0..445], &[_]harness.Node{ageParamBytes(5, age_identity)});
 
-    // The scrypt round trip uses a small work factor for the suite's budget.
     const scrypt_params = [_]harness.Node{
         harness.cryptoProfile(),
         harness.cryptoPasswordParam(age_password),
@@ -739,7 +701,6 @@ fn runAge(r: *Runner) anyerror!void {
     const s_size = try ageWrite(r, entry, &scrypt_params);
     try ageReadBack(r, s_size, payload[0..445], &scrypt_params);
 
-    // Wrong passphrase reports the crypto diagnostic.
     var diag: harness.CryptoDiag = undefined;
     harness.cryptoDiag(&diag);
     _ = harness.call(r, harness.ids.read, &.{
@@ -753,8 +714,6 @@ fn runAge(r: *Runner) anyerror!void {
     if (r.status != abi.Status.invalid_data) return error.AgeWrongPasswordStatus;
 }
 
-// The age parameters ride the crypto family with the descriptor's ordinals:
-// identity 5, recipient 6, work_factor 7, armor 8.
 fn ageParamBytes(ordinal: u32, value: []const u8) harness.Node {
     return harness.paramBytes(harness.param_family_crypto, ordinal, harness.cmds, value);
 }
@@ -772,7 +731,6 @@ fn ageWrite(r: *Runner, entry: harness.Node, extra: []const harness.Node) !usize
         nodes[count] = node;
         count += 1;
     }
-    // Query first: the exact size drives the sink span for the write.
     var query_nodes: [10]harness.Node = undefined;
     var query_count: usize = 0;
     query_nodes[query_count] = harness.paramTargetCommand(harness.ids.write);
@@ -838,8 +796,6 @@ fn ageReadBack(r: *Runner, size: usize, expected: []const u8, extra: []const har
     }
 }
 
-// Interop both directions: the reference decrypts what the facade writes;
-// the facade reads the reference's armored and binary output.
 fn runAgeInterop(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     const oracle_io = harness.oracle_io;
@@ -854,7 +810,6 @@ fn runAgeInterop(r: *Runner) anyerror!void {
     try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = key_path, .data = age_identity ++ "\n" });
     defer std.Io.Dir.cwd().deleteFile(oracle_io, key_path) catch {};
 
-    // Ours writes, the reference decrypts.
     const x_params = [_]harness.Node{ageParamBytes(6, age_recipient)};
     const ours_size = try ageWrite(r, entry, &x_params);
     const ours_path = try r.gpa.print("zig-out/oracles/age-ours-{d}.age", .{r.corpus_index});
@@ -871,7 +826,6 @@ fn runAgeInterop(r: *Runner) anyerror!void {
     defer r.gpa.free(ref_plain);
     if (!std.mem.eql(u8, ref_plain, &payload)) return error.AgeInteropMismatch;
 
-    // The reference encrypts (armored), ours reads.
     const plain_path = try r.gpa.print("zig-out/oracles/age-plain-{d}", .{r.corpus_index});
     defer r.gpa.free(plain_path);
     try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = plain_path, .data = &payload });
@@ -891,11 +845,8 @@ fn runAgeInterop(r: *Runner) anyerror!void {
 pub fn runIso(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     arc_state.corrupt_offset = 16 * 2048;
-    // Volume formats list a synthetic dot entry first.
-    // The generic name-order check cannot apply; runIso verifies via bsdtar.
     try runArchiveChecked(r, harness.ids.iso, false);
     arc_state.corrupt_offset = 0;
-    // Reference extraction: bsdtar must read our encoded image back.
     const bin = "/usr/bin/bsdtar";
     try requireTool(bin);
     const oracle_io = harness.oracle_io;
@@ -926,7 +877,6 @@ pub fn runDwarfs(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     try runArchive(r, harness.ids.dwarfs);
     const oracle_io = harness.oracle_io;
-    // The dwarfsck tool must accept our image; dwarfsextract must round-trip it.
     const ck = squashfs_bin_dir ++ "/dwarfsck";
     try requireTool(ck);
     const image_path = try r.gpa.print("zig-out/oracles/dwarfs-ours-{d}.dwarfs", .{r.corpus_index});
@@ -960,7 +910,6 @@ pub fn runDwarfs(r: *Runner) anyerror!void {
 fn runDwarfsTree(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.dwarfs);
-    // Park the second entry under a subdirectory for this scenario only.
     const saved_entry2 = arc_state.entry2;
     const saved_name2 = arc_state.name2;
     arc_state.name2 = undefined;
@@ -976,7 +925,6 @@ fn runDwarfsTree(r: *Runner) anyerror!void {
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
-    // The dwarfsck tool must accept the image; dwarfsextract must rebuild the tree.
     const oracle_io = harness.oracle_io;
     const ck = squashfs_bin_dir ++ "/dwarfsck";
     try requireTool(ck);
@@ -1005,6 +953,14 @@ fn runDwarfsTree(r: *Runner) anyerror!void {
 }
 
 fn runDwarfsForeign(r: *Runner) anyerror!void {
+    return runDwarfsForeignWith(r, false);
+}
+
+fn runDwarfsForeignLz4(r: *Runner) anyerror!void {
+    return runDwarfsForeignWith(r, true);
+}
+
+fn runDwarfsForeignWith(r: *Runner, comptime lz4: bool) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.dwarfs);
     const bin = squashfs_bin_dir ++ "/mkdwarfs";
@@ -1021,7 +977,11 @@ fn runDwarfsForeign(r: *Runner) anyerror!void {
     try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file2, .data = &arc_state.data2 });
     const image_path = try r.gpa.print("zig-out/oracles/dwarfs-foreign-{d}.dwarfs", .{r.corpus_index});
     defer r.gpa.free(image_path);
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ bin, "-i", dir_path, "-o", image_path, "--force", "--no-progress" } });
+    const argv: []const []const u8 = if (lz4)
+        &.{ bin, "-i", dir_path, "-o", image_path, "--force", "--no-progress", "-C", "lz4", "--schema-compression", "lz4", "--metadata-compression", "lz4" }
+    else
+        &.{ bin, "-i", dir_path, "-o", image_path, "--force", "--no-progress" };
+    var child = try std.process.spawn(oracle_io, .{ .argv = argv });
     const term = try child.wait(oracle_io);
     if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
     const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, image_path, r.gpa, .limited(8 << 20));
@@ -1038,7 +998,6 @@ fn runDwarfsForeign(r: *Runner) anyerror!void {
 fn runIsoForeign(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.iso);
-    // The hdiutil makehybrid tool is the local Rock Ridge/Joliet writer reference.
     const oracle_io = harness.oracle_io;
     const dir_path = try r.gpa.print("zig-out/oracles/iso-src-{d}", .{r.corpus_index});
     defer r.gpa.free(dir_path);
@@ -1068,7 +1027,6 @@ fn runIsoForeign(r: *Runner) anyerror!void {
 fn runSquashfsTree(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.squashfs);
-    // Park the second entry under a subdirectory for this scenario only.
     const saved_entry2 = arc_state.entry2;
     const saved_name2 = arc_state.name2;
     arc_state.name2 = undefined;
@@ -1079,14 +1037,11 @@ fn runSquashfsTree(r: *Runner) anyerror!void {
         arc_state.name2 = saved_name2;
         arc_state.entry1.next = &arc_state.entry2;
     }
-    // The same write/read checks as runArchive, without its second
-    // setupArchive, which would rebuild the entries flat again.
     try arcQueryWrite(r);
     try arcWrite(r);
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
-    // The unsquashfs tool must reconstruct the subdirectory.
     const bin = squashfs_bin_dir ++ "/unsquashfs";
     try requireTool(bin);
     const oracle_io = harness.oracle_io;
@@ -1111,7 +1066,6 @@ fn runSquashfsTree(r: *Runner) anyerror!void {
 pub fn runSquashfs(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     try runArchive(r, harness.ids.squashfs);
-    // Reference extraction: unsquashfs must read our encoded image back.
     const bin = squashfs_bin_dir ++ "/unsquashfs";
     try requireTool(bin);
     const oracle_io = harness.oracle_io;
@@ -1140,6 +1094,9 @@ pub fn runSquashfs(r: *Runner) anyerror!void {
 fn runSquashfsForeignComp(comptime compressor: []const u8, comptime extra_args: []const []const u8) fn (*Runner) anyerror!void {
     return struct {
         fn run(r: *Runner) anyerror!void {
+            if (std.mem.eql(u8, compressor, "xz") or std.mem.eql(u8, compressor, "lzma")) {
+                if (harness.leafVendorSkip(r, "squashfs xz/lzma blocks decode through the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
+            }
             try runSquashfsForeignWith(r, compressor, extra_args);
         }
     }.run;
@@ -1180,6 +1137,47 @@ fn runSquashfsForeignWith(r: *Runner, compressor: []const u8, extra_args: []cons
     if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
     const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, image_path, r.gpa, .limited(8 << 20));
     defer r.gpa.free(foreign);
+    if (harness.grammar_vendor_only and std.mem.eql(u8, compressor, "lzma")) {
+        var poisoned: [64]u8 = undefined;
+        try harness.reject(r, harness.ids.read, &.{
+            harness.archiveOrdinalParam(0),
+            harness.sourceSpan(foreign),
+            harness.sinkSpan(&poisoned),
+        }, .{ .ctx = true }, abi.Status.unsupported, &poisoned);
+        _ = std.Io.Dir.cwd().deleteTree(oracle_io, dir_path) catch {};
+        _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+        return;
+    }
+    if (harness.grammar_vendor_only) {
+        _ = harness.call(r, harness.ids.read, &.{harness.sourceSpan(foreign)}, .{ .ctx = true });
+        try harness.requireStatus(r, abi.Status.ok);
+        if (r.response.byte_length != 2) return error.ArchiveEntryCountMismatch;
+        var name_buffer: [64]u8 = undefined;
+        var out_nodes: [2]harness.Node = undefined;
+        out_nodes[0] = harness.node(&name_buffer, name_buffer.len);
+        out_nodes[0].id = harness.ids.parameter;
+        out_nodes[0].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_name, 0x22, 0);
+        out_nodes[1] = harness.scalarNode(harness.ids.parameter);
+        out_nodes[1].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_size, 0x21, 0);
+        harness.linkNodes(&out_nodes);
+        var response = abi.Node.init();
+        response.child = &out_nodes[0];
+        var req_nodes: [8]harness.Node = undefined;
+        req_nodes[0] = harness.paramProfile(harness.ids.squashfs);
+        req_nodes[1] = harness.paramTargetCommand(harness.ids.read);
+        req_nodes[2] = harness.sourceSpan(foreign);
+        req_nodes[3] = harness.capabilityParam(r.caps_query);
+        req_nodes[4] = harness.sizingModeParam(r.sizing);
+        req_nodes[5] = harness.commitModeParam(r.commit_read);
+        req_nodes[6] = harness.archiveOrdinalParam(0);
+        req_nodes[7] = harness.scalarNode(harness.ids.parameter);
+        req_nodes[7].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x13, harness.cmd_query);
+        harness.linkNodes(&req_nodes);
+        const metadata_status = harness.invoke(harness.ids.query, &req_nodes[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
+        if (metadata_status != abi.Status.ok) return error.ArchiveForeignMetadataStatus;
+        if (out_nodes[0].byte_length != "m1.txt".len or !std.mem.eql(u8, name_buffer[0.."m1.txt".len], "m1.txt")) return error.ArchiveForeignNameMismatch;
+        if (out_nodes[1].value_low != arc_state.data1.len) return error.ArchiveForeignSizeMismatch;
+    }
     const read_expected = [_]lib.ExpectedEntry{
         .{ .name = "m1.txt", .data = &arc_state.data1 },
         .{ .name = "m2.txt", .data = &arc_state.data2 },
@@ -1411,8 +1409,6 @@ fn runRarEncrypted(r: *Runner) anyerror!void {
         const produced = r.response.byte_length;
         if (produced != rar_encrypted_expected.len) return error.RarEncryptedSizeMismatch;
         if (!std.mem.eql(u8, r.output[0..produced], rar_encrypted_expected)) return error.RarEncryptedMismatch;
-        // A wrong password must fail. RAR reads are tentative-commit, so a
-        // late CRC failure may leave garbage in the sink.
         _ = harness.call(r, harness.ids.read, &.{
             harness.archiveOrdinalParam(0),
             harness.sourceSpan(fixture.bytes),
@@ -1421,8 +1417,6 @@ fn runRarEncrypted(r: *Runner) anyerror!void {
             harness.cryptoPasswordParam("WRONG"),
         }, .{ .ctx = true });
         if (r.status == abi.Status.ok) return error.WrongPasswordAccepted;
-        // Header-encrypted archives refuse to walk without a password,
-        // before any byte is written.
         if (fixture.header_password) {
             try harness.reject(r, harness.ids.read, &.{
                 harness.archiveOrdinalParam(0),
@@ -1509,15 +1503,12 @@ pub fn runRar(r: *Runner) anyerror!void {
         harness.sourceSpan(overlap[0..rar_fixture.len]),
         harness.sinkSpan(&overlap),
     }, .{ .ctx = true }, abi.Status.invalid_call, &overlap);
-    // A truncated encryption header is rejected as invalid data (the crypt
-    // record no longer short-circuits to unsupported).
     try harness.rejectAny(r, harness.ids.read, &.{
         harness.archiveOrdinalParam(0),
         harness.sourceSpan(&rar_fixture_encryption),
         harness.sinkSpan(r.output),
     }, .{ .ctx = true }, r.output);
     try rarExpectUnsupported(r, &rar_fixture_multi_volume);
-    // QuickOpen service blocks carry no exposed payload: the walk ends with zero entries and invalid_data on ordinal reads.
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.read),
         harness.sourceSpan(&rar_fixture_service),
@@ -1532,8 +1523,6 @@ pub fn runRar(r: *Runner) anyerror!void {
         harness.sourceSpan(&rar_fixture_service),
         harness.sinkSpan(r.output),
     }, .{ .ctx = true }, abi.Status.invalid_data, r.output);
-    // Unknown blocks are skipped by size; the reference parses the skip
-    // flag but never enforces it.
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.read),
         harness.sourceSpan(&rar_fixture_unknown),
@@ -1576,8 +1565,6 @@ fn runRarArchive(r: *Runner) anyerror!void {
     try runArchive(r, harness.ids.rar);
 }
 
-// Fixture decodes run the envelope's CRC (and BLAKE2sp where present);
-// a clean status at the expected length proves byte-exactness.
 const RarOfficial = struct {
     data: []const u8,
     sizes: []const usize,
@@ -1664,8 +1651,6 @@ fn rarwReadBack(r: *Runner, archive: []const u8, expected: []const u8, crypto: [
     if (r.response.byte_length != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) return error.RarWriteEncryptedMismatch;
 }
 
-// -hp hides the entry list without a password; unrar validates the byte
-// shapes (libarchive reads no encrypted RAR).
 fn runRarWriteEncrypted(r: *Runner) anyerror!void {
     setupRar(r);
     corpus.fillTiled(r.corpus_index, &rarw_payload);
@@ -1680,7 +1665,6 @@ fn runRarWriteEncrypted(r: *Runner) anyerror!void {
     const hp_size = try rarwWrite(r, entry, &rarw_archive, &hp_extra);
     try rarwReadBack(r, rarw_archive[0..hp_size], &rarw_payload, &crypto);
 
-    // Without the password the -hp entry list cannot even be enumerated.
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.read),
         harness.sourceSpan(rarw_archive[0..hp_size]),
@@ -1715,11 +1699,9 @@ fn runRarWriteRecovery(r: *Runner) anyerror!void {
     const plain_size = try rarwWrite(r, entry, &rarw_archive, &.{});
     const rr_extra = [_]harness.Node{harness.rarRecoveryParam(3)};
     const rr_size = try rarwWrite(r, entry, &rarw_archive, &rr_extra);
-    // The recovery record rides behind the file blocks.
     if (rr_size <= plain_size) return error.RarRecoveryRecordMissing;
     try rarwReadBack(r, rarw_archive[0..rr_size], &rarw_payload, &.{});
 
-    // The reference caps recovery at 1000 percent, before any output.
     var too_much_nodes: [8]harness.Node = undefined;
     var too_much = harness.NodeList{ .nodes = &too_much_nodes };
     too_much.push(harness.scalarNode(harness.ids.source));
@@ -1733,8 +1715,6 @@ fn runRarWriteRecovery(r: *Runner) anyerror!void {
     try harness.reject(r, harness.ids.write, too_much.items(), .{ .ctx = true }, abi.Status.invalid_call, r.output);
 }
 
-// An entry larger than one volume, tail volumes on the response
-// children. A tight workspace refuses; the retry starts fresh.
 pub fn runRarVolumeSet(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupRar(r);
@@ -1745,7 +1725,6 @@ pub fn runRarVolumeSet(r: *Runner) anyerror!void {
     const entry = harness.archiveEntryMethod(&store, "split.bin", &stored, 0);
     const gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, granularity);
 
-    // The size pass answers the set total, not the single-archive length.
     var qnodes: [10]harness.Node = undefined;
     var q = harness.NodeList{ .nodes = &qnodes };
     q.push(harness.paramTargetCommand(harness.ids.write));
@@ -1771,13 +1750,9 @@ pub fn runRarVolumeSet(r: *Runner) anyerror!void {
     req[7] = entry;
     harness.linkNodes(&req);
 
-    // A workspace under the pack50 tables refuses with the workspace pair
-    // before any output byte lands.
     const tight = r.workspace[0 .. 64 * 1024];
     try harness.expectWorkspaceCapacity(r, harness.ids.write, req[1..], .{ .workspace = tight }, null, tight.len, rarvs_archive[0..total]);
 
-    // The retry behaves like a first attempt: the set lands contiguous
-    // in the sink, the tails ride the response children.
     var tail_buffers: [8][4096]u8 = undefined;
     var tail_nodes: [8]harness.Node = undefined;
     for (&tail_nodes, &tail_buffers) |*t, *buf| {
@@ -1834,8 +1809,6 @@ var wimvs_stores: [240]harness.ArchiveEntryNodes = undefined;
 var wimvs_entries: [240]harness.Node = undefined;
 var wimvs_archive: [512 * 1024]u8 = undefined;
 
-// The tree and metadata image outgrow the fixed read scratch. A
-// tight workspace refuses; the retry starts fresh.
 pub fn runWimVolumeSet(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     harness.setup(r, harness.ids.wim, harness.mode_archive);
@@ -1844,8 +1817,6 @@ pub fn runWimVolumeSet(r: *Runner) anyerror!void {
         for (payload, 0..) |*b, j| b.* = @truncate(i * 31 + j);
     }
     for (&wimvs_names, 0..) |*name, i| {
-        // The print captures the exact slice: the buffer tail stays
-        // undefined and never rides the request.
         wimvs_name_slices[i] = std.mem.print(name, "file{d:0>3}-payload-image-entry.bin", .{i}) catch unreachable;
     }
     const entry_count: usize = 240;
@@ -1939,8 +1910,6 @@ var xipm_stores: [240]harness.ArchiveEntryNodes = undefined;
 var xipm_entries: [240]harness.Node = undefined;
 var xipm_archive: [2 * 1024 * 1024]u8 = undefined;
 
-// The whole-set projection: 240 groups chain 1,200 response nodes;
-// a short chain answers as capacity, naming the true count.
 pub fn runXipManifest(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     harness.setup(r, harness.ids.xip, harness.mode_archive);
@@ -1948,8 +1917,6 @@ pub fn runXipManifest(r: *Runner) anyerror!void {
         for (payload, 0..) |*b, j| b.* = @truncate(i * 13 + j);
     }
     for (&xipm_names, 0..) |*name, i| {
-        // The print captures the exact slice: the buffer tail stays
-        // undefined and never rides the request.
         xipm_name_slices[i] = std.mem.print(name, "file{d:0>3}-manifest-entry.bin", .{i}) catch unreachable;
     }
     for (&xipm_entries, 0..) |*entry, i| {
@@ -1974,7 +1941,6 @@ pub fn runXipManifest(r: *Runner) anyerror!void {
     }
     const archive = xipm_archive[0..@intCast(wresp.byte_length)];
 
-    // The count rides one walk; the manifest answers a second.
     _ = harness.call(r, harness.ids.query, &.{
         harness.paramTargetCommand(harness.ids.read),
         harness.sourceSpan(archive),
@@ -2028,12 +1994,9 @@ pub fn runXipManifest(r: *Runner) anyerror!void {
         const want = xipm_name_slices[i];
         if (name_nodes[i].byte_length != want.len or !std.mem.eql(u8, name_bufs[i][0..want.len], want)) return error.ManifestNameMismatch;
         if (size_nodes[i].value_low != xipm_payloads[i].len) return error.ManifestSizeMismatch;
-        // The entries carry no uid or mtime parameters, so the walk answers
-        // the zero defaults the fill writes.
         if (uid_nodes[i].value_low != 0 or mtime_nodes[i].value_low != 0) return error.ManifestScalarMismatch;
     }
 
-    // A short group chain refuses with the capacity pair naming the count.
     groups[9].next = null;
     var short_response = abi.Node.init();
     short_response.child = &groups[0];
@@ -2075,6 +2038,7 @@ pub const scenarios = harness.scenarios("archive", &.{
     .{ .label = "archive dwarfs", .run = runDwarfs, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
     .{ .label = "archive dwarfs tree", .run = runDwarfsTree, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
     .{ .label = "archive dwarfs foreign", .run = runDwarfsForeign, .workspace_size = 4 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
+    .{ .label = "archive dwarfs foreign lz4", .run = runDwarfsForeignLz4, .workspace_size = 4 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
     .{ .label = "archive squashfs", .run = runSquashfs, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
     .{ .label = "archive squashfs tree", .run = runSquashfsTree, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
     .{ .label = "archive squashfs foreign", .run = runSquashfsForeign, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
@@ -2090,8 +2054,6 @@ pub const scenarios = harness.scenarios("archive", &.{
     .{ .name = "rar official", .suite = "rar", .run = runRarOfficial, .workspace_size = 12 * 1024 * 1024, .output_size = 48 * 1024, .encoded_size = 1024 },
     .{ .name = "rar encrypted", .suite = "rar", .run = runRarEncrypted, .workspace_size = 32 * 1024 * 1024, .output_size = 1024, .encoded_size = 1024 },
     .{ .name = "rar encrypted provider", .suite = "rar", .run = runRarEncryptedProvider, .workspace_size = 32 * 1024 * 1024, .output_size = 1024, .encoded_size = 1024 },
-    // PPMd at -m5 needs ~139 MiB of model heap: the format's own size,
-    // not a workaround.
     .{ .name = "rar ppm", .suite = "rar", .run = runRarPpm, .workspace_size = 176 * 1024 * 1024, .output_size = 2048, .encoded_size = 2048 },
 });
 

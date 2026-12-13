@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const bypass = @import("bypass");
 const harness = @import("harness");
+const bypass = @import("bench_shim").bypass;
 
 const env_mod = @import("env.zig");
 const matrix = @import("matrix.zig");
@@ -10,13 +10,11 @@ const metric = @import("metric.zig");
 const ours_caps: u64 = harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay;
 
 const Buffer = struct {
-    // Worst case is 12 nodes on the bound-query shape, hence 16 slots.
     nodes: [16]harness.Node,
     len: usize = 0,
     entry: harness.ArchiveEntryNodes,
 };
 
-// The query and entry builders fill all fields before any read.
 fn freshBuffer() Buffer {
     return .{ .nodes = undefined, .entry = undefined };
 }
@@ -121,8 +119,6 @@ pub fn transform(env: *env_mod.Env, row: matrix.BenchmarkRow, input: []const u8,
     return .{ .encode_ns = write_result.ns, .decode_ns = read_result.decode_ns, .encoded = write_result.len, .ok = read_result.ok };
 }
 
-// A bypass row caller-wires the zstd leaf, with no kernel in the loop.
-// The untimed kernel transform proves byte-identity.
 fn castOrFallback(comptime T: type, value: u64, fallback: T) T {
     return std.math.cast(T, value) orelse fallback;
 }
@@ -149,10 +145,8 @@ fn optionsForBypass(row: matrix.BenchmarkRow) bypass.Options {
 
 fn bypassTransform(env: *env_mod.Env, row: matrix.BenchmarkRow, input: []const u8, encoded: []u8, decoded: []u8, workspace: []u8) metric.Metric {
     const options = optionsForBypass(row);
-    // Decode needs no more than the encode history: size once, reuse for both.
     const history_len = bypass.zstdEncodeHistoryLen(input.len, 0, options);
 
-    // Untimed kernel reference: byte-identity is the contract.
     const kernel_encoded = env.allocator.alloc(u8, encoded.len) catch return .{ .ok = false };
     defer env.allocator.free(kernel_encoded);
     const kernel_decoded = env.allocator.alloc(u8, input.len) catch return .{ .ok = false };
@@ -188,7 +182,6 @@ fn bypassTransform(env: *env_mod.Env, row: matrix.BenchmarkRow, input: []const u
     return .{ .encode_ns = t1 - t0, .decode_ns = t2 - t1, .encoded = encoded_size, .ok = identical };
 }
 
-// The bzip2 analytic bound alone exceeds the 1.5x heuristic.
 pub fn encodedBound(row: matrix.BenchmarkRow, input: []const u8, workspace: []u8) !usize {
     var buffer = freshBuffer();
     buffer.len = 0;

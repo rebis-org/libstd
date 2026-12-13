@@ -9,10 +9,10 @@ const gate = @import("gate.zig");
 const lib = @import("lib.zig");
 const matrix = @import("matrix.zig");
 const metric = @import("metric.zig");
+const micro = @import("micro.zig");
 const ours = @import("ours.zig");
+const runner = @import("runner.zig");
 
-// Confirmed bound-sized staging peaks near 296 MiB on the largest corpus file.
-// 384 MiB keeps every row resident.
 const workspace_size = 384 * 1024 * 1024;
 
 fn corpusComplete(env: *env_mod.Env, dir: []const u8) bool {
@@ -74,7 +74,6 @@ fn isSelected(row_name: []const u8, filter: ?[]const u8) bool {
 }
 
 fn availability(env: *env_mod.Env, comptime row: matrix.BenchmarkRow) [4]bool {
-    // Bypass rows print missing: references ran on the kernel-mediated row.
     return .{
         true,
         !row.bypass and if (row.cmd) |id| env.existsPath("{s}/{s}", .{ env_mod.paths.cmd, cmd.getCommand(id).exe }) else false,
@@ -129,7 +128,6 @@ fn measureRow(env: *env_mod.Env, comptime row: matrix.BenchmarkRow, workspace: [
                 }
             }
             var console_ns: u64 = 0;
-            // Bypass skips references: they ran on the kernel-mediated row.
             if (!row.bypass) {
                 if (row.cmd) |id| {
                     const m = cmd.measure(env, id, cmd_bin.?, input_path, output_path, row.ext, row.store, row.cmd_args, input);
@@ -157,9 +155,34 @@ pub fn main(init: std.process.Init) !void {
     harness.oracle_io = init.io;
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
-    const catalog_path = args.next() orelse return error.missing_catalog_argument;
-    if (args.next() != null) return error.unexpected_argument;
-    _ = try harness.loadCatalog(catalog_path);
+    var catalog_path: ?[:0]const u8 = null;
+    var micro_mode = false;
+    var micro_config: runner.Config = .{};
+    var micro_filter: ?[:0]const u8 = null;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--micro")) {
+            micro_mode = true;
+        } else if (std.mem.eql(u8, arg, "--shuffle")) {
+            micro_config.shuffle = true;
+        } else if (std.mem.eql(u8, arg, "--filter")) {
+            micro_filter = args.next() orelse return error.missing_option_value;
+        } else if (std.mem.eql(u8, arg, "--budget-ms")) {
+            const value = args.next() orelse return error.missing_option_value;
+            micro_config.time_budget_ns = try std.fmt.parseInt(u64, value, 10) * std.time.ns_per_ms;
+        } else if (std.mem.eql(u8, arg, "--max-iterations")) {
+            const value = args.next() orelse return error.missing_option_value;
+            micro_config.max_iterations = try std.fmt.parseInt(usize, value, 10);
+        } else if (catalog_path == null) {
+            catalog_path = arg;
+        } else {
+            return error.unexpected_argument;
+        }
+    }
+    _ = try harness.loadCatalog(catalog_path orelse return error.missing_catalog_argument);
+    if (micro_mode) {
+        try micro.runMicro(init, micro_config, micro_filter);
+        return;
+    }
 
     var env = env_mod.Env{
         .io = init.io,
@@ -204,8 +227,6 @@ pub fn main(init: std.process.Init) !void {
         inline for (matrix.rows, 0..) |row, idx| {
             if (isSelected(row.name, env.row)) {
                 if (run_index == 0) std.debug.print("benchmark {s} ...\n", .{row.name});
-                // A row failure marks that row failed and the matrix continues;
-                // one broken tool must not cost the evidence session.
                 const totals = measureRow(&env, row, workspace) catch |err| blk: {
                     std.debug.print("benchmark {s} failed: {s}\n", .{ row.name, @errorName(err) });
                     break :blk metric.Totals{ .ok = .{ false, false, false, false } };
@@ -233,8 +254,6 @@ pub fn main(init: std.process.Init) !void {
             if (gate_cfg.enabled) try results.append(env.allocator, gate.classify(row, totals, available, gate_cfg));
         }
     }
-    // Filtered runs must not overwrite the full-matrix baseline, whether or
-    // not the gate runs: a row-filtered report holds selected rows only.
     const row_report: ?[]u8 = if (env.row != null)
         try env.allocator.print("zig-out/benchmark/report_{s}.txt", .{env.row.?})
     else

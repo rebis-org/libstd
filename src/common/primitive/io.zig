@@ -18,23 +18,6 @@ pub fn writeByte(writer: *std.Io.Writer, byte: u8) Exception!void {
     writer.writeAll(&.{byte}) catch return error.IoException;
 }
 
-pub const Sink = struct {
-    bytes: []u8,
-    offset: usize = 0,
-
-    pub fn write(self: *Sink, chunk: []const u8) Exception!void {
-        if (chunk.len > self.bytes.len - self.offset) return error.CapacityException;
-        @memcpy(self.bytes[self.offset..][0..chunk.len], chunk);
-        self.offset += chunk.len;
-    }
-
-    pub fn writeInt(self: *Sink, comptime T: type, int: T, endian: std.lang.Endian) Exception!void {
-        var storage: [@sizeOf(T)]u8 = undefined;
-        std.mem.writeInt(T, &storage, int, endian);
-        try self.write(&storage);
-    }
-};
-
 fn Slice(comptime Ptr: type) type {
     const info = @typeInfo(Ptr).pointer;
     return if (info.attrs.@"const") []const info.child else []info.child;
@@ -44,7 +27,6 @@ fn checkedSlice(comptime Ptr: type, pointer: ?Ptr, length: u64) Exception!Slice(
     const count = std.math.cast(usize, length) orelse return error.ResourceException;
     if (count == 0) return &.{};
     const base = pointer orelse return error.CallException;
-    // Slicing a comptime-known pointer yields a const slice, so the mutable case casts back onto caller-owned memory.
     const slice = base[0..count];
     if (comptime @typeInfo(Ptr).pointer.attrs.@"const") return slice;
     return @constCast(slice);

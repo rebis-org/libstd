@@ -49,7 +49,7 @@ fn hmacSha1Hex(message: []const u8, key: []const u8) [40]u8 {
 
 fn pbkdf2Sha1(password: []const u8, salt: []const u8, rounds: u32) [20]u8 {
     var output: [20]u8 = undefined;
-    crypto.pbkdf2HmacSha1(crypto.default_provider, &output, password, salt, rounds) catch unreachable; // Rounds >= 1 at every call site.
+    crypto.pbkdf2HmacSha1(crypto.default_provider, &output, password, salt, rounds) catch unreachable;
     return output;
 }
 
@@ -61,7 +61,7 @@ fn hmacSha256Hex(message: []const u8, key: []const u8) [64]u8 {
 
 fn pbkdf2Sha256(password: []const u8, salt: []const u8, rounds: u32) [32]u8 {
     var output: [32]u8 = undefined;
-    crypto.pbkdf2HmacSha256(crypto.default_provider, &output, password, salt, rounds) catch unreachable; // Rounds >= 1 at every call site.
+    crypto.pbkdf2HmacSha256(crypto.default_provider, &output, password, salt, rounds) catch unreachable;
     return output;
 }
 
@@ -212,8 +212,6 @@ pub const scenario = harness.Scenario{
     .encoded_size = 64,
 };
 
-// Primitive profiles pin measured sizing and confirmed commit; the
-// capability pair grants replay and write.
 const mode_primitive = harness.Mode{
     .sizing = harness.size_measured,
     .commit_write = harness.commit_confirmed,
@@ -237,7 +235,7 @@ fn be64(value: u64) [8]u8 {
 fn hexDecode(comptime hex: []const u8) [hex.len / 2]u8 {
     var decoded: [hex.len / 2]u8 = undefined;
     for (0..decoded.len) |index| {
-        decoded[index] = std.fmt.parseInt(u8, hex[2 * index .. 2 * index + 2], 16) catch unreachable; // Pinned hex literals only.
+        decoded[index] = std.fmt.parseInt(u8, hex[2 * index .. 2 * index + 2], 16) catch unreachable;
     }
     return decoded;
 }
@@ -317,7 +315,6 @@ fn runDigestBoundary(r: *harness.Runner) anyerror!void {
         cryptoParamScalar(3, 20),
     }, &pbkdf2_answer);
 
-    // The module surface keeps the boundary honest on shared input.
     const buffer = sanityBuffer();
     const input = buffer[0..97];
     const crc32_cross = be32(checksum.crc32(input));
@@ -348,7 +345,6 @@ fn runDigestBoundary(r: *harness.Runner) anyerror!void {
     crypto.hmacSha1(crypto.default_provider, &hmac_cross, input, &mac_key);
     try expectDigest(r, harness.ids.hmac_sha1, input, &.{cryptoParamBytes(1, &mac_key)}, &hmac_cross);
 
-    // A write-target query answers the fixed digest length.
     try expectQuerySize(r, harness.ids.crc32, input, &.{}, 4);
     try expectQuerySize(r, harness.ids.xxh64, input, &.{}, 8);
     try expectQuerySize(r, harness.ids.sha256, input, &.{}, 32);
@@ -365,7 +361,6 @@ fn runAesBoundary(r: *harness.Runner) anyerror!void {
     const fips_cipher_256 = hexDecode("8ea2b7ca516745bfeafc49904b496089");
     try expectAesRoundtrip(r, &fips_128_key, &fips_plaintext, &fips_cipher_128);
     try expectAesRoundtrip(r, &fips_256_key, &fips_plaintext, &fips_cipher_256);
-    // ECB chains nothing: block results concatenate.
     const double_plain = fips_plaintext ++ fips_plaintext;
     const double_cipher = fips_cipher_256 ++ fips_cipher_256;
     try expectAesRoundtrip(r, &fips_256_key, &double_plain, &double_cipher);
@@ -377,23 +372,18 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
     const input = buffer[0..97];
     var sink: [64]u8 = undefined;
 
-    // Digest profiles carry no read bit, so read verbs stop at dispatch.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.read, &.{ harness.sourceSpan(input), harness.sinkSpan(&sink) }, .{ .ctx = true }, harness.Status.unsupported);
 
-    // A read-target query reaches the hook, which answers write-only.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.query, &.{ harness.paramTargetCommand(harness.ids.read), harness.sourceSpan(input) }, .{ .ctx = true }, harness.Status.unsupported);
 
-    // A query must name the direction it measures.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.query, &.{harness.sourceSpan(input)}, .{ .ctx = true }, harness.Status.invalid_call);
 
-    // Without the capability param the sink grants no replay.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.write, &.{ harness.sourceSpan(input), harness.sinkSpan(&sink) }, .{}, harness.Status.unsupported);
 
-    // Released profiles pin sizing and commit; mismatches are unsupported.
     var mode_nodes: [5]harness.Node = @splat(harness.Node.init());
     mode_nodes[0] = harness.sourceSpan(input);
     mode_nodes[1] = harness.sinkSpan(&sink);
@@ -408,16 +398,13 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.write, mode_nodes[0..5], .{}, harness.Status.unsupported);
 
-    // Sinks smaller than the digest answer with a capacity pair.
     var small: [3]u8 = undefined;
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expectCapacity(r, harness.ids.write, &.{ harness.sourceSpan(input), harness.sinkSpan(&small) }, .{ .ctx = true }, 4, 3, &small);
 
-    // MACs require their key.
     harness.setup(r, harness.ids.hmac_sha1, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{ harness.sourceSpan(input), harness.sinkSpan(&sink) }, .{ .ctx = true }, harness.Status.invalid_call, &sink);
 
-    // The KDF requires salt, rounds, and dk_len.
     harness.setup(r, harness.ids.pbkdf2, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{
         harness.sourceSpan("password"),
@@ -445,7 +432,6 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
         cryptoParamScalar(3, 20),
     }, .{ .ctx = true }, 20, 19, &derived);
 
-    // The stack cap keeps derived keys bounded.
     harness.setup(r, harness.ids.pbkdf2, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{
         harness.sourceSpan("password"),
@@ -455,7 +441,6 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
         cryptoParamScalar(3, 4097),
     }, .{ .ctx = true }, harness.Status.resource_limit, &sink);
 
-    // Raw AES takes 128- or 256-bit keys and block-multiple input.
     harness.setup(r, harness.ids.aes, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{
         harness.sourceSpan(&fips_plaintext),

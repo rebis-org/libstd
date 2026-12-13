@@ -2,7 +2,6 @@ const builtin = @import("builtin");
 const std = @import("std");
 
 pub const silesia_url = "https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip";
-// Pinned by content: a bad download fails before skewing a campaign.
 pub const silesia_sha256 = "0626e25f45c0ffb5dc801f13b7c82a3b75743ba07e3a71835a41e3d9f63c77af";
 pub const silesia_files = [_][]const u8{ "dickens", "mozilla", "mr", "nci", "ooffice", "osdb", "reymont", "samba", "sao", "webster", "xml", "x-ray" };
 
@@ -77,7 +76,6 @@ pub const Env = struct {
         }
     };
 
-    // Mapped pages stay resident across repeated passes.
     pub fn mapFile(self: *Env, path: []const u8, max: u64) !Mapped {
         if (builtin.target.os.tag == .windows) {
             const buf = try self.readFile(path, max);
@@ -88,7 +86,6 @@ pub const Env = struct {
         const file_size: usize = @intCast((try file.stat(self.io)).size);
         if (file_size > max) return error.FileTooBig;
         if (file_size == 0) return .{ .bytes = &.{} };
-        // Darwin uses the packed-struct PROT form. Other POSIX targets use the enum.
         const read_prot: std.posix.PROT = switch (builtin.target.os.tag) {
             .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit => .{ .READ = true },
             else => .READ,

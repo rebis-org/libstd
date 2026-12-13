@@ -87,7 +87,6 @@ fn entryWithType(nodes: *EntryNodes, name: []const u8, data: []const u8, typefla
     return entry;
 }
 
-// Policy is fixed for the whole file, so node lists are built once here.
 const tar_caps: u64 = harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay;
 
 fn tarPolicy() [3]harness.Node {
@@ -115,7 +114,6 @@ fn tarWrite(entry: harness.Node, sink: []u8) [6]harness.Node {
 var tar_archive: [65536]u8 = undefined;
 var tar_output: [1024]u8 = undefined;
 
-// Archive writes carry policy as nodes, not through the context suffix.
 fn tarEncode(r: *Runner, entry: harness.Node) !usize {
     _ = harness.call(r, harness.ids.query, &tarQuery(entry), .{});
     try harness.requireStatus(r, abi.Status.ok);
@@ -248,9 +246,7 @@ fn tarEncMode(r: *Runner) !void {
         break :blk base;
     };
     const archive_size = try tarEncode(r, entry);
-    // The mode word lands in the ustar header's mode field.
     if (!std.mem.eql(u8, tar_archive[100..107], "0000600")) return error.TarModeFieldMissing;
-    // Absence keeps the writer default.
     const plain = harness.archiveEntryNode(&store.name, &store.data, "mode.txt", &payload);
     _ = try tarEncode(r, plain);
     if (!std.mem.eql(u8, tar_archive[100..107], "0000644")) return error.TarModeDefaultMissing;
@@ -281,7 +277,6 @@ fn tarEncErrors(r: *Runner) !void {
 
 pub fn runEncode(r: *Runner) anyerror!void {
     setupTar(r);
-    // Recorded incompleteness: std.tar.Writer has no hard link, uid/gid, or pax entry point.
     if (harness.grammar_offprem_default) return;
     try tarEncEntryTypes(r);
     try tarEncPaxName(r);
@@ -535,7 +530,6 @@ fn tarSparseMalformed(r: *Runner) !void {
 
 pub fn runSparse(r: *Runner) anyerror!void {
     setupTar(r);
-    // Recorded incompleteness: std.tar.Iterator reads no GNU or pax sparse map.
     if (harness.grammar_offprem_default) return;
     try tarSparseOld(r);
     try tarSparseExtension(r);
@@ -545,8 +539,6 @@ pub fn runSparse(r: *Runner) anyerror!void {
     try tarSparseMalformed(r);
 }
 
-// An archive write whose sink never declared the write bit must refuse
-// before the encoder produces a single byte.
 pub fn runWriteCapability(r: *Runner) anyerror!void {
     setupTar(r);
     var nodes = EntryNodes{};

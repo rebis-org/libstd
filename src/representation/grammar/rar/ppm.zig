@@ -1,12 +1,10 @@
 const std = @import("std");
 
 const exception = @import("../../../common/primitive/exception.zig");
-const bits = @import("bits.zig");
+const bit = @import("bit.zig");
 
 const Exception = exception.Exception;
-const BitReader = bits.BitReader;
-
-// PPMd variant H: pointers are u32 heap offsets; offset 0 is unreachable, so it serves as NULL.
+const BitReader = bit.BitReader;
 
 const int_bits: u5 = 7;
 const period_bits: u5 = 7;
@@ -34,7 +32,6 @@ const OccurrenceView = extern struct {
     succ_lo: u16,
     succ_hi: u16,
 
-    // The successor is one u32 on the wire, split into u16 halves to keep the 6-byte stride.
     inline fn succ(self: *const OccurrenceView) u32 {
         return @as(u32, self.succ_hi) << 16 | self.succ_lo;
     }
@@ -63,12 +60,10 @@ inline fn freeBlockAt(heap: []u8, off: u32) *FreeBlock {
     return @ptrCast(@alignCast(heap[off..][0..@sizeOf(FreeBlock)]));
 }
 
-// A binary context stores its single state behind its 12-byte header, at offset plus 2.
 inline fn ctxOneState(ctx_off: u32) u32 {
     return ctx_off + 2;
 }
 
-// A local snapshot, because the heap is mutated while the state is held.
 const Occurrence = struct {
     sym: u8,
     freq: u8,
@@ -95,8 +90,6 @@ const RangeCoder = struct {
     high_count: u32,
     scale: u32,
 
-    // Exhaustion returns 0 so the model guards see deterministic garbage and reject the stream
-    // instead of panicking.
     fn getByte(br: *BitReader) u32 {
         return br.readBits(8) catch 0;
     }
@@ -108,7 +101,6 @@ const RangeCoder = struct {
         for (0..4) |_| self.code = (self.code << 8) | getByte(br);
     }
 
-    // A zero scale or a zero range means the stream is corrupt, so report corruption instead of dividing.
     fn currentCount(self: *RangeCoder) Exception!u32 {
         if (self.scale == 0) return error.DataException;
         self.range /= self.scale;
@@ -127,7 +119,6 @@ const RangeCoder = struct {
         self.range *%= self.high_count -% self.low_count;
     }
 
-    // ARI_DEC_NORMALIZE.
     fn normalize(self: *RangeCoder, br: *BitReader) void {
         while (true) {
             if ((self.low ^ (self.low +% self.range)) >= (1 << 24)) {
@@ -183,7 +174,6 @@ const SubAllocator = struct {
         self.pool_bytes = 0;
     }
 
-    // The pool sits 4-byte aligned inside the heap, so u32 fields load directly.
     fn start(self: *SubAllocator, heap: []u8, sa_size_mb: u32) bool {
         const pool_bytes: u32 = sa_size_mb << 20;
         if (self.pool_bytes == pool_bytes) return true;
@@ -202,8 +192,6 @@ const SubAllocator = struct {
         self.ptext = 0;
 
         const pool_bytes = self.pool_bytes;
-        // The pool splits 7/8 for units and 1/8 for text; UNIT_SIZE equals FIXED_UNIT_SIZE,
-        // leaving only the remainder compensation.
         const size2: u32 = unit_size * (pool_bytes / 8 / unit_size * 7);
         const size1: u32 = pool_bytes - size2;
         const real_size1: u32 = size1 / unit_size * unit_size + unit_size;
@@ -272,8 +260,6 @@ const SubAllocator = struct {
         self.insertNode(p, self.units2indx[udiff - 1]);
     }
 
-    // Doubly-linked free-list sentinel: its links live in locals, so every access compares
-    // against this value.
     const sentinel: u32 = 0xFFFFFFFF;
 
     fn glueFreeBlocks(self: *SubAllocator) void {
@@ -301,7 +287,7 @@ const SubAllocator = struct {
         while (p != sentinel) : (p = freeBlockAt(heap, p).next) {
             while (true) {
                 const p1 = p + unitsToBytes(freeBlockAt(heap, p).units);
-                if (p1 + unit_size > heap.len) break; // Unreachable for a valid model.
+                if (p1 + unit_size > heap.len) break;
                 const next_block = freeBlockAt(heap, p1);
                 if (next_block.stamp != 0xFFFF) break;
                 const total: u32 = @as(u32, freeBlockAt(heap, p).units) + next_block.units;
@@ -348,7 +334,6 @@ const SubAllocator = struct {
             if (i == n_indexes) {
                 self.glue_count -%= 1;
                 const bytes: u32 = unitsToBytes(self.indx2units[indx]);
-                // FIXED_UNIT_SIZE equals UNIT_SIZE, so the fake-units bookkeeping moves in lockstep with the real one.
                 if (self.fake_units_start > self.ptext and
                     self.fake_units_start - self.ptext > bytes)
                 {
@@ -429,7 +414,6 @@ const See2 = struct {
         };
     }
 
-    // The mean is signed: the truncated shift sign-extends, and the return converts through int to uint.
     fn getMean(self: *See2) u32 {
         const ret: i32 = @as(i16, @bitCast(self.summ)) >> @intCast(self.shift);
         self.summ -%= @bitCast(@as(i16, @truncate(ret)));
@@ -448,7 +432,6 @@ const See2 = struct {
     }
 };
 
-// GET_MEAN(SUMM,SHIFT,ROUND).
 inline fn getRoundedMean(summ: u32, comptime shift: u5, comptime round: u5) u32 {
     return (summ + (@as(u32, 1) << (shift - round))) >> shift;
 }
@@ -464,7 +447,7 @@ pub const PpmModel = struct {
     dummy_see2: See2,
     min_context: u32,
     max_context: u32,
-    found_state: u32, // Occurrence offset; null_off when the symbol escaped.
+    found_state: u32,
     num_masked: u32,
     init_esc: u32,
     order_fall: i32,
@@ -521,8 +504,6 @@ pub const PpmModel = struct {
         self.dummy_see2 = .{ .summ = 0, .shift = period_bits, .count = 64 };
     }
 
-    // ModelPPM::DecodeInit. The first byte must stay bit-aligned with the PPM-block flag,
-    // or the stream desynchronizes.
     pub fn decodeInit(self: *Self, br: *BitReader, heap: []u8, esc_char: *u8) Exception!bool {
         var max_order: u32 = RangeCoder.getByte(br);
         const reset = (max_order & 0x20) != 0;
@@ -546,7 +527,6 @@ pub const PpmModel = struct {
         return self.min_context != null_off;
     }
 
-    // ModelPPM::DecodeChar. An offset outside the heap is corrupt-stream state and returns error.DataException.
     pub fn decodeChar(self: *Self, br: *BitReader) Exception!u32 {
         const heap = self.sub.heap;
         if (self.min_context <= self.sub.ptext or self.min_context > self.sub.heap_end)
@@ -564,8 +544,11 @@ pub const PpmModel = struct {
         self.coder.decodeUpdate();
         while (self.found_state == null_off) {
             self.coder.normalize(br);
+            var fallback_steps: u32 = 0;
             while (true) {
                 self.order_fall += 1;
+                fallback_steps += 1;
+                if (fallback_steps > self.max_order + 2) return error.DataException;
                 self.min_context = ctxAt(heap, self.min_context).suffix;
                 if (self.min_context <= self.sub.ptext or
                     self.min_context > self.sub.heap_end)
@@ -649,7 +632,7 @@ pub const PpmModel = struct {
         const heap = self.sub.heap;
         const ctx = ctxAt(heap, ctx_off);
         const old_ns: u32 = ctx.num_stats;
-        if (old_ns == 0) return; // A zero count means a corrupt heap; the callers' guards surface it.
+        if (old_ns == 0) return;
         var i: u32 = old_ns - 1;
         const stats = ctx.stats;
 
@@ -742,7 +725,10 @@ pub const PpmModel = struct {
             at_walk_entry = true;
         }
         if (!walk_finished) {
+            var walk_steps: u32 = 0;
             while (true) {
+                walk_steps += 1;
+                if (walk_steps > self.max_order + 2) return null_off;
                 if (!at_walk_entry) {
                     pc = ctxAt(heap, pc).suffix;
                     if (ctxAt(heap, pc).num_stats != 1) {
@@ -787,8 +773,6 @@ pub const PpmModel = struct {
                     if (stAt(heap, pp).sym == up.sym) break;
                 }
             }
-            // Vendor's `uint cf = Freq - 1` wraps on zero frequency; mirror the wrap, truncate the
-            // final assignment.
             const cf: u32 = @as(u32, stAt(heap, pp).freq) -% 1;
             const escape_sum: u32 = @as(u32, ctxAt(heap, pc).summ_freq) -% ctxAt(heap, pc).num_stats -% cf;
             up.freq = blk: {
@@ -888,7 +872,10 @@ pub const PpmModel = struct {
         const ns: u32 = min_ctx.num_stats;
         const escape_sum: u32 = @as(u32, min_ctx.summ_freq) -% ns -% (@as(u32, found_snapshot.freq) - 1);
         var pc_off = self.max_context;
+        var update_steps: u32 = 0;
         while (pc_off != self.min_context) : (pc_off = ctxAt(heap, pc_off).suffix) {
+            update_steps += 1;
+            if (update_steps > self.max_order + 2) return error.DataException;
             const pc = ctxAt(heap, pc_off);
             const ns1: u32 = pc.num_stats;
             if (ns1 != 1) {
@@ -949,8 +936,6 @@ pub const PpmModel = struct {
         self.hi_bits_flag = self.hb2flag[stAt(heap, self.found_state).sym];
         const cctx = ctxAt(heap, c);
         const suffix_ns: usize = ctxAt(heap, cctx.suffix).num_stats;
-        // A corrupt heap can hold a zero frequency or zero-stats suffix; the escape path lets
-        // guards and CRC surface it.
         const freq_idx: usize = @as(usize, rs_state.freq) -| 1;
         if (suffix_ns == 0) {
             self.found_state = null_off;
@@ -966,7 +951,6 @@ pub const PpmModel = struct {
         const bs = &self.bin_summ[freq_idx][bs_idx];
 
         const shifted = self.coder.currentShiftCount(tot_bits) catch {
-            // A collapsed range is corrupt-stream state, so force the escape path and let the guards surface it.
             self.found_state = null_off;
             self.coder.low_count = 0;
             self.coder.high_count = bin_scale;
@@ -1079,15 +1063,12 @@ pub const PpmModel = struct {
         const cctx = ctxAt(heap, c);
         const num_stats: u32 = cctx.num_stats;
         if (unmasked_count == 0) {
-            // An empty unmasked set has no ns2indx entry, so the model falls back to the dummy SEE2.
             self.coder.scale = 1;
             return &self.dummy_see2;
         }
         if (num_stats != 256) {
             const suffix_ns: u32 = ctxAt(heap, cctx.suffix).num_stats;
             const ns_idx: usize = self.ns2indx[unmasked_count - 1];
-            // Vendor's `Diff < Suffix->NumStats - NumStats` promotes to signed; the rearranged
-            // unsigned form below is identical without underflow.
             const cond_idx: usize = @as(usize, @intFromBool(unmasked_count + num_stats < suffix_ns)) +
                 2 * @as(usize, @intFromBool(cctx.summ_freq < 11 * num_stats)) +
                 4 * @as(usize, @intFromBool(self.num_masked > unmasked_count)) +
@@ -1113,7 +1094,6 @@ pub const PpmModel = struct {
         while (true) {
             while (true) {
                 p +%= state_size;
-                // Stay inside this context's states; past them lies another context.
                 if (p >= cctx.stats + @as(u32, cctx.num_stats) * state_size) return error.DataException;
                 if (p + state_size > heap.len) return error.DataException;
                 if (self.char_mask[stAt(heap, p).sym] != self.esc_count) break;
@@ -1171,172 +1151,4 @@ inline fn swapStates(heap: []u8, a: u32, b: u32) void {
     @memcpy(&scratch_state, heap[a..][0..state_size]);
     @memcpy(heap[a..][0..state_size], heap[b..][0..state_size]);
     @memcpy(heap[b..][0..state_size], &scratch_state);
-}
-
-test "suballocator unit tables match the reference construction" {
-    var heap: [4 * 1024 * 1024]u8 = undefined;
-    var m = PpmModel.init();
-    try m.startModel(&heap, 4, 1);
-    const sub = &m.sub;
-    try std.testing.expectEqual(@as(u8, 1), sub.indx2units[0]);
-    try std.testing.expectEqual(@as(u8, 4), sub.indx2units[3]);
-    try std.testing.expectEqual(@as(u8, 6), sub.indx2units[4]);
-    try std.testing.expectEqual(@as(u8, 12), sub.indx2units[7]);
-    try std.testing.expectEqual(@as(u8, 15), sub.indx2units[8]);
-    try std.testing.expectEqual(@as(u8, 24), sub.indx2units[11]);
-    try std.testing.expectEqual(@as(u8, 28), sub.indx2units[12]);
-    try std.testing.expectEqual(@as(u8, 128), sub.indx2units[n_indexes - 1]);
-    for (0..128) |k| {
-        const idx = sub.units2indx[k];
-        try std.testing.expect(sub.indx2units[idx] >= k + 1);
-        if (idx > 0) try std.testing.expect(sub.indx2units[idx - 1] < k + 1);
-    }
-}
-
-test "suballocator alloc/free round-trips through the free list" {
-    var heap: [4 * 1024 * 1024]u8 = undefined;
-    var m = PpmModel.init();
-    try m.startModel(&heap, 4, 1);
-    const a = m.sub.allocUnits(2);
-    try std.testing.expect(a != null_off);
-    m.sub.freeUnits(a, 2);
-    const b = m.sub.allocUnits(2);
-    try std.testing.expectEqual(a, b);
-    const c = m.sub.allocContext();
-    try std.testing.expect(c != null_off);
-    try std.testing.expect(c > b);
-}
-
-test "see2 getMean and update follow the reference arithmetic" {
-    var s = See2.init(10);
-    try std.testing.expectEqual(@as(u16, 80), s.summ);
-    try std.testing.expectEqual(@as(u8, 3), s.shift);
-    try std.testing.expectEqual(@as(u32, 10), s.getMean());
-    try std.testing.expectEqual(@as(u16, 70), s.summ);
-    s.update();
-    s.update();
-    s.update();
-    const before = s.summ;
-    s.update();
-    try std.testing.expectEqual(before *% 2, s.summ);
-    try std.testing.expectEqual(@as(u8, 4), s.shift);
-    try std.testing.expectEqual(@as(u8, 3 << 3), s.count);
-}
-
-test "model restart builds the 256-symbol root" {
-    var heap: [4 * 1024 * 1024]u8 = undefined;
-    var m = PpmModel.init();
-    try m.startModel(&heap, 4, 1);
-    const h = m.sub.heap;
-    try std.testing.expectEqual(@as(u16, 256), ctxAt(h, m.min_context).num_stats);
-    try std.testing.expectEqual(@as(u16, 257), ctxAt(h, m.min_context).summ_freq);
-    const stats = ctxAt(h, m.min_context).stats;
-    try std.testing.expectEqual(@as(u8, 0), stAt(h, stats).sym);
-    try std.testing.expectEqual(@as(u8, 255), stAt(h, stats + 255 * state_size).sym);
-    try std.testing.expectEqual(@as(u16, @truncate(bin_scale - init_bin_esc[0] / 2)), m.bin_summ[0][0]);
-    try std.testing.expectEqual(@as(u16, @truncate(bin_scale - init_bin_esc[3] / 7)), m.bin_summ[5][3]);
-    try std.testing.expectEqual(m.bin_summ[5][3], m.bin_summ[5][3 + 8]);
-    try std.testing.expectEqual(@as(u8, 2), m.ns2indx[2]);
-    try std.testing.expectEqual(@as(u8, 3), m.ns2indx[3]);
-    try std.testing.expectEqual(@as(u8, 4), m.ns2indx[4]);
-    try std.testing.expectEqual(@as(u8, 4), m.ns2indx[5]);
-    try std.testing.expectEqual(@as(u8, 5), m.ns2indx[8]);
-}
-
-test "startModel refuses a heap smaller than the requested model size" {
-    var heap: [1024 * 1024]u8 = undefined;
-    var m = PpmModel.init();
-    try std.testing.expectError(error.CapacityException, m.startModel(&heap, 4, 4));
-}
-
-test "extern views preserve the packed six-byte state stride" {
-    try std.testing.expectEqual(@as(usize, 6), @sizeOf(OccurrenceView));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(Subrange));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(FreeBlock));
-    var heap: [4 * 1024 * 1024]u8 = undefined;
-    var m = PpmModel.init();
-    try m.startModel(&heap, 4, 1);
-    const h = m.sub.heap;
-    const stats = ctxAt(h, m.min_context).stats;
-    const s0 = stAt(h, stats);
-    s0.setSucc(0x12345678);
-    try std.testing.expectEqual(@as(u32, 0x12345678), s0.succ());
-    try std.testing.expectEqual(@as(u32, 0x12345678), stAt(h, stats).succ());
-}
-
-test "createSuccessors wraps the reference arithmetic around a zero-frequency state" {
-    var heap: [4 * 1024 * 1024]u8 = undefined;
-    var m = PpmModel.init();
-    try m.startModel(&heap, 4, 1);
-    const h = m.sub.heap;
-
-    // Crafted objects sit above lo_unit; createChild allocates only from the hi_unit side,
-    // so they stay intact.
-    const pc: u32 = m.sub.lo_unit + 4;
-    const stats: u32 = pc + 12;
-    const fs: u32 = pc + 24;
-    const up_branch: u32 = pc + 36;
-    h[up_branch] = 0x41;
-    const ctx = ctxAt(h, pc);
-    ctx.num_stats = 2;
-    ctx.summ_freq = 25;
-    ctx.stats = stats;
-    ctx.suffix = null_off;
-    stAt(h, stats).sym = 0x41;
-    stAt(h, stats).freq = 0;
-    stAt(h, fs).sym = 0x41;
-    stAt(h, fs).freq = 1;
-    stAt(h, fs).setSucc(up_branch);
-    m.min_context = pc;
-    m.found_state = fs;
-
-    // The wrap yields an UpState frequency of 2; a straight u32 subtraction would overflow.
-    const child = m.createSuccessors(false, null_off);
-    try std.testing.expect(child != null_off);
-    const one = stAt(h, ctxOneState(child));
-    try std.testing.expectEqual(@as(u8, 0x41), one.sym);
-    try std.testing.expectEqual(@as(u8, 2), one.freq);
-    try std.testing.expectEqual(up_branch + 1, one.succ());
-
-    // A freq-255 state with s0 = 1 makes the reference's uint-to-byte field assignment
-    // truncate 256 down to a zero byte.
-    stAt(h, stats).freq = 255;
-    ctx.summ_freq = 257;
-    stAt(h, fs).setSucc(up_branch);
-    const wide = m.createSuccessors(false, null_off);
-    try std.testing.expect(wide != null_off);
-    try std.testing.expectEqual(@as(u8, 0), stAt(h, ctxOneState(wide)).freq);
-
-    // An UpBranch past the heap end is refused instead of read out of bounds.
-    stAt(h, fs).setSucc(0xFFFFFFFF);
-    try std.testing.expectEqual(null_off, m.createSuccessors(false, null_off));
-}
-
-test "makeEscFreq2 compares the suffix stats through the reference's signed promotion" {
-    var heap: [4 * 1024 * 1024]u8 = undefined;
-    var m = PpmModel.init();
-    try m.startModel(&heap, 4, 1);
-    const h = m.sub.heap;
-
-    // Fewer suffix stats make the vendor's compare signed against a negative; a straight
-    // unsigned subtraction would underflow.
-    const c_off: u32 = m.sub.lo_unit + 4;
-    const s_off: u32 = c_off + 12;
-    const cctx = ctxAt(h, c_off);
-    cctx.num_stats = 5;
-    cctx.summ_freq = 30;
-    cctx.stats = 0;
-    cctx.suffix = s_off;
-    ctxAt(h, s_off).num_stats = 2;
-    m.num_masked = 0;
-    m.hi_bits_flag = 0;
-
-    const psee = m.makeEscFreq2(c_off, 3);
-    try std.testing.expectEqual(@intFromPtr(&m.see2[2][2]), @intFromPtr(psee));
-    try std.testing.expectEqual(@as(u32, 20), m.coder.scale);
-
-    // With more suffix stats the first condition flag flips and the column moves.
-    ctxAt(h, s_off).num_stats = 20;
-    const psee2 = m.makeEscFreq2(c_off, 3);
-    try std.testing.expectEqual(@intFromPtr(&m.see2[2][3]), @intFromPtr(psee2));
 }

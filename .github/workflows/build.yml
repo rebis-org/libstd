@@ -57,10 +57,17 @@ jobs:
           - { impl: mergeable, portable: false, sanitizer: "" }
           - { impl: onprem, portable: true, sanitizer: "" }
           - { impl: mergeable, portable: true, sanitizer: "" }
+          - { impl: vendor, leaf: vendor, grammar: vendor, variant: vendor, portable: false, sanitizer: "" }
+          - { impl: system, leaf: system, grammar: onprem, variant: system, portable: false, sanitizer: "" }
+          - { impl: mergeable, leaf: mergeable, grammar: mergeable, variant: mergeable, portable: false, sanitizer: "" }
+          - { impl: vendor, leaf: vendor, grammar: vendor, variant: vendor-ubsan, portable: false, sanitizer: ubsan, ubsan_shard: codecs }
     uses: ./.github/workflows/cache.yml
     with:
       profile: suite
       impl: ${{ matrix.impl }}
+      leaf_impl: ${{ matrix.leaf }}
+      grammar_impl: ${{ matrix.grammar }}
+      variant: ${{ matrix.variant }}
       portable: ${{ matrix.portable }}
       sanitizer: ${{ matrix.sanitizer }}
       ubsan_shard: ${{ matrix.ubsan_shard }}
@@ -80,8 +87,8 @@ jobs:
         with:
           submodules: recursive
       - uses: ./.github/actions/toolchain
-      - name: Compile the support matrix
-        run: zig build targets
+      - name: Compile and link the support matrix
+        run: zig build targets -Doptimize=fast
 
   runtime:
     if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'runtime'
@@ -89,14 +96,83 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        runner: [macos-26, macos-26-intel, ubuntu-26.04, ubuntu-26.04-arm, windows-2025-vs2026, windows-11-vs2026-arm]
-    uses: ./.github/workflows/unit.yml
+        include:
+          - { runner: macos-26 }
+          - { runner: macos-26-intel }
+          - { runner: ubuntu-26.04 }
+          - { runner: ubuntu-26.04-arm }
+          - { runner: windows-2025-vs2026 }
+          - { runner: windows-11-vs2026-arm }
+          - { runner: macos-26, primitives_impl: vendor, leaf_impl: vendor, grammar_impl: vendor, variant: vendor }
+          - { runner: macos-26, primitives_impl: system, leaf_impl: system, grammar_impl: onprem, variant: system }
+          - { runner: macos-26, primitives_impl: mergeable, leaf_impl: mergeable, grammar_impl: mergeable, variant: mergeable }
+          - { runner: ubuntu-26.04, primitives_impl: vendor, leaf_impl: vendor, grammar_impl: vendor, variant: vendor }
+          - { runner: ubuntu-26.04, primitives_impl: system, leaf_impl: system, grammar_impl: onprem, variant: system, provision_system: true }
+    uses: ./.github/workflows/provider.yml
     with:
       runner: ${{ matrix.runner }}
+      primitives_impl: ${{ matrix.primitives_impl }}
+      leaf_impl: ${{ matrix.leaf_impl }}
+      grammar_impl: ${{ matrix.grammar_impl }}
+      variant: ${{ matrix.variant }}
+      provision_system: ${{ matrix.provision_system || false }}
+
+  providers:
+    name: Provider distributions (${{ matrix.provider }})
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'build'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { provider: onprem }
+          - { provider: offprem }
+          - { provider: vendor }
+          - { provider: mergeable }
+          - { provider: system, recursive: true }
+    uses: ./.github/workflows/cache.yml
+    with:
+      profile: providers
+      impl: onprem
+      portable: false
+      dist_provider: ${{ matrix.provider }}
+      variant: dist-${{ matrix.provider }}
+      recursive: ${{ matrix.recursive || false }}
+
+  providers-system:
+    name: Provider (system)
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'build'
+    runs-on: ubuntu-26.04
+    env:
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: url.https://github.com/rebis-org/.insteadof
+      GIT_CONFIG_VALUE_0: https://git.savannah.gnu.org/git/
+      GIT_CONFIG_KEY_1: url.https://github.com/rebis-org/.insteadof
+      GIT_CONFIG_VALUE_1: git://git.sv.gnu.org/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/toolchain
+      - name: Provision the system library development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            zlib1g-dev libbz2-dev liblzma-dev libzstd-dev liblz4-dev \
+            libarchive-dev libzip-dev libssl-dev
+      - name: Compile and audit the provider closures
+        run: zig build providers -Doptimize=safe
+      - name: Build and check the system distribution rows
+        run: |
+          zig build dist -Doptimize=safe -Ddist_provider=system
+          zig build package -Doptimize=safe -Ddist_provider=system
+      - name: Run the host-native consumer flows
+        run: zig build native -Doptimize=safe
+      - name: Run the recursive source consumer
+        run: zig build recursive
 
   gate:
     name: Gate
-    needs: [build, suite, targets, runtime]
+    needs: [build, suite, targets, runtime, providers, providers-system]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -110,7 +186,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [build, suite, targets, runtime, gate]
+    needs: [build, suite, targets, runtime, providers, providers-system, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.scope == 'publish') || inputs.publish) }}
     runs-on: ubuntu-latest
     steps:

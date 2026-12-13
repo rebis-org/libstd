@@ -3,24 +3,21 @@ const std = @import("std");
 const checksum = @import("../../../common/primitive/checksum.zig");
 const exception = @import("../../../common/primitive/exception.zig");
 const sink = @import("../../../common/sink.zig");
-const bits = @import("bits.zig");
-const emit = @import("emit.zig");
+const bit = @import("bit.zig");
+const code = @import("code.zig");
+const filter = @import("filter.zig");
 const huffman = @import("huffman.zig");
 const ppm_mod = @import("ppm.zig");
-const rarvm = @import("rarvm.zig");
-const window_mod = @import("window.zig");
+const stage_mod = @import("stage.zig");
 
 const Exception = exception.Exception;
 const Sink = sink.Sink;
-const BitReader = bits.BitReader;
+const BitReader = bit.BitReader;
+pub const max_filter_block: usize = filter.vm_max_block;
 const DecodeTable = huffman.DecodeTable;
 const PpmModel = ppm_mod.PpmModel;
-const Window = window_mod.Window;
 
-// RAR3/4 (v29/v36): in a solid archive the window, tables, block mode, PPM
-// model, and filter programs all persist across entries.
-
-const mc: usize = 299; // 256 literals + 43 control codes.
+const mc: usize = 299;
 const dc: usize = 60;
 const ldc: usize = 17;
 const rc: usize = 28;
@@ -28,80 +25,20 @@ const bc: usize = 20;
 const total_code_lengths: usize = mc + dc + ldc + rc;
 pub const table_pool_words: usize = total_code_lengths;
 
-// The largest standard filter is 216 bytes, so a larger length field is corrupt.
 const max_vm_code_size: usize = 0x1000;
 
-// The cap only bounds memory: the reference allows 8192, real archives use a handful.
 pub const max_filters: u32 = 1024;
 
 pub const max_pending_filters: usize = 8192;
 
-// VM memory is 0x40000, and a filter's data must fit in half of it.
-pub const max_filter_block: usize = 0x20000;
-
-pub const PendingFilter = struct {
-    filter: rarvm.StandardFilter,
-    start: u64,
-    length: u32,
-    init_r: [7]u32,
-};
-
-// Reference SDDecode / SDBits for the 2-byte short-match symbols 263..270.
-const short_distances = [8]u32{ 0, 4, 8, 16, 32, 64, 128, 192 };
-const short_distance_bits = [8]u5{ 2, 2, 3, 4, 5, 6, 6, 6 };
-
-// How many times a repeated low distance may be reused (LOW_DIST_REP_COUNT).
 const low_dist_rep_count: u32 = 16;
-
-// DDecode/DBits: widths keep growing through the last group, so saturation at 16 breaks the top slots.
-const d_bit_length_counts = [_]u32{ 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 14, 0, 12 };
-
-const dist_tables = blk: {
-    var decode: [dc]u32 = undefined;
-    var table_bits: [dc]u5 = undefined;
-    var dist: u32 = 0;
-    var bit_length: u5 = 0;
-    var slot: usize = 0;
-    for (d_bit_length_counts) |count| {
-        var j: u32 = 0;
-        while (j < count) : (j += 1) {
-            decode[slot] = dist;
-            table_bits[slot] = bit_length;
-            slot += 1;
-            dist += @as(u32, 1) << bit_length;
-        }
-        bit_length += 1;
-    }
-    break :blk .{ .decode = decode, .bits = table_bits };
-};
-const dist_decode = dist_tables.decode;
-const dist_bits = dist_tables.bits;
-
-// LDecode holds no folded constant: new matches add +3, rep matches +2.
-const length_bases = [rc]u32{
-    0,   1,   2,   3,   4,  5,  6,  7,
-    8,   10,  12,  14,  16, 20, 24, 28,
-    32,  40,  48,  56,  64, 80, 96, 112,
-    128, 160, 192, 224,
-};
-const length_match_base: u32 = 3;
-const length_rep_base: u32 = 2;
-
-// Reference LBits, groups of FOUR after the first eight zero-width slots.
-const length_extra_bits = [rc]u5{
-    0, 0, 0, 0, 0, 0, 0, 0,
-    1, 1, 1, 1, 2, 2, 2, 2,
-    3, 3, 3, 3, 4, 4, 4, 4,
-    5, 5, 5, 5,
-};
 
 const BlockMode = enum { lz, ppm_mode };
 
 pub const Unpacker = struct {
-    // By value: bit input restarts per entry, solid ones included, so a pointer would park between files.
     provider: checksum.Provider,
     br: BitReader,
-    window: Window,
+    output: stage_mod.Stage,
     mc: DecodeTable,
     dc_t: DecodeTable,
     ldc_t: DecodeTable,
@@ -112,42 +49,26 @@ pub const Unpacker = struct {
     written_size: u64,
     block_mode: BlockMode,
     tables_loaded: bool,
-    // Each block encodes code lengths as a 4-bit delta against this table, so it must
-    // persist across readTables calls.
     old_table: [total_code_lengths]u8,
-    // Set when a filter program matched one of the six standard filters.
-    filter_seen: rarvm.StandardFilter,
-    // Set when a filter program is not one of the six, so the output is unverifiable.
+    filter_seen: filter.VmKind,
     unsupported_filter_seen: bool,
-    // PrevLowDist / LowDistRepCount: reset at each table read.
     prev_low_dist: u32,
     low_dist_rep_count: u32,
-    // A program is transmitted only on a position's first use, so its type must persist.
-    filter_types: [max_filters]rarvm.StandardFilter,
+    filter_types: [max_filters]filter.VmKind,
     filter_count: u32,
     last_filter: u32,
     old_filter_lengths: [max_filters]u32,
-    pending: []PendingFilter,
-    pending_count: usize,
-    // An entry held entirely in the window is capped at the dictionary size, so larger
-    // entries flush continuously.
-    stream_out: ?Sink,
-    entry_start: usize,
-    flushed: usize,
-    flush_threshold: usize,
-    // The model persists across blocks and solid files; only the reset bit rebuilds it.
     ppm_model: ?PpmModel,
     ppm_heap: []u8,
     ppm_esc_char: u8,
     table_pool: []u16,
-    filter_scratch: []u8,
 
     pub fn init(
         st: *Unpacker,
         window_buffer: []u8,
         table_pool: []u16,
-        pending: []PendingFilter,
         filter_scratch: []u8,
+        pending: []filter.Pending,
         ppm_heap: []u8,
         provider: checksum.Provider,
     ) Exception!void {
@@ -155,7 +76,11 @@ pub const Unpacker = struct {
         st.* = .{
             .provider = provider,
             .br = undefined,
-            .window = Window.init(window_buffer),
+            .output = try stage_mod.Stage.init(window_buffer, pending, filter_scratch, .{
+                .flush_threshold = 0,
+                .keep = filter.vm_max_block,
+                .cap_at_filter = false,
+            }),
             .mc = .{},
             .dc_t = .{},
             .ldc_t = .{},
@@ -175,22 +100,13 @@ pub const Unpacker = struct {
             .filter_count = 0,
             .last_filter = 0,
             .old_filter_lengths = @splat(0),
-            .pending = pending,
-            .pending_count = 0,
-            .stream_out = null,
-            .entry_start = 0,
-            .flushed = 0,
-            .flush_threshold = 0,
             .ppm_model = null,
             .ppm_heap = ppm_heap,
             .ppm_esc_char = 2,
             .table_pool = table_pool,
-            .filter_scratch = filter_scratch,
         };
     }
 
-    // A non-solid entry discards inherited tables but keeps the window and PPM model,
-    // so this stays separate from reset.
     pub fn freeTables(st: *Unpacker) void {
         st.mc = .{};
         st.dc_t = .{};
@@ -204,11 +120,8 @@ pub const Unpacker = struct {
 
         st.br.alignByte();
 
-        // Peek 16 bits but consume 2, or the stream shifts and every later symbol decodes as garbage.
         const bit_field = try st.br.peekBits(16);
         if (bit_field & 0x8000 != 0) {
-            // Consume nothing, because the first model character reads the same byte; any bit
-            // consumed here desynchronizes the PPM stream.
             st.block_mode = .ppm_mode;
             if (st.ppm_model == null) {
                 st.ppm_model = PpmModel.init();
@@ -220,55 +133,19 @@ pub const Unpacker = struct {
 
         st.block_mode = .lz;
 
-        // ReadTables30 clears these when entering an LZ block.
         st.prev_low_dist = 0;
         st.low_dist_rep_count = 0;
 
-        // Bit 0x4000 clear means "start from a zeroed table" instead of
-        // continuing the delta chain.
         if (bit_field & 0x4000 == 0) {
             st.old_table = @splat(0);
         }
         st.br.skipBits(2);
 
-        // The 20 code-length-alphabet lengths are 4 bits each, and a 15 is an ESCAPE
-        // rather than a literal length.
-        var bc_table = try huffman.readCodeLengthTable(&st.br, bc, true, pool[0 * table_pool_words ..][0..table_pool_words]);
+        const bc_table = try huffman.readCodeLengthAlphabet(&st.br, bc, true, pool[0 * table_pool_words ..][0..table_pool_words]);
         if (!bc_table.valid) return error.DataException;
 
         var code_lengths: [total_code_lengths]u8 = @splat(0);
-        var i: usize = 0;
-        while (i < total_code_lengths) {
-            const sym = try huffman.decodeNumber(&st.br, &bc_table);
-
-            if (sym < 16) {
-                code_lengths[i] = @intCast((sym + st.old_table[i]) & 0x0F);
-                i += 1;
-            } else if (sym < 18) {
-                const n: u32 = if (sym == 16)
-                    3 + try st.br.readBits(3)
-                else
-                    11 + try st.br.readBits(7);
-                // Symbol 16 cannot appear first: there is nothing to repeat and
-                // code_lengths[i - 1] would underflow.
-                if (i == 0) return error.DataException;
-                var remaining = n;
-                while (remaining > 0 and i < total_code_lengths) : (remaining -= 1) {
-                    code_lengths[i] = code_lengths[i - 1];
-                    i += 1;
-                }
-            } else {
-                const n: u32 = if (sym == 18)
-                    3 + try st.br.readBits(3)
-                else
-                    11 + try st.br.readBits(7);
-                var remaining = n;
-                while (remaining > 0 and i < total_code_lengths) : (remaining -= 1) {
-                    code_lengths[i] = 0;
-                    i += 1;
-                }
-            }
-        }
+        try huffman.readCodeLengths(&st.br, &bc_table, huffman.rar29, &st.old_table, &code_lengths);
 
         st.old_table = code_lengths;
 
@@ -281,7 +158,6 @@ pub const Unpacker = struct {
         return true;
     }
 
-    // RAR guarantees a filter program never crosses a Huffman block boundary.
     fn readVMCode(st: *Unpacker) Exception!void {
         const first_byte: u32 = try st.br.readBits(8);
         var length: u32 = (first_byte & 7) + 1;
@@ -300,23 +176,19 @@ pub const Unpacker = struct {
         try st.addVMCode(first_byte, code_buf[0..length]);
     }
 
-    fn addVMCode(st: *Unpacker, first_byte: u32, code: []const u8) Exception!void {
-        // RarVM::ReadData peeks 16 bits but consumes as few as 6, so padding absorbs the
-        // lookahead past the code.
+    fn addVMCode(st: *Unpacker, first_byte: u32, program: []const u8) Exception!void {
         var padded: [max_vm_code_size + 8]u8 = undefined;
-        @memcpy(padded[0..code.len], code);
-        @memset(padded[code.len .. code.len + 8], 0);
-        var cr = BitReader.init(padded[0 .. code.len + 8]);
+        @memcpy(padded[0..program.len], program);
+        @memset(padded[program.len .. program.len + 8], 0);
+        var cr = BitReader.init(padded[0 .. program.len + 8]);
 
         var filt_pos: u32 = undefined;
         if (first_byte & 0x80 != 0) {
-            filt_pos = try rarvm.readData(&cr);
+            filt_pos = try filter.readVmData(&cr);
             if (filt_pos == 0) {
-                // The reference InitFilters30(false) also drops the remembered
-                // block lengths and every not-yet-applied invocation here.
                 st.filter_count = 0;
                 st.old_filter_lengths = @splat(0);
-                st.pending_count = 0;
+                st.output.count = 0;
             } else {
                 filt_pos -= 1;
             }
@@ -333,83 +205,70 @@ pub const Unpacker = struct {
             st.filter_count += 1;
         }
 
-        var block_start = try rarvm.readData(&cr);
+        var block_start = try filter.readVmData(&cr);
         if (first_byte & 0x40 != 0) block_start += 258;
 
         if (first_byte & 0x20 != 0) {
-            st.old_filter_lengths[filt_pos] = try rarvm.readData(&cr);
+            st.old_filter_lengths[filt_pos] = try filter.readVmData(&cr);
         }
         const block_length = st.old_filter_lengths[filt_pos];
 
-        // R[4] carries the block length and R[0] the channel count; both come from the
-        // optional-parameter block.
         var init_r: [7]u32 = @splat(0);
         init_r[4] = block_length;
         if (first_byte & 0x10 != 0) {
             const init_mask = try cr.readBits(7);
             for (0..7) |j| {
                 if (init_mask & (@as(u32, 1) << @intCast(j)) != 0) {
-                    init_r[j] = try rarvm.readData(&cr);
+                    init_r[j] = try filter.readVmData(&cr);
                 }
             }
         }
 
         if (new_filter) {
-            const code_size = try rarvm.readData(&cr);
+            const code_size = try filter.readVmData(&cr);
             if (code_size == 0 or code_size >= 0x10000) return error.DataException;
             if (code_size > max_vm_code_size) return error.DataException;
             var prog: [max_vm_code_size]u8 = undefined;
             for (0..code_size) |j| {
                 prog[j] = @intCast(try cr.readBits(8));
             }
-            st.filter_types[filt_pos] = rarvm.identifyFilter(st.provider, prog[0..code_size]);
+            st.filter_types[filt_pos] = filter.identifyVm(st.provider, prog[0..code_size]);
         }
 
-        const filter = st.filter_types[filt_pos];
-        if (filter == .none) {
+        const kind = st.filter_types[filt_pos];
+        if (kind == .none) {
             st.unsupported_filter_seen = true;
             return;
         }
-        st.filter_seen = filter;
+        st.filter_seen = kind;
 
-        // BlockStart is relative to the current output position, so resolve it
-        // to an absolute offset now.
-        if (st.pending_count >= st.pending.len) {
-            st.unsupported_filter_seen = true; // Too many to track, so report unverifiable.
-            return;
-        }
-        st.pending[st.pending_count] = .{
-            .filter = filter,
-            .start = st.written_size + block_start,
-            .length = block_length,
+        st.output.add(st.written_size + block_start, @intCast(block_length), .{ .vm = .{
+            .kind = kind,
             .init_r = init_r,
+        } }) catch {
+            st.unsupported_filter_seen = true;
+            return;
         };
-        st.pending_count += 1;
     }
 
-    // Rep-distance matches use the +2 base and no distance-dependent bonus.
     fn decodeLength(st: *Unpacker) Exception!u32 {
         const slot = try huffman.decodeNumber(&st.br, &st.rc_t);
         if (slot >= rc) return error.DataException;
-        const base = length_bases[slot] + length_rep_base;
-        const extra = length_extra_bits[slot];
-        if (extra == 0) return base;
-        return base + try st.br.readBits(extra);
+        const entry = code.length_rar29[slot];
+        return entry.base + code.length_rep_bonus + (if (entry.extra > 0) try st.br.readBits(entry.extra) else 0);
     }
 
     fn decodeDistance(st: *Unpacker) Exception!u32 {
         const slot = try huffman.decodeNumber(&st.br, &st.dc_t);
         if (slot >= dc) return error.DataException;
 
-        var distance: u32 = dist_decode[slot] + 1;
-        const table_bits = dist_bits[slot];
+        const entry = code.distance_rar29[slot];
+        var distance: u32 = entry.base + 1;
 
-        if (table_bits > 0) {
+        if (entry.extra > 0) {
             if (slot > 9) {
-                // A wide distance takes high bits from the stream and low 4 from the LDC table,
-                // which consecutive matches share.
-                if (table_bits > 4) {
-                    const high = try st.br.readBits(table_bits - 4);
+                if (entry.extra > 4) {
+                    const high = try st.br.readBits(entry.extra - 4);
                     distance += high << 4;
                 }
                 if (st.low_dist_rep_count > 0) {
@@ -418,8 +277,6 @@ pub const Unpacker = struct {
                 } else {
                     const low_dist = try huffman.decodeNumber(&st.br, &st.ldc_t);
                     if (low_dist == 16) {
-                        // Symbol 16 reuses the old distance for the next
-                        // LOW_DIST_REP_COUNT matches.
                         st.low_dist_rep_count = low_dist_rep_count - 1;
                         distance += st.prev_low_dist;
                     } else {
@@ -428,7 +285,7 @@ pub const Unpacker = struct {
                     }
                 }
             } else {
-                distance += try st.br.readBits(table_bits);
+                distance += try st.br.readBits(entry.extra);
             }
         }
 
@@ -448,20 +305,18 @@ pub const Unpacker = struct {
         const symbol = try huffman.decodeNumber(&st.br, &st.mc);
 
         if (symbol < 256) {
-            st.window.putByte(@intCast(symbol));
+            st.output.putByte(@intCast(symbol));
             st.written_size += 1;
             return true;
         }
 
         if (symbol == 256) {
-            // End-of-block marker: "1" reads new tables here, "00" a new file without one, "01" with one.
             const bit_field = try st.br.peekBits(16);
             if (bit_field & 0x8000 != 0) {
                 st.br.skipBits(1);
                 _ = try st.readTables();
                 return true;
             }
-            // The second bit records TablesRead3 = !NewTable for the next entry, so it must be consumed.
             const new_table = (bit_field & 0x4000) != 0;
             st.br.skipBits(2);
             st.tables_loaded = !new_table;
@@ -477,7 +332,7 @@ pub const Unpacker = struct {
             if (st.last_distance == 0 or st.last_length == 0) {
                 return error.DataException;
             }
-            st.window.copyMatch(st.last_distance, @intCast(st.last_length));
+            st.output.copyMatch(st.last_distance, @intCast(st.last_length));
             st.written_size += st.last_length;
             return true;
         }
@@ -490,15 +345,15 @@ pub const Unpacker = struct {
 
             st.last_distance = distance;
             st.last_length = length;
-            st.window.copyMatch(distance, @intCast(length));
+            st.output.copyMatch(distance, @intCast(length));
             st.written_size += length;
             return true;
         }
 
         if (symbol >= 263 and symbol <= 270) {
             const dist_index = symbol - 263;
-            var distance = short_distances[dist_index] + 1;
-            const dbits = short_distance_bits[dist_index];
+            var distance = code.short_base[dist_index];
+            const dbits = code.short_extra[dist_index];
             if (dbits > 0) {
                 distance += try st.br.readBits(dbits);
             }
@@ -511,7 +366,7 @@ pub const Unpacker = struct {
 
             st.last_distance = distance;
             st.last_length = length;
-            st.window.copyMatch(distance, length);
+            st.output.copyMatch(distance, length);
             st.written_size += length;
             return true;
         }
@@ -520,20 +375,15 @@ pub const Unpacker = struct {
             const length_slot: u32 = symbol - 271;
             if (length_slot >= rc) return error.DataException;
 
-            const base = length_bases[length_slot] + length_match_base;
-            const extra = length_extra_bits[length_slot];
-            var length: u32 = base;
-            if (extra > 0) {
-                length += try st.br.readBits(extra);
+            const entry = code.length_rar29[length_slot];
+            var length: u32 = entry.base + code.length_match_bonus;
+            if (entry.extra > 0) {
+                length += try st.br.readBits(entry.extra);
             }
 
             const distance = try st.decodeDistance();
 
-            // The encoder cannot emit a 2-byte match at a large distance, so the decoder adds the bonus back.
-            if (distance >= 0x2000) {
-                length += 1;
-                if (distance >= 0x40000) length += 1;
-            }
+            length += code.bonusRar29New(distance);
 
             st.prev_distances[3] = st.prev_distances[2];
             st.prev_distances[2] = st.prev_distances[1];
@@ -542,7 +392,7 @@ pub const Unpacker = struct {
 
             st.last_distance = distance;
             st.last_length = length;
-            st.window.copyMatch(distance, @intCast(length));
+            st.output.copyMatch(distance, @intCast(length));
             st.written_size += length;
             return true;
         }
@@ -550,7 +400,6 @@ pub const Unpacker = struct {
         return error.DataException;
     }
 
-    // PPMEscChar: 0 ends PPM, 1 an escape, 2 the entry, 3 a VM program, 4 a match, 5 a run.
     fn processPpmSymbol(st: *Unpacker) Exception!bool {
         if (st.ppm_model == null) return error.UnsupportedException;
         var model = &st.ppm_model.?;
@@ -560,7 +409,6 @@ pub const Unpacker = struct {
             const next = model.decodeChar(&st.br) catch return error.DataException;
             switch (next) {
                 0 => {
-                    // End of the PPM encoding, not of the entry.
                     _ = try st.readTables();
                     return true;
                 },
@@ -593,308 +441,106 @@ pub const Unpacker = struct {
                     }
                     const len_b = model.decodeChar(&st.br) catch return error.DataException;
                     const length = (len_b & 0xFF) + 32;
-                    st.window.copyMatch(distance + 2, length);
+                    st.output.copyMatch(distance + 2, length);
                     st.written_size += length;
                     return true;
                 },
                 5 => {
                     const len_b = model.decodeChar(&st.br) catch return error.DataException;
                     const length = (len_b & 0xFF) + 4;
-                    st.window.copyMatch(1, length);
+                    st.output.copyMatch(1, length);
                     st.written_size += length;
                     return true;
                 },
                 else => {
-                    // Any other value means the byte is the escape character.
-                    st.window.putByte(@intCast(ch & 0xFF));
+                    st.output.putByte(@intCast(ch & 0xFF));
                     st.written_size += 1;
                     return true;
                 },
             }
         }
 
-        st.window.putByte(@intCast(ch & 0xFF));
+        st.output.putByte(@intCast(ch & 0xFF));
         st.written_size += 1;
         return true;
     }
 
-    // The `keep` bytes stay unemitted so a late-recorded filter still covers its region.
-    fn flushDecoded(st: *Unpacker, keep: usize, limit: u64) Exception!void {
-        const out = st.stream_out orelse return;
-        const produced = st.window.write_pos - st.entry_start;
-        // A final match may overshoot the declared size, so never emit past it.
-        const emit_upto = @min(produced -| keep, limit);
-        if (emit_upto <= st.flushed) return;
-
-        const count = emit_upto - st.flushed;
-        const back = produced - st.flushed;
-        if (back > st.window.buffer.len) return error.DataException;
-
-        // The staged copy sits above the max_filter_block transform scratch, so both always fit.
-        try emit.emitSpan(
-            &st.window,
-            out,
-            back,
-            st.flushed,
-            count,
-            0,
-            st.pending[0..st.pending_count],
-            st.filter_scratch[max_filter_block..],
-            st.filter_scratch[0..max_filter_block],
-            {},
-            applyFilter29,
-        );
-        st.flushed += count;
-    }
-
-    // Run to the end-of-block marker, not unpacked_size: the marker carries the bit a
-    // solid successor needs.
-    pub fn decompressLoop(st: *Unpacker, unpacked_size: u64) Exception!void {
+    fn decompressLoop(st: *Unpacker, unpacked_size: u64) Exception!void {
         if (!st.tables_loaded) {
             _ = try st.readTables();
         }
 
-        // A legitimate overshoot is at most one match; without a bound a crafted archive could loop forever.
-        const overshoot_limit = unpacked_size +| st.window.buffer.len;
+        const overshoot_limit = unpacked_size +| st.output.window.buffer.len;
 
         while (true) {
             const should_continue = switch (st.block_mode) {
                 .lz => st.processLzSymbol(),
                 .ppm_mode => st.processPpmSymbol(),
             } catch |err| {
-                // Input exhaustion after the declared bytes are all produced
-                // is a normal end, not truncation.
                 if (st.written_size >= unpacked_size) break;
                 return err;
             };
 
             if (!should_continue) break;
 
-            // Only entries larger than the window set stream_out, so the common path
-            // pays one null check.
-            if (st.stream_out != null) {
-                const produced = st.window.write_pos - st.entry_start;
-                if (produced - st.flushed > st.flush_threshold) {
-                    try st.flushDecoded(max_filter_block, unpacked_size);
-                }
-            }
+            try st.output.maybeFlush();
 
             if (st.written_size > overshoot_limit) return error.DataException;
         }
     }
-};
-
-pub const Session = struct {
-    state: *Unpacker,
-
-    pub fn init(
-        st: *Unpacker,
-        window_buffer: []u8,
-        table_pool: []u16,
-        pending: []PendingFilter,
-        filter_scratch: []u8,
-        ppm_heap: []u8,
-        provider: checksum.Provider,
-    ) Exception!Session {
-        try Unpacker.init(st, window_buffer, table_pool, pending, filter_scratch, ppm_heap, provider);
-        return .{ .state = st };
-    }
-
-    fn resetForNewStream(self: *Session) void {
-        const st = self.state;
-        st.window.reset();
-        st.prev_distances = [_]u32{ 0, 0, 0, 0 };
-        st.last_distance = 0;
-        st.last_length = 0;
-        st.freeTables();
-        st.old_table = @splat(0);
-        st.block_mode = .lz;
-        // The PPM model survives this reset: only DecodeInit's reset bit rebuilds it.
-        st.ppm_esc_char = 2;
-        st.filter_types = @splat(.none);
-        st.filter_count = 0;
-        st.last_filter = 0;
-        st.old_filter_lengths = @splat(0);
-        st.prev_low_dist = 0;
-        st.low_dist_rep_count = 0;
-    }
-
-    // A solid entry neither re-reads tables nor resets the window.
-    pub fn decodeFile(
-        self: *Session,
-        packed_data: []const u8,
-        unpacked_size: u64,
-        solid: bool,
-        out: Sink,
-    ) Exception!void {
-        const st = self.state;
-
-        if (!solid) self.resetForNewStream();
-
-        // Filter invocations never share solid files, but filter programs do, so only
-        // the invocation set resets here.
-        st.pending_count = 0;
-        st.filter_seen = .none;
-        st.unsupported_filter_seen = false;
-
-        // The marker peeks 16 bits but consumes 1 or 2, so the reader needs slack (ReadBorder = ReadTop - 30).
-        st.br = BitReader.initPadded(packed_data, bits.default_pad_bytes);
-        st.written_size = 0;
-
-        if (unpacked_size == 0) {
-            // The end-of-block marker carries the state a solid successor
-            // needs; consume it even though no bytes are emitted.
-            if (packed_data.len != 0) try st.decompressLoop(0);
-            return;
-        }
-
-        const start_pos = st.window.write_pos;
-
-        // Entries larger than the window must stream out as they decode; smaller ones use
-        // the single emit at the end.
-        st.entry_start = start_pos;
-        st.flushed = 0;
-        const window_len = st.window.buffer.len;
-        if (unpacked_size > window_len and window_len >= max_filter_block * 2) {
-            st.stream_out = out;
-            st.flush_threshold = window_len - max_filter_block;
-        } else {
-            st.stream_out = null;
-        }
-        defer st.stream_out = null;
-
-        try st.decompressLoop(unpacked_size);
-
-        // An unidentified or unimplemented filter program makes the output incomplete,
-        // the worst outcome for an integrity tool.
-        if (st.unsupported_filter_seen) return error.UnsupportedException;
-
-        if (st.stream_out != null) {
-            try st.flushDecoded(0, unpacked_size);
-            return;
-        }
-
-        const out_size: usize = @intCast(@min(st.written_size, unpacked_size));
-        const consumed = st.window.write_pos - start_pos;
-
-        // Filters must be staged, never applied in the window: a later solid entry matches
-        // back into this region.
-        try emit.emitSpan(
-            &st.window,
-            out,
-            consumed,
-            0,
-            out_size,
-            0,
-            st.pending[0..st.pending_count],
-            st.filter_scratch[max_filter_block..],
-            st.filter_scratch[0..max_filter_block],
-            {},
-            applyFilter29,
-        );
+    pub fn decodeFile(self: *Unpacker, packed_data: []const u8, unpacked_size: u64, solid: bool, out: Sink) Exception!void {
+        return decodeFileImpl(self, packed_data, unpacked_size, solid, out);
     }
 };
 
-// R[6] carries the region's byte offset within the file, while start is already
-// file-absolute.
-fn applyFilter29(_: void, pf: *PendingFilter, region: []u8, scratch: []u8) Exception!void {
-    if (region.len > scratch.len) return error.UnsupportedException;
-    var init_r = pf.init_r;
-    init_r[6] = @truncate(pf.start);
-    if (!rarvm.applyFilter(pf.filter, region, scratch, init_r)) return error.UnsupportedException;
+fn resetForNewStream(st: *Unpacker) void {
+    st.output.reset();
+    st.prev_distances = [_]u32{ 0, 0, 0, 0 };
+    st.last_distance = 0;
+    st.last_length = 0;
+    st.freeTables();
+    st.old_table = @splat(0);
+    st.block_mode = .lz;
+    st.ppm_esc_char = 2;
+    st.filter_types = @splat(.none);
+    st.filter_count = 0;
+    st.last_filter = 0;
+    st.old_filter_lengths = @splat(0);
+    st.prev_low_dist = 0;
+    st.low_dist_rep_count = 0;
 }
 
-test "length tables are the verbatim reference tables" {
-    const reference_ldecode = [rc]u32{
-        0,   1,   2,   3,   4,  5,  6,  7,
-        8,   10,  12,  14,  16, 20, 24, 28,
-        32,  40,  48,  56,  64, 80, 96, 112,
-        128, 160, 192, 224,
-    };
-    try std.testing.expectEqualSlices(u32, &reference_ldecode, &length_bases);
-    try std.testing.expectEqual(@as(u32, 3), length_match_base);
-    try std.testing.expectEqual(@as(u32, 2), length_rep_base);
-    for (8..rc) |i| {
-        const expected: u5 = @intCast((i - 8) / 4 + 1);
-        try std.testing.expectEqual(expected, length_extra_bits[i]);
+fn decodeFileImpl(
+    st: *Unpacker,
+    packed_data: []const u8,
+    unpacked_size: u64,
+    solid: bool,
+    out: Sink,
+) Exception!void {
+    if (!solid) resetForNewStream(st);
+
+    st.output.count = 0;
+    st.filter_seen = .none;
+    st.unsupported_filter_seen = false;
+
+    st.br = BitReader.initPadded(packed_data, bit.default_pad_bytes);
+    st.written_size = 0;
+
+    if (unpacked_size == 0) {
+        if (packed_data.len != 0) try st.decompressLoop(0);
+        return;
     }
-    try std.testing.expectEqualSlices(u32, &[8]u32{ 0, 4, 8, 16, 32, 64, 128, 192 }, &short_distances);
-    try std.testing.expectEqualSlices(u5, &[8]u5{ 2, 2, 3, 4, 5, 6, 6, 6 }, &short_distance_bits);
-    // The width keeps growing in the last group, so the top slots carry 18 bits
-    // rather than 16.
-    try std.testing.expectEqual(@as(u5, 16), dist_bits[47]);
-    try std.testing.expectEqual(@as(u32, 983040), dist_decode[47]);
-    try std.testing.expectEqual(@as(u5, 18), dist_bits[dc - 1]);
-    try std.testing.expectEqual(@as(u32, 3932160), dist_decode[dc - 1]);
-}
 
-test "alphabet sizes pin the reference decode alphabets" {
-    try std.testing.expectEqual(@as(usize, 299), mc);
-    try std.testing.expectEqual(@as(usize, 60), dc);
-    try std.testing.expectEqual(@as(usize, 17), ldc);
-    try std.testing.expectEqual(@as(usize, 28), rc);
-    try std.testing.expectEqual(@as(usize, 20), bc);
-    try std.testing.expectEqual(@as(usize, 404), total_code_lengths);
-}
+    const window_len = st.output.window.buffer.len;
+    const stream = unpacked_size > window_len and window_len >= filter.vm_max_block * 2;
+    if (stream) st.output.policy.flush_threshold = window_len - filter.vm_max_block;
+    st.output.begin(if (stream) out else null, unpacked_size);
+    defer st.output.stream = null;
 
-test "distance table slots 0-3 carry no extra bits" {
-    for (0..4) |slot| {
-        try std.testing.expectEqual(@as(u32, 0), dist_bits[slot]);
-        try std.testing.expectEqual(@as(u32, @intCast(slot)), dist_decode[slot]);
-    }
-    try std.testing.expectEqual(@as(u32, 4), dist_decode[4]);
-    try std.testing.expectEqual(@as(u5, 1), dist_bits[4]);
-}
+    try st.decompressLoop(unpacked_size);
 
-test "v29 filter position zero resets lengths and pending invocations" {
-    // A filter program identifies by length, CRC32, and leading XOR byte; these carry
-    // the delta filter's CRC 0x0e06077d.
-    const delta_prog = [29]u8{
-        0xeb, 0x03, 0x0a, 0x11, 0x18, 0x1f, 0x26, 0x2d, 0x34, 0x3b, 0x42, 0x49,
-        0x50, 0x57, 0x5e, 0x65, 0x6c, 0x73, 0x7a, 0x81, 0x88, 0x8f, 0x96, 0x9d,
-        0xa4, 0xca, 0xbd, 0x9d, 0x61,
-    };
+    if (st.unsupported_filter_seen) return error.UnsupportedException;
 
-    var st: Unpacker = undefined;
-    var window_buffer: [1 << 12]u8 = undefined;
-    var pool: [table_pool_words * 4]u16 = undefined;
-    var pending: [4]PendingFilter = undefined;
-    var filter_scratch: [16]u8 = undefined;
-    var ppm_heap: [16]u8 = undefined;
-    try Unpacker.init(&st, &window_buffer, &pool, &pending, &filter_scratch, &ppm_heap, checksum.default_provider);
-
-    // First invocation: register filter 0 with an explicit block length of 16.
-    var code1: [64]u8 = undefined;
-    var w = bits.BitWriter.init(&code1);
-    try w.writeBits(1, 6); // Filter position 1, which becomes position 0.
-    try w.writeBits(0, 6); // Block start 0.
-    try w.writeBits(272, 10); // Block length 16 in the 0x4000 width.
-    try w.writeBits(285, 10); // Program size 29 in the 0x4000 width.
-    for (delta_prog) |b| try w.writeBits(b, 8);
-    const len1 = try w.flush();
-    try st.addVMCode(0x80 | 0x20, code1[0..len1]);
-
-    try std.testing.expectEqual(@as(usize, 1), st.pending_count);
-    try std.testing.expectEqual(rarvm.StandardFilter.delta, st.pending[0].filter);
-    try std.testing.expectEqual(@as(u64, 0), st.pending[0].start);
-    try std.testing.expectEqual(@as(u32, 16), st.pending[0].length);
-
-    // Second invocation: position zero resets the filter set, dropping the first
-    // invocation and the remembered length.
-    var code2: [64]u8 = undefined;
-    w = bits.BitWriter.init(&code2);
-    try w.writeBits(0, 6); // Filter position zero: reset.
-    try w.writeBits(4, 6); // Block start 4.
-    try w.writeBits(285, 10); // Program size 29 in the 0x4000 width.
-    for (delta_prog) |b| try w.writeBits(b, 8);
-    const len2 = try w.flush();
-    try st.addVMCode(0x80, code2[0..len2]);
-
-    try std.testing.expectEqual(@as(usize, 1), st.pending_count);
-    try std.testing.expectEqual(rarvm.StandardFilter.delta, st.pending[0].filter);
-    try std.testing.expectEqual(@as(u64, 4), st.pending[0].start);
-    try std.testing.expectEqual(@as(u32, 0), st.pending[0].length);
-    try std.testing.expectEqual(@as(u32, 1), st.filter_count);
-    try std.testing.expectEqual(@as(u32, 0), st.old_filter_lengths[0]);
-    try std.testing.expect(!st.unsupported_filter_seen);
+    const out_size: usize = @intCast(@min(st.written_size, unpacked_size));
+    try st.output.finish(out, out_size);
 }

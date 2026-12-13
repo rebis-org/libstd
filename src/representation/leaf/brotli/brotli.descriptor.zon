@@ -8,7 +8,7 @@
     },
     .capabilities = .{ "read", "replay" },
     .sizing = "measured",
-    .commit = "tentative",
+    .commit = "irreversible",
     .limits = .{ .window = 16777216, .block = 0, .history = 0 },
     .benchmark = .{
         .row = "brotli",

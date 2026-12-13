@@ -35,7 +35,6 @@ const Subject = struct {
     random_ns: []u64,
 };
 
-// A non-finite statistic is no measurement at all; refuse to issue a verdict.
 fn degenerate(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io, "non-finite t statistic; no timing measurement was made.\n");
     std.process.exit(2);
@@ -43,13 +42,11 @@ fn degenerate(io: std.Io) !void {
 
 fn report(subject: Subject, noise_t: f64, io: std.Io, pool: []u64, random: std.Random) !void {
     const t = welchT(subject.fixed_ns, subject.random_ns);
-    // A zero-variance pair yields a non-finite t, which every verdict comparison misses.
     if (!std.math.isFinite(t)) try degenerate(io);
     var max_partition: f64 = 0;
     var i: usize = 0;
     while (i < partitions) : (i += 1) {
         const pt = partitionT(subject.fixed_ns, subject.random_ns, random, pool);
-        // The partition comparison ignores NaN just as the main verdict does.
         if (!std.math.isFinite(pt)) try degenerate(io);
         if (pt > max_partition) max_partition = pt;
     }
@@ -65,7 +62,6 @@ fn report(subject: Subject, noise_t: f64, io: std.Io, pool: []u64, random: std.R
 }
 
 fn partitionT(fixed: []const u64, random: []const u64, random_gen: std.Random, pool: []u64) f64 {
-    // Pool both classes, split randomly, and t-test the halves: a null probe catching drift-driven artifacts the two-class test can mask.
     @memcpy(pool[0..fixed.len], fixed);
     @memcpy(pool[fixed.len..][0..random.len], random);
     const total = fixed.len + random.len;
@@ -99,7 +95,6 @@ pub fn main(init: std.process.Init) !void {
     random.bytes(&ct_fixed);
     random.bytes(&ct_random);
 
-    // Both classes walk a same-sized pool at the same index, so memory cost matches and only compared content differs.
     var random_inputs = try alloc.alloc([32]u8, traces / 2);
     for (random_inputs) |*buf| random.bytes(buf);
     var fixed_inputs = try alloc.alloc([32]u8, traces / 2);
@@ -117,7 +112,6 @@ pub fn main(init: std.process.Init) !void {
 
     var i: usize = 0;
     while (i < traces) : (i += 1) {
-        // Fill each class to exactly half the traces, so binomial fluctuation cannot overrun the arrays and classes stay interleaved.
         const use_fixed = if (fixed_count == traces / 2)
             false
         else if (random_count == traces / 2)
