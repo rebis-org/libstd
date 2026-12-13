@@ -26,7 +26,7 @@
 
 STDK_ABI_CONTRACT(STDK_C_RUN)
 
-int main()
+int main(void) /* NOLINT(modernize-redundant-void-arg) */
 {
 	return STDK_STATUS_OK;
 }

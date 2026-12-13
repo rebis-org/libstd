@@ -8,9 +8,6 @@ const harness = @import("harness.zig");
 
 const Runner = harness.Runner;
 
-// Pins the explicit provider parameter: roundtrips agree byte for byte across
-// providers, unservable tags fail unsupported, unknown values are invalid_call.
-
 var provider_input: [64 * 1024]u8 = undefined;
 var provider_encoded: [80 * 1024]u8 = undefined;
 var provider_reference: [80 * 1024]u8 = undefined;
@@ -101,9 +98,78 @@ pub fn runInvalidProviderValue(r: *Runner) anyerror!void {
     _ = harness.call(r, harness.ids.read, &.{
         harness.sourceSpan(&provider_input),
         harness.sinkSpan(&provider_output),
-        harness.providerParam(2),
+        harness.providerParam(4),
     }, .{});
     try harness.requireStatus(r, abi.Status.invalid_call);
+}
+
+fn unavailableProvider(r: *Runner, wire: u64) anyerror!void {
+    harness.setup(r, harness.ids.gzip, harness.mode_stream);
+    corpus.fillTiled(r.corpus_index, &provider_input);
+    _ = harness.call(r, harness.ids.read, &.{
+        harness.sourceSpan(&provider_input),
+        harness.sinkSpan(&provider_output),
+        harness.providerParam(wire),
+    }, .{});
+    try harness.requireStatus(r, abi.Status.unsupported);
+}
+
+pub fn runVendorProviderUnavailable(r: *Runner) anyerror!void {
+    if (comptime options.leaf_impl == .vendor or options.leaf_impl == .mergeable) {
+        try roundtripWithProvider(r, harness.ids.gzip, harness.mode_stream, 2, &.{}, &.{}, &provider_encoded);
+        return;
+    }
+    try unavailableProvider(r, 2);
+}
+
+fn systemProfileUnsupported(r: *Runner, profile_id: harness.Id, mode: harness.Mode, extra_write: []const harness.Node, extra_read: []const harness.Node) anyerror!void {
+    harness.setup(r, profile_id, mode);
+    corpus.fillTiled(r.corpus_index, &provider_input);
+    var write_nodes: [8]harness.Node = undefined;
+    var write_list = harness.NodeList{ .nodes = &write_nodes };
+    write_list.push(harness.sourceSpan(&provider_input));
+    write_list.push(harness.sinkSpan(&provider_encoded));
+    write_list.pushAll(extra_write);
+    write_list.push(harness.providerParam(3));
+    _ = harness.call(r, harness.ids.write, write_list.items(), .{ .ctx = true });
+    if (r.status == abi.Status.unsupported) return;
+    var read_nodes: [8]harness.Node = undefined;
+    var read_list = harness.NodeList{ .nodes = &read_nodes };
+    read_list.push(harness.sourceSpan(&provider_input));
+    read_list.push(harness.sinkSpan(&provider_output));
+    read_list.pushAll(extra_read);
+    read_list.push(harness.providerParam(3));
+    _ = harness.call(r, harness.ids.read, read_list.items(), .{ .ctx = true });
+    try harness.requireStatus(r, abi.Status.unsupported);
+}
+
+pub fn runSystemProviderUnavailable(r: *Runner) anyerror!void {
+    if (harness.system_gzip_servable) {
+        try roundtripWithProvider(r, harness.ids.gzip, harness.mode_stream, 3, &.{}, &.{}, &provider_encoded);
+    } else {
+        try unavailableProvider(r, 3);
+    }
+    if (harness.system_bzip2_servable) {
+        try roundtripWithProvider(r, harness.ids.bzip2, harness.mode_stream, 3, &.{}, &.{}, &provider_encoded);
+    }
+    const dictionary = [_]harness.Node{harness.lzmaDictionaryParam(4096)};
+    if (harness.system_liblzma_servable) {
+        try roundtripWithProvider(r, harness.ids.lzma, harness.mode_stream, 3, &dictionary, &dictionary, &provider_encoded);
+        try roundtripWithProvider(r, harness.ids.lzma2, harness.mode_stream, 3, &dictionary, &dictionary, &provider_encoded);
+    } else {
+        try systemProfileUnsupported(r, harness.ids.lzma, harness.mode_stream, &dictionary, &dictionary);
+    }
+    const window = [_]harness.Node{harness.paramScalar(harness.param_family_zstd, harness.zstd_window, harness.cmds, 1 << 22)};
+    if (harness.system_zstd_servable) {
+        try roundtripWithProvider(r, harness.ids.zstd, harness.mode_xz, 3, &window, &window, &provider_encoded);
+    } else {
+        try systemProfileUnsupported(r, harness.ids.zstd, harness.mode_xz, &window, &window);
+    }
+    if (harness.system_lz4_servable) {
+        try roundtripWithProvider(r, harness.ids.lz4, harness.mode_stream, 3, &.{}, &.{}, &provider_encoded);
+    } else {
+        try systemProfileUnsupported(r, harness.ids.lz4, harness.mode_stream, &.{}, &.{});
+    }
 }
 
 pub const scenarios = harness.scenarios("provider", &.{
@@ -114,4 +180,7 @@ pub const scenarios = harness.scenarios("provider", &.{
     .{ .label = "lz4 providers agree", .run = runLz4Provider, .workspace_size = 8 * 1024 * 1024, .output_size = 64 * 1024, .encoded_size = 64 * 1024 + 4096 },
     .{ .label = "unserved provider rejected", .run = runUnsupportedProvider, .workspace_size = 65536 + 4096, .output_size = 64 * 1024, .encoded_size = 64 * 1024 + 4096 },
     .{ .label = "invalid provider value", .run = runInvalidProviderValue, .workspace_size = 65536 + 4096, .output_size = 64 * 1024, .encoded_size = 64 * 1024 + 4096 },
-}, &.{});
+}, &.{
+    .{ .name = "vendor provider unavailable", .suite = "provider", .run = runVendorProviderUnavailable, .workspace_size = 65536 + 4096, .output_size = 64 * 1024, .encoded_size = 64 * 1024 + 4096 },
+    .{ .name = "system provider unavailable", .suite = "provider", .run = runSystemProviderUnavailable, .workspace_size = 32 * 1024 * 1024, .output_size = 64 * 1024, .encoded_size = 64 * 1024 + 4096 },
+});

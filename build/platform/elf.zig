@@ -3,8 +3,6 @@ const std = @import("std");
 const common = @import("common.zig");
 const manifest = @import("manifest.zig");
 
-// One engine serves every form with a static/dynamic pair under
-// libstd/lib/<arch>/; only the target query and extensions vary.
 pub fn addArchive(
     b: *std.Build,
     ctx: *const common.Settings,
@@ -21,8 +19,10 @@ pub fn addArchive(
         if (comptime abi) |a| query.abi = a;
         if (comptime os_tag == .macos) query.os_version_min = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } };
         const target = b.resolveTargetQuery(query);
+        var slice_ctx = ctx.*;
+        slice_ctx.foreign = common.targetForeign(b, ctx, target);
         inline for (comptime linkages(os_tag)) |linkage| {
-            const library = common.addLibrary(b, target, ctx.optimize, linkage, ctx);
+            const library = common.addLibrary(b, target, ctx.optimize, linkage, &slice_ctx);
             _ = stage.addCopyFile(library.getEmittedBin(), b.fmt("libstd/lib/{s}/{s}", .{ @tagName(slice.arch), libName(os_tag, linkage) }));
         }
     }
@@ -38,6 +38,5 @@ fn libName(comptime os_tag: std.Target.Os.Tag, comptime linkage: std.lang.LinkMo
 }
 
 fn linkages(comptime os_tag: std.Target.Os.Tag) []const std.lang.LinkMode {
-    // WASI has no shared-library model.
     return if (os_tag == .wasi) &.{.static} else &.{ .static, .dynamic };
 }

@@ -5,8 +5,6 @@ const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 const steps = @import("steps.zig");
 
-// Exercises the session boundary through its C exports with caller-owned storage: byte-identity, idempotent destroy, invalid_call after destroy.
-
 extern fn stdk_session_storage(component: [*:0]const u8, verb: [*:0]const u8) u64;
 extern fn stdk_session_create(component: [*:0]const u8, verb: [*:0]const u8, storage: ?[*]u8, storage_len: u64) u32;
 extern fn stdk_session_bounded(
@@ -33,7 +31,6 @@ extern fn stdk_session_failure(session: ?*anyopaque, status_out: ?*u32, detail_o
 extern fn stdk_session_catalog() [*:0]const u8;
 extern fn stdk_session_destroy(session: ?*anyopaque) u32;
 
-// Pumps a decode session chunk by chunk to its done state and pins the bytes.
 fn pumpDecode(r: *harness.Runner, storage: ?*anyopaque, encoded: []const u8, decoded: []u8) !void {
     var counts: [2]u64 = undefined;
     var state: c_int = 0;
@@ -60,8 +57,6 @@ fn run(r: *harness.Runner) anyerror!void {
     r.input = r.corpus_buffer[0..];
     try steps.writeSpan(&steps.noParams, r);
 
-    // Control: the envelope's readback must accept the same frame; failure
-    // here blames the frame, not the boundary.
     try steps.queryRead(&steps.noParams, r);
     try steps.readSpan(&steps.noParams, r);
 
@@ -82,14 +77,11 @@ fn run(r: *harness.Runner) anyerror!void {
     var state: c_int = 0;
     if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.StepAfterDestroy;
 
-    // Discovery: the versioned catalog lists session pairs; the retired
-    // tar/write pair stays out.
     const catalog = std.mem.span(stdk_session_catalog());
     if (!std.mem.startsWith(u8, catalog, "v1:")) return error.CatalogVersion;
     if (std.mem.find(u8, catalog, "gzip/decode") == null) return error.CatalogMissingGzip;
     if (std.mem.find(u8, catalog, "tar/write") != null) return error.CatalogRetiredPair;
 
-    // Failure detail: an over-sized step reports the capacity shortfall.
     if (stdk_session_create("gzip", "decode", storage, storage_len) != abi.Status.ok) return error.CreateFailed;
     var oversized: [132096]u8 = undefined;
     @memset(&oversized, 0);
@@ -101,8 +93,6 @@ fn run(r: *harness.Runner) anyerror!void {
     if (detail_status != abi.Status.insufficient_capacity or detail == 0) return error.CapacityDetail;
     if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
 
-    // Bounded create: a decoded ceiling trips resource_limit mid-pump and
-    // the readback reports it.
     if (stdk_session_bounded(
         "gzip",
         "decode",
@@ -143,8 +133,6 @@ fn run(r: *harness.Runner) anyerror!void {
     if (detail_status != abi.Status.resource_limit) return error.BudgetDetail;
     if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
 
-    // The work ceiling charges consumed plus produced, tripping at step
-    // one: a gzip member is never shorter than its header.
     if (stdk_session_bounded(
         "gzip",
         "decode",
@@ -185,8 +173,6 @@ fn run(r: *harness.Runner) anyerror!void {
     if (detail_status != abi.Status.resource_limit) return error.WorkBudgetDetail;
     if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
 
-    // Raw DEFLATE session: a deflate-profile stream decodes chunked through
-    // the same boundary, and the pair is discoverable.
     harness.setup(r, harness.ids.deflate, harness.mode_stream);
     r.input = r.corpus_buffer[0..];
     try steps.writeSpan(&steps.noParams, r);
@@ -199,16 +185,14 @@ fn run(r: *harness.Runner) anyerror!void {
     if (stdk_session_destroy(deflate_storage) != abi.Status.ok) return error.DestroyFailed;
     const catalog_check = std.mem.span(stdk_session_catalog());
     if (std.mem.find(u8, catalog_check, "deflate/decode") == null) return error.CatalogMissingDeflate;
+
+    try runLifecycle(r);
 }
 
-// Encode sessions pump the corpus chunked; the envelope reads each frame
-// back. The zlib decode session walks an envelope-made frame.
 fn runExtended(r: *harness.Runner) anyerror!void {
     var counts: [2]u64 = undefined;
     var state: c_int = 0;
 
-    // The zlib decode path: the envelope's zlib frame decodes chunked
-    // through the boundary.
     harness.setup(r, harness.ids.zlib, harness.mode_stream);
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
@@ -222,7 +206,6 @@ fn runExtended(r: *harness.Runner) anyerror!void {
     var decoded: [64]u8 = undefined;
     try pumpDecode(r, zlib_storage, r.encoded[0..r.encoded_len], &decoded);
     if (stdk_session_destroy(zlib_storage) != abi.Status.ok) return error.DestroyFailed;
-    // A corrupted adler trailer fails as an integrity failure.
     if (stdk_session_create("zlib", "decode", zlib_storage, zlib_storage_len) != abi.Status.ok) return error.ZlibCreateFailed;
     r.encoded[r.encoded_len - 1] ^= 0xFF;
     const corrupt_status = stdk_session_step(zlib_storage, r.encoded.ptr, r.encoded_len, decoded[0..].ptr, decoded.len, 1, &counts, &state);
@@ -230,8 +213,6 @@ fn runExtended(r: *harness.Runner) anyerror!void {
     if (corrupt_status != abi.Status.integrity_failure) return error.ZlibCorruptAccepted;
     if (stdk_session_destroy(zlib_storage) != abi.Status.ok) return error.DestroyFailed;
 
-    // Encode sessions: deflate, gzip, and zlib frames built chunk by chunk
-    // read back through the envelope byte-exact.
     const encode_cases = [_]struct { component: [*:0]const u8, profile: harness.Id }{
         .{ .component = "deflate", .profile = harness.ids.deflate },
         .{ .component = "gzip", .profile = harness.ids.gzip },
@@ -272,8 +253,6 @@ fn runExtended(r: *harness.Runner) anyerror!void {
         if (r.response.byte_length != r.input.len or !std.mem.eql(u8, decoded[0..r.input.len], r.input)) return error.EncodeRoundtripMismatch;
     }
 
-    // lz4 decode: the envelope's lz4 frame decodes chunked through the
-    // boundary, and a corrupt content checksum fails as integrity.
     harness.setup(r, harness.ids.lz4, harness.mode_stream);
     r.input = r.corpus_buffer[0..];
     try steps.writeSpan(&steps.noParams, r);
@@ -318,8 +297,6 @@ fn runSubmission(r: *harness.Runner) anyerror!void {
     envelope.workspace = r.workspace.ptr;
     envelope.workspace_capacity = r.workspace.len;
 
-    // A fresh record is pending; the cancellation boundary scenario owns
-    // the cancel contract.
     var completion = abi.Completion.init();
     if (abi.stdk_poll(&completion) != abi.Completion.pending) return error.PollFreshNotPending;
     if (abi.stdk_submit(&envelope, &completion) != abi.Status.ok) return error.SubmitFailed;
@@ -329,8 +306,6 @@ fn runSubmission(r: *harness.Runner) anyerror!void {
     r.encoded_len = @intCast(r.response.byte_length);
     if (r.encoded_len == 0 or r.encoded_len > r.encoded.len) return error.EncodedLength;
 
-    // Malformed records fail closed; a null call completes its record as
-    // invalid_call.
     var bad = abi.Completion.init();
     bad.reserved = 1;
     if (abi.stdk_submit(&envelope, &bad) != abi.Status.invalid_call) return error.BadRecordAccepted;
@@ -338,12 +313,9 @@ fn runSubmission(r: *harness.Runner) anyerror!void {
     if (abi.stdk_submit(null, &abandoned) != abi.Status.invalid_call) return error.NullSubmitAccepted;
     if (abandoned.state != abi.Completion.done or abandoned.status != abi.Status.invalid_call) return error.NullRecordNotCompleted;
 
-    // The submitted frame must read back through the synchronous boundary.
     try steps.queryRead(&steps.noParams, r);
     try steps.readSpan(&steps.noParams, r);
 
-    // The group form completes every envelope: two identical writes must
-    // produce byte-identical frames, one per record.
     var second_frame: [4096]u8 = undefined;
     var nodes_b: [6]harness.Node = undefined;
     nodes_b[0] = harness.paramProfile(r.profile_id);
@@ -369,7 +341,6 @@ fn runSubmission(r: *harness.Runner) anyerror!void {
     if (responses[0].status != abi.Status.ok or responses[1].status != abi.Status.ok) return error.GroupCallFailed;
     if (r.response.byte_length == 0 or !std.mem.eql(u8, r.encoded[0..r.encoded_len], second_frame[0..r.encoded_len])) return error.GroupFramesDiffer;
 
-    // A host-provided executor in the C vtable shape drives the same group.
     const test_vtable: abi.ExecutorVtable = .{ .run = oracleRunInline };
     const test_executor: abi.Executor = .{ .ptr = @constCast(&test_vtable), .vtable = &test_vtable };
     var responses2: [2]abi.Completion = .{ abi.Completion.init(), abi.Completion.init() };
@@ -380,7 +351,6 @@ fn runSubmission(r: *harness.Runner) anyerror!void {
     if (abi.stdk_group(&submissions2, 2, &test_executor) != abi.Status.ok) return error.GroupExecutorFailed;
     if (responses2[0].status != abi.Status.ok or responses2[1].status != abi.Status.ok) return error.GroupExecutorCallFailed;
 
-    // One malformed record fails the group closed before any envelope runs.
     var bad_record = abi.Completion.init();
     bad_record.reserved = 1;
     var mixed: [2]abi.Submission = .{
@@ -392,12 +362,10 @@ fn runSubmission(r: *harness.Runner) anyerror!void {
     if (abi.stdk_group(&submissions, 0, null) != abi.Status.invalid_call) return error.EmptyGroupAccepted;
 }
 
-// An oracle-side executor arm in the C vtable shape: run the task now.
 fn oracleRunInline(_: *anyopaque, task: abi.Task) callconv(.c) u32 {
     return task.invoke(task.context);
 }
 
-// A deferred arm: run stores the task and returns, so a record stays pending until drained by hand.
 var deferred_task: ?abi.Task = null;
 
 fn oracleRunDeferred(_: *anyopaque, task: abi.Task) callconv(.c) u32 {
@@ -405,7 +373,6 @@ fn oracleRunDeferred(_: *anyopaque, task: abi.Task) callconv(.c) u32 {
     return abi.Status.ok;
 }
 
-// A queued task cancelled before it starts is discarded; the executor flips the record itself, and the task never runs.
 fn oracleRunWithdrawing(_: *anyopaque, task: abi.Task) callconv(.c) u32 {
     const submission: *abi.Submission = @ptrCast(@alignCast(task.context));
     const completion = submission.completion orelse return abi.Status.invalid_call;
@@ -441,7 +408,6 @@ fn runCancel(r: *harness.Runner) anyerror!void {
     const deferred_vtable: abi.ExecutorVtable = .{ .run = oracleRunDeferred };
     const deferred_executor: abi.Executor = .{ .ptr = @constCast(&deferred_vtable), .vtable = &deferred_vtable };
 
-    // Drained without a cancel, the deferred task completes normally.
     var plain_record = abi.Completion.init();
     var plain_sub: [1]abi.Submission = .{.{ .call = &envelope, .completion = &plain_record }};
     if (abi.stdk_group(&plain_sub, 1, &deferred_executor) != abi.Status.ok) return error.DeferredSubmitFailed;
@@ -449,7 +415,6 @@ fn runCancel(r: *harness.Runner) anyerror!void {
     if (deferred_task) |task| _ = task.invoke(task.context) else return error.DeferredTaskLost;
     if (plain_record.state != abi.Completion.done or plain_record.status != abi.Status.ok) return error.DeferredNotCompleted;
 
-    // A cancel landing before the task runs is honored at the boundary: the envelope never executes the task.
     var pending_record = abi.Completion.init();
     var pending_sub: [1]abi.Submission = .{.{ .call = &envelope, .completion = &pending_record }};
     if (abi.stdk_group(&pending_sub, 1, &deferred_executor) != abi.Status.ok) return error.CancelSubmitFailed;
@@ -459,8 +424,6 @@ fn runCancel(r: *harness.Runner) anyerror!void {
     if (deferred_task) |task| _ = task.invoke(task.context) else return error.CancelTaskLost;
     if (pending_record.state != abi.Completion.done or pending_record.status != abi.Status.cancelled) return error.CancelNotHonored;
 
-    // Withdrawal: the executor's queue pump discards a cancelled queued
-    // task and flips the host-owned record itself; the task never runs.
     const withdrawing_vtable: abi.ExecutorVtable = .{ .run = oracleRunDeferred };
     const withdrawing_executor: abi.Executor = .{ .ptr = @constCast(&withdrawing_vtable), .vtable = &withdrawing_vtable };
     var withdrawn_record = abi.Completion.init();
@@ -472,8 +435,66 @@ fn runCancel(r: *harness.Runner) anyerror!void {
     if (withdrawn_record.state != abi.Completion.done or withdrawn_record.status != abi.Status.cancelled) return error.WithdrawNotFlipped;
     if (abi.stdk_poll(&withdrawn_record) != abi.Status.cancelled) return error.WithdrawPollMismatch;
 
-    // A late cancel finds the record done and is a no-op.
     if (abi.stdk_cancel(&plain_record) != abi.Status.ok) return error.LateCancelRejected;
+}
+
+fn runLifecycle(r: *harness.Runner) anyerror!void {
+    harness.setup(r, harness.ids.gzip, harness.mode_stream);
+    corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
+    r.input = r.corpus_buffer[0..];
+    try steps.writeSpan(&steps.noParams, r);
+
+    var counts: [2]u64 = undefined;
+    var state: c_int = 0;
+    const storage_len = stdk_session_storage("gzip", "decode");
+    if (storage_len == 0 or storage_len > r.workspace.len) return error.StorageSize;
+    const storage = r.workspace.ptr;
+
+    if (stdk_session_create("gzip", "decode", storage, storage_len - 1) != abi.Status.insufficient_capacity) return error.FailedCreateStatus;
+    if (stdk_session_destroy(storage) != abi.Status.ok) return error.FailedCreateDestroy;
+    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.FailedCreateStep;
+
+    if (stdk_session_create("gzip", "decode", storage, storage_len) != abi.Status.ok) return error.CreateFailed;
+    var decoded: [64]u8 = undefined;
+    const first = @min(@as(usize, 16), r.encoded_len);
+    const started = stdk_session_step(storage, r.encoded.ptr, first, decoded[0..].ptr, decoded.len, 0, &counts, &state);
+    if (started != abi.Status.ok) return error.MidDecodeStep;
+    if (stdk_session_destroy(storage) != abi.Status.ok) return error.MidDecodeDestroy;
+    if (stdk_session_destroy(storage) != abi.Status.ok) return error.MidDecodeDestroyAgain;
+    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.MidDecodeStepAfterDestroy;
+
+    if (stdk_session_create("gzip", "decode", storage, storage_len) != abi.Status.ok) return error.RecreateFailed;
+    try pumpDecode(r, storage, r.encoded[0..r.encoded_len], &decoded);
+    if (stdk_session_destroy(storage) != abi.Status.ok) return error.RecreateDestroy;
+
+    const encode_len = stdk_session_storage("gzip", "encode");
+    if (encode_len == 0 or encode_len > r.workspace.len) return error.EncodeStorageSize;
+    if (stdk_session_create("gzip", "encode", storage, encode_len) != abi.Status.ok) return error.EncodeCreateFailed;
+    const encoded = r.encoded;
+    const mid = @min(@as(usize, 32), r.input.len);
+    if (stdk_session_step(storage, r.input.ptr, mid, encoded.ptr, encoded.len, 0, &counts, &state) != abi.Status.ok) return error.MidEncodeStep;
+    if (stdk_session_destroy(storage) != abi.Status.ok) return error.MidEncodeDestroy;
+    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.MidEncodeStepAfterDestroy;
+
+    const pairs = [_]struct { component: [*:0]const u8, verb: [*:0]const u8 }{
+        .{ .component = "gzip", .verb = "encode" },
+        .{ .component = "zlib", .verb = "encode" },
+        .{ .component = "deflate", .verb = "encode" },
+        .{ .component = "gzip", .verb = "decode" },
+        .{ .component = "zlib", .verb = "decode" },
+        .{ .component = "deflate", .verb = "decode" },
+    };
+    for (pairs) |pair| {
+        const pair_len = stdk_session_storage(pair.component, pair.verb);
+        if (pair_len == 0 or pair_len > r.workspace.len) return error.CycleStorageSize;
+        var cycle: usize = 0;
+        while (cycle < 3) : (cycle += 1) {
+            if (stdk_session_create(pair.component, pair.verb, storage, pair_len) != abi.Status.ok) return error.CycleCreate;
+            if (stdk_session_step(storage, null, 0, null, 0, 0, &counts, &state) != abi.Status.ok) return error.CycleStep;
+            if (stdk_session_destroy(storage) != abi.Status.ok) return error.CycleDestroy;
+            if (stdk_session_destroy(storage) != abi.Status.ok) return error.CycleDestroyAgain;
+        }
+    }
 }
 
 pub const scenarios = harness.scenarios("api", &.{}, &.{
@@ -501,8 +522,6 @@ pub const scenarios = harness.scenarios("api", &.{}, &.{
     .{
         .name = "session api extended boundary",
         .run = runExtended,
-        // lz4 sessions stage a full 4 MiB block on each side, so the
-        // stepped boundary needs multi-megabyte session storage.
         .workspace_size = 16 << 20,
         .output_size = 64,
         .encoded_size = 4096,

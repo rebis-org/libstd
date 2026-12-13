@@ -109,11 +109,13 @@ pub fn main(init: std.process.Init) !void {
     var expected: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&expected, sha256_hex) catch return error.bad_sha256_hex;
     var confirmed = false;
-    if (std.Io.Dir.cwd().access(io, archive_path, .{})) |_| {
+    const accessible = blk: {
+        std.Io.Dir.cwd().access(io, archive_path, .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (accessible) {
         const digest = try sha256File(io, archive_path);
         confirmed = std.mem.eql(u8, &digest, &expected);
-    } else |_| {
-        // A cache miss leaves confirmed false and falls through to the download.
     }
     if (!confirmed) {
         std.debug.print("downloading {s}.\n", .{url});

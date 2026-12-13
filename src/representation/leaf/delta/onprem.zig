@@ -1,214 +1,159 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
-pub const Direction = enum { encode, decode };
+pub const Distance = struct {
+    code: u8,
 
-// Decode: out[i] = in[i] + out[i-D]. Encode: out[i] = in[i] - in[i-D]. The parameter is distance minus one.
-
-// Distances with comptime vector arms; everything else runs the ring.
-const scanned_distances = [_]usize{ 1, 2, 4, 8 };
-
-fn apply(code: []u8, distance: u8, comptime dir: Direction) void {
-    const D: usize = @as(usize, distance) + 1;
-    if (comptime vector_width > 0) {
-        inline for (scanned_distances) |comptime_d| {
-            if (D == comptime_d) return applyScan(code, comptime_d, dir);
-        }
-        if (dir == .decode and D >= 16) return applyPredLoadDecode(code, D);
+    pub fn fromSpan(value: u64) ?Distance {
+        if (value == 0 or value > 256) return null;
+        return .{ .code = @intCast(value - 1) };
     }
-    applyRing(code, distance, dir);
-}
 
-const vector_width = if ((builtin.target.cpu.arch == .aarch64 or
-    builtin.target.cpu.arch == .x86_64) and builtin.zig_backend != .stage2_c) 16 else 0;
-
-// The ring reference of record: decode keeps decoded bytes, encode keeps raw input, wrapped at 256.
-fn applyRing(code: []u8, distance: u8, comptime dir: Direction) void {
-    var history: [256]u8 = @splat(0);
-    var pos: u8 = 0;
-    for (code, 0..) |byte, index| {
-        const history_index = distance +% 1 +% pos;
-        const out = switch (dir) {
-            .decode => byte +% history[history_index],
-            .encode => byte -% history[history_index],
-        };
-        history[pos] = switch (dir) {
-            .decode => out,
-            .encode => byte,
-        };
-        code[index] = out;
-        pos -%= 1;
+    pub fn fromWire(code: u8) Distance {
+        return .{ .code = code };
     }
-}
 
-fn Scan(comptime D: usize) type {
-    return struct {
-        const V = @Vector(16, u8);
-        const zeros: V = @splat(0);
+    pub const one: Distance = .{ .code = 0 };
 
-        // Decode unfolds into a stride-D prefix sum plus one boundary byte per residue chain; encode into a plain stride-D difference.
-
-        // Scan steps double the folded terms: s runs D, 2D, 4D, ... < 16.
-        const steps = blk: {
-            var count = 0;
-            var s = D;
-            while (s < 16) : (s *= 2) count += 1;
-            break :blk count;
-        };
-
-        // Lanes at or above s fold lane k - s; lower lanes read the zero operand.
-        fn scanShift(v: V, comptime s: usize) V {
-            const mask = comptime blk: {
-                var m: [16]i32 = undefined;
-                for (0..16) |k| m[k] = @as(i32, @intCast(k)) - @as(i32, @intCast(s));
-                break :blk m;
-            };
-            const shuffle_mask: @Vector(16, i32) = @bitCast(mask);
-            return @shuffle(u8, v, zeros, shuffle_mask);
-        }
-
-        // The boundary[k] = out[p + (k % D) - D] mask reads the
-        // already-written byte each residue chain crosses.
-        const boundary_mask = blk: {
-            var m: [16]i32 = undefined;
-            for (0..16) |k| m[k] = @intCast(16 + (k % D) - D);
-            break :blk m;
-        };
-
-        fn decodeBlock(v: V, state: V) V {
-            var scanned = v;
-            comptime var s = D;
-            comptime var round = 0;
-            inline while (round < steps) : ({
-                round += 1;
-                s *= 2;
-            }) {
-                scanned +%= scanShift(scanned, s);
-            }
-            const shuffle_mask: @Vector(16, i32) = boundary_mask;
-            scanned +%= @shuffle(u8, state, undefined, shuffle_mask);
-            return scanned;
-        }
-
-        // The pred[k] = in[p + k - D] mask: in-block raw at or above D,
-        // the previous block's tail below.
-        const pred_mask = blk: {
-            var m: [16]i32 = undefined;
-            for (0..16) |k| m[k] = if (k >= D)
-                @as(i32, @intCast(k)) - @as(i32, @intCast(D))
-            else
-                @as(i32, @intCast(D)) - @as(i32, @intCast(k)) - 17;
-            break :blk m;
-        };
-
-        fn encodeBlock(v: V, raw_tail: V) V {
-            const shuffle_mask: @Vector(16, i32) = pred_mask;
-            const pred = @shuffle(u8, v, raw_tail, shuffle_mask);
-            return v -% pred;
-        }
-    };
-}
-
-fn applyScan(code: []u8, comptime D: usize, comptime dir: Direction) void {
-    const Impl = Scan(D);
-    const V = Impl.V;
-
-    var carry: V = @splat(0);
-    var p: usize = 0;
-    while (p + 16 <= code.len) : (p += 16) {
-        const v: V = @bitCast(code[p..][0..16].*);
-        const out = switch (dir) {
-            .decode => Impl.decodeBlock(v, carry),
-            .encode => Impl.encodeBlock(v, carry),
-        };
-        code[p..][0..16].* = @bitCast(out);
-        carry = switch (dir) {
-            // Decode carries the written output; encode carries the raw input
-            // the block just destroyed.
-            .decode => out,
-            .encode => v,
-        };
+    pub fn span(self: Distance) usize {
+        return @as(usize, self.code) + 1;
     }
-    // The tail runs as one zero-padded block, so its lookback sees the same
-    // carry the loop blocks saw.
-    const rest = code.len - p;
-    if (rest > 0) {
-        var tail: [16]u8 = @splat(0);
-        @memcpy(tail[0..rest], code[p..]);
-        const v: V = @bitCast(tail);
-        const out = switch (dir) {
-            .decode => Impl.decodeBlock(v, carry),
-            .encode => Impl.encodeBlock(v, carry),
-        };
-        @memcpy(code[p..], @as([16]u8, @bitCast(out))[0..rest]);
-    }
-}
 
-// Decode lookback lands entirely in already-written output once D >= 16, so
-// one load, one add, one store per block.
-fn applyPredLoadDecode(code: []u8, D: usize) void {
-    // Bytes below D have no predecessor, so they pass through unchanged.
-    if (code.len <= D) return;
-    const V = @Vector(16, u8);
-    var p: usize = D;
-    while (p + 16 <= code.len) : (p += 16) {
-        const input: V = @bitCast(code[p..][0..16].*);
-        const pred: V = @bitCast(code[p - D ..][0..16].*);
-        code[p..][0..16].* = @bitCast(input +% pred);
+    pub fn wire(self: Distance) u8 {
+        return self.code;
     }
-    const rest = code.len - p;
-    if (rest > 0) {
-        var tail: [16]u8 = @splat(0);
-        @memcpy(tail[0..rest], code[p..]);
-        const input: V = @bitCast(tail);
-        const pred: V = @bitCast(code[p - D ..][0..16].*);
-        @memcpy(code[p..], @as([16]u8, @bitCast(input +% pred))[0..rest]);
-    }
-}
+};
 
-pub fn decode(code: []u8, distance: u8) void {
-    apply(code, distance, .decode);
-}
+const Direction = enum { encode, decode };
 
-pub fn encode(code: []u8, distance: u8) void {
+const width = if (builtin.zig_backend == .stage2_c)
+    1
+else
+    std.simd.suggestVectorLength(u8) orelse 1;
+
+const Vec = @Vector(width, u8);
+
+pub fn encode(code: []u8, distance: Distance) void {
     apply(code, distance, .encode);
 }
 
-test "delta round trips across distances and tails" {
-    var rng = std.Random.DefaultPrng.init(0xDE7A);
-    const random = rng.random();
-    for ([_]usize{ 0, 1, 2, 15, 16, 17, 31, 255, 256, 257, 4096, 65536 }) |size| {
-        const original = try std.testing.allocator.alloc(u8, size);
-        defer std.testing.allocator.free(original);
-        random.bytes(original);
-        for ([_]u8{ 0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 100, 254, 255 }) |distance| {
-            const work = try std.testing.allocator.alloc(u8, size);
-            defer std.testing.allocator.free(work);
-            @memcpy(work, original);
-            encode(work, distance);
-            decode(work, distance);
-            try std.testing.expectEqualSlices(u8, original, work);
-        }
+pub fn decode(code: []u8, distance: Distance) void {
+    apply(code, distance, .decode);
+}
+
+fn apply(code: []u8, distance: Distance, comptime direction: Direction) void {
+    const span = distance.span();
+    if (comptime width == 1) return scalar(code, span, direction);
+    if (code.len < width) return scalar(code, span, direction);
+    switch (direction) {
+        .encode => encodeBlocks(code, span),
+        .decode => decodeBlocks(code, span),
     }
 }
 
-// The ring formulation is the wire reference; the vector arms must agree with
-// it byte for byte in both directions.
-test "delta matches the ring reference across distances" {
-    var rng = std.Random.DefaultPrng.init(0xDE7B);
-    const random = rng.random();
-    var work_a: [1024]u8 = undefined;
-    var work_b: [1024]u8 = undefined;
-    for ([_]u8{ 0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 100, 255 }) |distance| {
-        random.bytes(&work_a);
-        inline for ([_]Direction{ .encode, .decode }) |dir| {
-            @memcpy(&work_b, &work_a);
-            switch (dir) {
-                .encode => encode(&work_a, distance),
-                .decode => decode(&work_a, distance),
-            }
-            applyRing(&work_b, distance, dir);
-            try std.testing.expectEqualSlices(u8, &work_b, &work_a);
-        }
+fn encodeBlocks(code: []u8, span: usize) void {
+    const n = code.len;
+    if (n <= span) return;
+    const tail_start = span + ((n - span) / width) * width;
+    encodeTail(code, tail_start, span);
+    var p = tail_start;
+    while (p > span) {
+        p -= width;
+        const input: Vec = @bitCast(code[p..][0..width].*);
+        const pred: Vec = @bitCast(code[p - span ..][0..width].*);
+        code[p..][0..width].* = @bitCast(input -% pred);
     }
 }
+
+fn decodeBlocks(code: []u8, span: usize) void {
+    if (span <= width) {
+        inline for (1..width + 1) |d| {
+            if (span == d) return decodeFold(code, d);
+        }
+        unreachable;
+    }
+    decodeLoad(code, span);
+}
+
+fn decodeLoad(code: []u8, span: usize) void {
+    const n = code.len;
+    var p = span;
+    while (p + width <= n) : (p += width) {
+        const input: Vec = @bitCast(code[p..][0..width].*);
+        const pred: Vec = @bitCast(code[p - span ..][0..width].*);
+        code[p..][0..width].* = @bitCast(input +% pred);
+    }
+    decodeTail(code, p, span);
+}
+
+fn decodeFold(code: []u8, comptime span: usize) void {
+    const boundary: @Vector(width, i32) = comptime boundaryMask(span);
+    var carry: Vec = @splat(0);
+    var p: usize = 0;
+    while (p + width <= code.len) : (p += width) {
+        const input: Vec = @bitCast(code[p..][0..width].*);
+        var scanned = input;
+        comptime var s = span;
+        inline while (s < width) : (s *= 2) {
+            scanned +%= shift(scanned, s);
+        }
+        scanned +%= @shuffle(u8, carry, undefined, boundary);
+        code[p..][0..width].* = @bitCast(scanned);
+        carry = scanned;
+    }
+    decodeTail(code, p, span);
+}
+
+fn shift(v: Vec, comptime s: usize) Vec {
+    const zeros: Vec = @splat(0);
+    const mask: @Vector(width, i32) = comptime @bitCast(shiftMask(s));
+    return @shuffle(u8, v, zeros, mask);
+}
+
+fn shiftMask(comptime s: usize) [width]i32 {
+    var mask: [width]i32 = undefined;
+    for (0..width) |k| mask[k] = @as(i32, @intCast(k)) - @as(i32, @intCast(s));
+    return mask;
+}
+
+fn boundaryMask(comptime span: usize) @Vector(width, i32) {
+    var mask: [width]i32 = undefined;
+    for (0..width) |k| mask[k] = @intCast(width + (k % span) - span);
+    return @bitCast(mask);
+}
+
+fn encodeTail(code: []u8, first: usize, span: usize) void {
+    var i = code.len;
+    while (i > first) {
+        i -= 1;
+        if (i >= span) code[i] -%= code[i - span];
+    }
+}
+
+fn decodeTail(code: []u8, first: usize, span: usize) void {
+    var i = first;
+    while (i < code.len) : (i += 1) {
+        if (i >= span) code[i] +%= code[i - span];
+    }
+}
+
+fn scalar(code: []u8, span: usize, comptime direction: Direction) void {
+    switch (direction) {
+        .encode => encodeTail(code, 0, span),
+        .decode => decodeTail(code, 0, span),
+    }
+}
+
+fn referenceEncode(input: []const u8, output: []u8, span: usize) void {
+    for (output, 0..) |*byte, i| {
+        byte.* = input[i] -% if (i >= span) input[i - span] else 0;
+    }
+}
+
+fn referenceDecode(input: []const u8, output: []u8, span: usize) void {
+    for (output, 0..) |*byte, i| {
+        byte.* = input[i] +% if (i >= span) output[i - span] else 0;
+    }
+}
+
+const test_sizes = [_]usize{ 0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023, 4096, 65536 };

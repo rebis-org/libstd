@@ -113,9 +113,9 @@ pub fn getCommand(comptime id: matrix.Cmd) Cmd {
     };
 }
 
-fn buildLen(comptime spec: []const CommandArg, comptime store: []const CommandArg, comptime lzma: []const CommandArg, extra: usize) usize {
+fn buildLen(comptime command: []const CommandArg, comptime store: []const CommandArg, comptime lzma: []const CommandArg, extra: usize) usize {
     var n: usize = 0;
-    for (spec) |arg| n += switch (arg) {
+    for (command) |arg| n += switch (arg) {
         .store => store.len,
         .lzma => lzma.len,
         .extra => extra,
@@ -130,8 +130,8 @@ const max_args = blk: {
     const cmd_info = @typeInfo(matrix.Cmd).@"enum";
     for (cmd_info.field_names, cmd_info.field_values) |_, field_value| {
         const cmd = getCommand(@fromBackingInt(@intCast(field_value)));
-        if (cmd.encode) |spec| n = @max(n, buildLen(spec.args, spec.store, spec.lzma, 0));
-        if (cmd.decode) |spec| n = @max(n, buildLen(spec.args, spec.store, spec.lzma, 0));
+        if (cmd.encode) |command| n = @max(n, buildLen(command.args, command.store, command.lzma, 0));
+        if (cmd.decode) |command| n = @max(n, buildLen(command.args, command.store, command.lzma, 0));
     }
     break :blk n + max_extra_args;
 };
@@ -148,7 +148,7 @@ fn appendArg(result: *ArgList, n: *usize, item: []const u8) void {
 
 fn buildArgv(
     env: *env_mod.Env,
-    comptime spec: []const CommandArg,
+    comptime command: []const CommandArg,
     comptime store: []const CommandArg,
     comptime lzma: []const CommandArg,
     extra: []const []const u8,
@@ -162,7 +162,7 @@ fn buildArgv(
     _ = env.arena.reset(.retain_capacity);
     var result = ArgList{ .items = undefined };
     var n: usize = 0;
-    for (spec) |arg| switch (arg) {
+    for (command) |arg| switch (arg) {
         .lit => |s| {
             appendArg(&result, &n, if (std.mem.findScalar(u8, s, '%')) |i| try env.format("{s}{s}{s}", .{ s[0..i], ext, s[i + 1 ..] }) else s);
         },
@@ -188,19 +188,19 @@ fn buildArgv(
 }
 
 pub fn encode(env: *env_mod.Env, comptime cmd: Cmd, bin: []const u8, input: []const u8, output: []const u8, ext: []const u8, store: bool, extra: []const []const u8) !usize {
-    const spec = cmd.encode orelse return error.unsupported;
-    const args = try buildArgv(env, spec.args, spec.store, spec.lzma, extra, bin, input, output, "", ext, store);
+    const command = cmd.encode orelse return error.unsupported;
+    const args = try buildArgv(env, command.args, command.store, command.lzma, extra, bin, input, output, "", ext, store);
     const stdout = try run.output(env.init, args.items[0..args.len]);
     defer env.allocator.free(stdout);
-    if (spec.output == .stdout) try env.writeFile(output, stdout);
+    if (command.output == .stdout) try env.writeFile(output, stdout);
     return env.fileSize(output);
 }
 
 pub fn decode(env: *env_mod.Env, comptime cmd: Cmd, bin: []const u8, archive: []const u8) ![]u8 {
-    const spec = cmd.decode orelse return error.unsupported;
-    const args = try buildArgv(env, spec.args, &.{}, &.{}, &.{}, bin, "", "", archive, "", false);
+    const command = cmd.decode orelse return error.unsupported;
+    const args = try buildArgv(env, command.args, &.{}, &.{}, &.{}, bin, "", "", archive, "", false);
     const stdout = try run.output(env.init, args.items[0..args.len]);
-    if (spec.output == .stdout) return stdout;
+    if (command.output == .stdout) return stdout;
     env.allocator.free(stdout);
     const data = try env.readFile(env_mod.paths.out_bin, 1 << 31);
     env.delete(env_mod.paths.out_bin);

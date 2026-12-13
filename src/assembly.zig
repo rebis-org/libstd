@@ -1,12 +1,10 @@
 const std = @import("std");
 
 const components = @import("components");
-// The shared interface surface: spans, contract types, diagnostics.
 pub const interface = @import("interface");
 const contract = @import("interface").contract;
 
 pub const lanes = @import("common/lanes.zig");
-// Session and driver composition primitives for caller-assembled work.
 pub const composition = @import("compose/composition.zig");
 pub const drivers = @import("compose/drivers.zig");
 pub const executor = @import("compose/executor.zig");
@@ -16,8 +14,6 @@ pub const threaded = @import("compose/threaded.zig");
 
 pub const ProfileTag = components.ProfileTag;
 pub const Descriptor = contract.Descriptor;
-
-// The generated table behind the namespaces, so it cannot drift from the catalog document; protocol fixtures stay out.
 
 pub const descriptors = blk: {
     @setEvalBranchQuota(50_000);
@@ -31,7 +27,6 @@ pub const descriptors = blk: {
     break :blk list[0..count].*;
 };
 
-// The tag behind a descriptor's wire name; null for a name no descriptor claims.
 pub fn tagForName(comptime name: []const u8) ?ProfileTag {
     return components.tagForName(name);
 }
@@ -42,7 +37,6 @@ fn isProtocolFixture(comptime name: []const u8) bool {
         std.mem.eql(u8, name, "crypto");
 }
 
-// Format implementations by layer: existing onprem modules, never re-wrapped, so each format keeps its own types and verbs.
 pub const leaf = struct {
     pub const bcj = @import("representation/leaf/bcj/onprem.zig");
     pub const bcj2 = @import("representation/leaf/bcj2/onprem.zig");
@@ -54,9 +48,8 @@ pub const leaf = struct {
     pub const lzma = @import("representation/leaf/lzma/onprem.zig");
     pub const lzma2 = @import("representation/leaf/lzma2/onprem.zig");
     pub const lzo = @import("representation/leaf/lzo/onprem.zig");
-    pub const ppmd = @import("representation/leaf/ppmd/onprem.zig");
+    pub const ppmd = @import("representation/leaf/ppmd/codec.zig").variant_h;
     pub const zstd = @import("representation/leaf/zstd/onprem.zig");
-    // Dictionary operations live on the zstd implementation itself.
     pub const zdict = zstd;
 };
 
@@ -64,8 +57,6 @@ pub const grammar = struct {
     pub const age = @import("representation/grammar/age/onprem.zig");
     pub const cpio = @import("representation/grammar/cpio/onprem.zig");
     pub const gzip = @import("representation/grammar/gzip/onprem.zig");
-    // The generated tag keeps the wire name's hyphen; the module keeps the
-    // existing directory name.
     pub const lzma_file = @import("representation/grammar/lzma/onprem.zig");
     pub const pkg = @import("representation/grammar/pkg/onprem.zig");
     pub const rar = struct {
@@ -80,7 +71,7 @@ pub const grammar = struct {
     pub const xz = @import("representation/grammar/xz/onprem.zig");
     pub const zip = @import("representation/grammar/zip/onprem.zig");
     pub const zlib = @import("representation/grammar/zlib/onprem.zig");
-    pub const zstd_seekable = @import("representation/grammar/zstd_seekable/onprem.zig");
+    pub const zstd_seekable = @import("representation/grammar/zstd/onprem.zig");
 };
 
 pub const volume = struct {
@@ -90,14 +81,11 @@ pub const volume = struct {
     pub const squashfs = @import("representation/volume/squashfs/onprem.zig");
 };
 
-// The primitive digests behind the catalog profiles. The existing facades
-// stay the surface; nothing is re-wrapped.
 pub const primitive = struct {
     pub const checksum = @import("common/primitive/checksum.zig");
     pub const crypto = @import("common/primitive/crypto.zig");
 };
 
-// Provider-parameterized variants, only where a format already has one.
 pub const seam = struct {
     pub const zstd = @import("representation/leaf/zstd/seam.zig");
     pub const lzma = @import("representation/leaf/lzma/seam.zig");
@@ -116,7 +104,6 @@ pub const seam = struct {
     pub const squashfs = @import("representation/volume/squashfs/seam.zig");
 };
 
-// Profile tag to public namespace; protocol fixtures resolve to null, staying outside the format namespace.
 pub fn namespaceFor(comptime tag: components.ProfileTag) ?type {
     return switch (tag) {
         .age => grammar.age,
@@ -159,7 +146,6 @@ pub fn namespaceFor(comptime tag: components.ProfileTag) ?type {
 
 comptime {
     @setEvalBranchQuota(100_000);
-    // A new, renamed, or stale descriptor fails compilation here or in the switch above.
     for (components.descriptors) |descriptor| {
         if (isProtocolFixture(descriptor.name)) continue;
         const tag = components.tagForName(descriptor.name) orelse

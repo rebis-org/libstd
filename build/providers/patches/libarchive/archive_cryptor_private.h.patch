@@ -1,0 +1,13 @@
+diff --git a/libarchive/archive_cryptor_private.h b/libarchive/archive_cryptor_private.h
+index 8a01394..a5ab72a 100644
+--- a/libarchive/archive_cryptor_private.h
++++ b/libarchive/archive_cryptor_private.h
+@@ -30,7 +30,7 @@
+ #error This header is only to be used internally to libarchive.
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(ARCHIVE_CLOSURE_STUB_CRYPTO)
+ # include <AvailabilityMacros.h>
+ # if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+ #  define ARCHIVE_CRYPTOR_USE_Apple_CommonCrypto 1

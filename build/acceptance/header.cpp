@@ -26,6 +26,9 @@ STDK_ABI_CONTRACT(STDK_CXX_RUN)
 
 static_assert(stdk_abi_value<stdk_id> && stdk_abi_value<stdk_node> &&
 	      stdk_abi_value<stdk_call_envelope>);
+static_assert(stdk_abi_value<struct stdk_foreign_version_info> &&
+	      stdk_abi_value<struct stdk_foreign_query_request> &&
+	      stdk_abi_value<struct stdk_foreign_call_request>);
 
 [[maybe_unused]]
 constinit const stdk_id kStdkNullId{};

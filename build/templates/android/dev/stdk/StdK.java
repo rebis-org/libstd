@@ -1,11 +1,7 @@
 package dev.stdk;
 
-/**
- * Raw JNI bindings for the libstd C session boundary. Every entry point validates arguments before
- * touching native memory.
- */
 public final class StdK {
-    public static final int ABI_EPOCH = 8;
+    public static final int ABI_EPOCH = 9;
     public static final int OK = 0;
     public static final int INVALID_CALL = 1;
     public static final int UNSUPPORTED = 2;
@@ -16,7 +12,6 @@ public final class StdK {
     public static final int RESOURCE_LIMIT = 7;
     public static final int INTERNAL_FAILURE = 8;
 
-    // JNI is the point of this class, so the restricted loadLibrary warning is expected.
     @SuppressWarnings("restricted")
     static void loadNative() {
         System.loadLibrary("std");
@@ -38,10 +33,6 @@ public final class StdK {
             long maxWork,
             long maxEntries);
 
-    /**
-     * Runs one step. {@code counts} holds consumed, produced, and state (0 open, 1 done, -1
-     * failed); lengths stay within their arrays.
-     */
     public static int sessionStep(
             long session,
             byte[] input,
@@ -86,10 +77,6 @@ public final class StdK {
 
     private static native int nativeSessionFailure(long session, long[] statusAndDetail);
 
-    /**
-     * Destroys a live session. Pair each non-zero handle with exactly one destroy, then release
-     * storage with {@link #sessionFree}.
-     */
     public static int sessionDestroy(long session) {
         requireHandle(session, "session");
         return nativeSessionDestroy(session);
@@ -97,10 +84,6 @@ public final class StdK {
 
     private static native int nativeSessionDestroy(long session);
 
-    /**
-     * Releases storage previously returned by {@link #sessionCreate}. Passing any pointer not
-     * returned by sessionCreate, or double-freeing, corrupts the heap.
-     */
     public static void sessionFree(long storage) {
         if (storage == 0) {
             return;

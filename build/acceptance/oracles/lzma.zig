@@ -142,6 +142,7 @@ fn invalidNewProps(r: *Runner) !void {
 }
 
 pub fn runLzma2(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     try runRoundtrip(r, harness.ids.lzma2, &lzma2_invalid, &.{ &invalidResetState, &invalidNewProps });
 }
 
@@ -157,8 +158,6 @@ fn lzmaFileWrite(r: *Runner) !void {
     corpus.fillTiled(r.corpus_index, &lzma_file_input);
     setupLzma(r, harness.ids.lzma_file, 4096);
     r.input = &lzma_file_input;
-    // The profile writes the 13-byte container itself: properties, dictionary,
-    // and the declared size, ahead of the markerless raw stream.
     _ = harness.call(r, harness.ids.write, &.{
         harness.lzmaDictionaryParam(r.lzma_dictionary),
         harness.sourceSpan(&lzma_file_input),
@@ -231,6 +230,7 @@ fn lzmaFileCases(r: *Runner) !void {
 }
 
 pub fn runLzmaFile(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     try lzmaFileWrite(r);
     try lzmaFileRead(r);
     try lzmaFileCases(r);
@@ -250,6 +250,7 @@ pub fn runLzmaLarge(r: *Runner) anyerror!void {
 }
 
 pub fn runIncompressible(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     var input: [1 << 20]u8 = undefined;
     for (&input, 0..) |*byte, i| byte.* = @truncate((i * 31 + 17) & 0xff);
     setupLzma(r, harness.ids.lzma2, 4096);
@@ -261,6 +262,7 @@ pub fn runIncompressible(r: *Runner) anyerror!void {
 }
 
 pub fn runMultichunk(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     var input: [(1 << 21) + 1024]u8 = undefined;
     @memset(&input, 'A');
     setupLzma(r, harness.ids.lzma2, 4096);
@@ -269,7 +271,6 @@ pub fn runMultichunk(r: *Runner) anyerror!void {
     try steps.writeSpan(&lzmaParams, r);
     try steps.queryRead(&lzmaParams, r);
     try steps.readSpan(&lzmaParams, r);
-    // Five control bits carry the unpack-size high bits, matching the SDK.
     const raw_unpack: usize = ((@as(usize, r.encoded[0] & 0x1F)) << 16) | (@as(usize, r.encoded[1]) << 8) | r.encoded[2];
     const first_unpack = raw_unpack + 1;
     const first_pack: usize = ((@as(usize, r.encoded[3]) << 8) | r.encoded[4]) + 1;
@@ -310,6 +311,7 @@ pub fn runLzmaCap(r: *Runner) anyerror!void {
 }
 
 pub fn runLzma2Cap(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     setupCap(r, harness.ids.lzma2, harness.commit_tentative);
     try dictionaryCap(r);
 }
@@ -320,7 +322,7 @@ pub fn runXzCap(r: *Runner) anyerror!void {
 }
 
 pub fn runOversizeRestore(r: *Runner) anyerror!void {
-    // Alternating blocks start at a chunk boundary so the greedy estimate dips under the real encode.
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder's chunk layout is the vendor library's, not the first-party greedy estimate.")) return;
     var input: [65536 + 77312]u8 = undefined;
     var state: u64 = 0x12345678;
     for (0..65536) |i| {
@@ -342,7 +344,6 @@ pub fn runOversizeRestore(r: *Runner) anyerror!void {
     try steps.writeSpan(&lzmaParams, r);
     try steps.queryRead(&lzmaParams, r);
     try steps.readSpan(&lzmaParams, r);
-    // Mid-stream reset is a validation floor, not a rewind: the in-place path shares the output buffer with the dictionary.
     var pos: usize = 0;
     var restored = false;
     while (true) {
@@ -363,7 +364,7 @@ pub fn runOversizeRestore(r: *Runner) anyerror!void {
 }
 
 pub fn runCopyFloor(r: *Runner) anyerror!void {
-    // Pure noise reaches the halving floor on every chunk, so the stream is all copy controls.
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     var input: [48 << 10]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(0xc09f10);
     prng.fill(&input);
@@ -388,7 +389,6 @@ pub fn runCopyFloor(r: *Runner) anyerror!void {
     if (chunks == 0) return error.UnexpectedChunkControl;
 }
 
-// Dictionary reset is a validation floor, not a rewind: the write position keeps advancing across resets.
 const midstream_reset_pack = [_]u8{ 0x00, 0x00, 0x02, 0x0f, 0x57, 0x00, 0xc2, 0x48, 0xf8, 0xb2, 0xf1, 0x19, 0x52, 0xc8, 0x9a, 0xd6, 0x54, 0xb6, 0xa1, 0xd4, 0xe6, 0x05, 0x40, 0x9c, 0xd4, 0x50, 0xfa, 0x32, 0x00, 0x00 };
 
 pub fn runMidstreamReset(r: *Runner) anyerror!void {
@@ -417,7 +417,7 @@ pub fn runMidstreamReset(r: *Runner) anyerror!void {
     stream[n + 2] = 99;
     stream[n + 3] = 0;
     stream[n + 4] = pack_len - 1;
-    stream[n + 5] = 0x5d; // Props byte: lc 3, lp 0, pb 2.
+    stream[n + 5] = 0x5d;
     n += 6;
     @memcpy(stream[n..][0..pack_len], &midstream_reset_pack);
     n += pack_len;
@@ -432,7 +432,6 @@ pub fn runMidstreamReset(r: *Runner) anyerror!void {
 }
 
 pub fn runMixedChunks(r: *Runner) anyerror!void {
-    // Incompressible prefix plus multi-chunk compressible tail covers copy-before-compressed ordering and cross-chunk state.
     var input: [(64 << 10) + (2 << 20)]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(0x5eed);
     prng.fill(input[0..(64 << 10)]);
@@ -467,10 +466,6 @@ pub fn runMixedChunks(r: *Runner) anyerror!void {
 
 const lzma_alone_header_size = 13;
 
-// A marker-terminated stream-profile payload under an alone header
-// that declares the given size, unknown when null.
-
-// A non-null size that disagrees with the payload's end is a deliberate corruption.
 fn lzmaAloneEncode(r: *Runner, input: []const u8, declared_size: ?usize, out: []u8) !usize {
     const dict: u64 = @max(input.len, 4096);
     const saved_profile = r.profile_id;
@@ -499,8 +494,6 @@ fn lzmaAloneEncode(r: *Runner, input: []const u8, declared_size: ?usize, out: []
     return lzma_alone_header_size + payload_len;
 }
 
-// The lzma-file write emits the whole container: a 13-byte size
-// header, then the markerless stream the size closes.
 fn lzmaAloneEncodeSized(r: *Runner, input: []const u8, out: []u8) !usize {
     _ = harness.call(r, harness.ids.write, &.{
         harness.lzmaDictionaryParam(r.lzma_dictionary),
@@ -515,6 +508,7 @@ fn lzmaAloneEncodeSized(r: *Runner, input: []const u8, out: []u8) !usize {
 }
 
 fn runLzmaFileDeclaredEqual(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     const input = "equal-size declared-size lzma-alone path";
     var encoded: [512]u8 = undefined;
     var output: [input.len]u8 = undefined;
@@ -535,12 +529,8 @@ fn runLzmaFileDeclaredEqual(r: *Runner) !void {
     }
 }
 
-// Foreign encoders (LZMA SDK, mksquashfs) declare the size in the
-// alone header and still end with a marker.
-
-// The reference decoder accepts both shapes; the declared count must
-// publish and the marker must finish the range coder cleanly.
 fn runLzmaFileDeclaredEqualMarker(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     const input = "declared size with redundant end marker payload";
     var encoded: [512]u8 = undefined;
     var output: [input.len]u8 = undefined;
@@ -557,15 +547,8 @@ fn runLzmaFileDeclaredEqualMarker(r: *Runner) !void {
     if (!std.mem.eql(u8, &output, input)) return error.EqualReadMismatch;
 }
 
-// A declared size is authoritative: a stream that ends its marker
-// with declared bytes still outstanding is corrupt.
-
-// The read must fail rather than publish the stale sink tail as
-// file content.
-
-// The decoder writes the valid prefix before the marker, so only
-// the tail is pinned.
 fn runLzmaFileDeclaredGreater(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     const input = "declared greater than actual decoded count pattern";
     const actual = input.len;
     const declared = actual + 100;
@@ -584,9 +567,8 @@ fn runLzmaFileDeclaredGreater(r: *Runner) !void {
     if (!harness.allBytesEqual(output[actual..declared], 0xa5)) return error.GreaterTailChanged;
 }
 
-// A correct declared size publishes exactly the decoded count even when the
-// sink is larger, leaving the unused tail untouched.
 fn runLzmaFileDeclaredSinkLarger(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     const input = "declared count is published with a larger sink";
     const declared = input.len;
     var encoded: [512]u8 = undefined;
@@ -605,9 +587,8 @@ fn runLzmaFileDeclaredSinkLarger(r: *Runner) !void {
     if (!harness.allBytesEqual(output[declared..], 0xa5)) return error.GreaterTailChanged;
 }
 
-// A declared size is authoritative: an under-reporting header cuts
-// the range coder short, so the read must fail.
 fn runLzmaFileDeclaredLess(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     const input = "declared less than actual decoded count pattern";
     const declared = input.len - 1;
     var encoded: [512]u8 = undefined;
@@ -662,6 +643,7 @@ fn countingSourceCallback(c: *harness.Call) callconv(.c) u32 {
 }
 
 fn runLzmaFileSourceOnce(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     const input = "callback source consumed exactly once";
     var encoded: [512]u8 = undefined;
     setupLzma(r, harness.ids.lzma_file, 4096);
@@ -682,6 +664,7 @@ fn runLzmaFileSourceOnce(r: *Runner) !void {
 }
 
 fn runLzmaFileMarkerMode(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     const input = "marker-mode lzma-alone two-pass route";
     var encoded: [512]u8 = undefined;
     setupLzma(r, harness.ids.lzma_file, 4096);
@@ -742,6 +725,7 @@ fn runLzma2Empty(r: *Runner) !void {
 }
 
 fn runLzma2TrailingGarbage(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     const input = "trailing garbage after control_end";
     setupLzma(r, harness.ids.lzma2, 4096);
     r.input = input;
@@ -785,6 +769,7 @@ fn runLzma2SingleByte(r: *Runner) !void {
 }
 
 fn runLzma2PackBounds(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     var input: [512]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &input);
     setupLzma(r, harness.ids.lzma2, 4096);
@@ -835,6 +820,7 @@ fn runLzma2TruncatedHeader(r: *Runner) !void {
 }
 
 fn runLzma2CorruptPayload(r: *Runner) !void {
+    if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
     var input: [48]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &input);
     setupLzma(r, harness.ids.lzma2, 4096);
@@ -868,7 +854,6 @@ extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 const CLOCK_REALTIME = 0;
 
 fn nowNs() u64 {
-    // Failure path returns before any field is read, so undefined init is safe.
     var ts: Timespec = undefined;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
@@ -985,127 +970,11 @@ pub fn runScanTiming(r: *Runner) !void {
     });
 }
 
-fn abEncodeMatrix(r: *Runner, input: []const u8) !void {
-    try abEncodeAndWrite(r, harness.ids.lzma, 4096, 0, input, "lzma_hc.bin");
-    try abEncodeAndWrite(r, harness.ids.lzma, 4096, 1, input, "lzma_bt4.bin");
-    try abEncodeAndWrite(r, harness.ids.lzma2, 4096, 0, input, "lzma2_hc.bin");
-    try abEncodeAndWrite(r, harness.ids.lzma2, 4096, 1, input, "lzma2_bt4.bin");
-    try abEncodeAndWrite(r, harness.ids.xz, 4096, 0, input, "xz_hc.bin");
-    try abEncodeAndWrite(r, harness.ids.xz, 4096, 1, input, "xz_bt4.bin");
-}
-
-fn abEncodeAndWrite(r: *Runner, profile_id: harness.Id, dictionary: u64, finder: ?u64, input: []const u8, label: []const u8) !void {
-    const mode = if (abi.isIdEqual(profile_id, harness.ids.xz)) harness.mode_xz else harness.mode_stream;
-    harness.setup(r, profile_id, mode);
-    r.lzma_dictionary = dictionary;
-    r.input = input;
-    r.lzma_match_finder = finder;
-    steps.queryWrite(&lzmaParams, r) catch |err| {
-        std.debug.print("abEncodeAndWrite query failed: {s}, status {d}.\n", .{ label, r.status });
-        return err;
-    };
-    steps.writeSpan(&lzmaParams, r) catch |err| {
-        std.debug.print("abEncodeAndWrite write failed: {s}, status {d}.\n", .{ label, r.status });
-        return err;
-    };
-    try harness.abDumpEncoded(r, label);
-}
-
-fn runLzmaAbCorpus(r: *Runner) !void {
-    var input: [48]u8 = undefined;
-    for (0..4) |corpus_index| {
-        corpus.fillTiled(corpus_index, &input);
-        const suffix = try r.gpa.print("corpus_{d}", .{corpus_index});
-        defer r.gpa.free(suffix);
-        const dict: u64 = @max(input.len, 4096);
-        const lzma_hc = try r.gpa.print("{s}/lzma_hc.bin", .{suffix});
-        defer r.gpa.free(lzma_hc);
-        const lzma_bt4 = try r.gpa.print("{s}/lzma_bt4.bin", .{suffix});
-        defer r.gpa.free(lzma_bt4);
-        const lzma2_hc = try r.gpa.print("{s}/lzma2_hc.bin", .{suffix});
-        defer r.gpa.free(lzma2_hc);
-        const lzma2_bt4 = try r.gpa.print("{s}/lzma2_bt4.bin", .{suffix});
-        defer r.gpa.free(lzma2_bt4);
-        const xz_hc = try r.gpa.print("{s}/xz_hc.bin", .{suffix});
-        defer r.gpa.free(xz_hc);
-        const xz_bt4 = try r.gpa.print("{s}/xz_bt4.bin", .{suffix});
-        defer r.gpa.free(xz_bt4);
-        try abEncodeAndWrite(r, harness.ids.lzma, dict, 0, &input, lzma_hc);
-        try abEncodeAndWrite(r, harness.ids.lzma, dict, 1, &input, lzma_bt4);
-        try abEncodeAndWrite(r, harness.ids.lzma2, dict, 0, &input, lzma2_hc);
-        try abEncodeAndWrite(r, harness.ids.lzma2, dict, 1, &input, lzma2_bt4);
-        try abEncodeAndWrite(r, harness.ids.xz, dict, 0, &input, xz_hc);
-        try abEncodeAndWrite(r, harness.ids.xz, dict, 1, &input, xz_bt4);
-    }
-}
-
-fn runLzmaAbZeros(r: *Runner) !void {
-    const input: [1024]u8 = @splat(0);
-    try abEncodeAndWrite(r, harness.ids.lzma, 4096, 0, &input, "lzma_hc.bin");
-    try abEncodeAndWrite(r, harness.ids.lzma, 4096, 1, &input, "lzma_bt4.bin");
-}
-
-fn runLzmaAbSameByte(r: *Runner) !void {
-    const input: [1024]u8 = @splat(0xa5);
-    try abEncodeMatrix(r, &input);
-}
-
-fn runLzmaAbRandom(r: *Runner) !void {
-    var input: [1024]u8 = undefined;
-    var prng = std.Random.DefaultPrng.init(0xc09f10);
-    prng.fill(&input);
-    try abEncodeMatrix(r, &input);
-}
-
-fn runLzmaAbSparseRuns(r: *Runner) !void {
-    var input: [2048]u8 = undefined;
-    var i: usize = 0;
-    while (i < input.len) : (i += 64) {
-        const byte: u8 = @truncate((i / 64) + 1);
-        @memset(input[i..][0..@min(64, input.len - i)], byte);
-    }
-    try abEncodeMatrix(r, &input);
-}
-
-fn runLzmaAbText(r: *Runner) !void {
-    const pattern = "the quick brown fox jumps over the lazy dog 0123456789 ";
-    var input: [2000]u8 = undefined;
-    for (&input, 0..) |*b, i| b.* = pattern[i % pattern.len];
-    try abEncodeMatrix(r, &input);
-}
-
-fn runLzmaAbAlternating(r: *Runner) !void {
-    var input: [2048]u8 = undefined;
-    var i: usize = 0;
-    while (i < input.len) : (i += 32) {
-        const byte: u8 = if ((i / 32) & 1 == 0) @as(u8, 'a') + @as(u8, @truncate((i / 64) % 26)) else 0;
-        @memset(input[i..][0..@min(32, input.len - i)], byte);
-    }
-    try abEncodeMatrix(r, &input);
-}
-
-fn runLzmaAbZerosChunkBoundary(r: *Runner) !void {
-    var input: [(1 << 20) + 1024]u8 = undefined;
-    @memset(&input, 0);
-    try abEncodeAndWrite(r, harness.ids.lzma2, 1 << 20, 0, &input, "lzma2_hc.bin");
-    try abEncodeAndWrite(r, harness.ids.lzma2, 1 << 20, 1, &input, "lzma2_bt4.bin");
-    try abEncodeAndWrite(r, harness.ids.xz, 1 << 20, 0, &input, "xz_hc.bin");
-    try abEncodeAndWrite(r, harness.ids.xz, 1 << 20, 1, &input, "xz_bt4.bin");
-}
-
-fn runLzmaAbZerosDictionaryWrap(r: *Runner) !void {
-    var input: [(64 << 10) + 1]u8 = undefined;
-    @memset(&input, 0);
-    try abEncodeAndWrite(r, harness.ids.lzma, 64 << 10, 0, &input, "lzma_hc.bin");
-    try abEncodeAndWrite(r, harness.ids.lzma, 64 << 10, 1, &input, "lzma_bt4.bin");
-}
-
-// Output and encoded sizes repeat across every row; workspace stays per row.
-const lzma_base: harness.Spec = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 256, .encoded_size = 256 };
+const lzma_base: harness.Plan = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 256, .encoded_size = 256 };
 
 pub const scenarios = harness.scenarios(
     "lzma",
-    harness.specRows(lzma_base, &.{
+    harness.planRows(lzma_base, &.{
         .{ .label = "lzma roundtrip", .run = runLzma, .workspace_size = 1310720 },
         .{ .label = "lzma file", .run = runLzmaFile, .workspace_size = 1310720 },
         .{ .label = "lzma2 roundtrip", .run = runLzma2, .workspace_size = 3670016 },
@@ -1132,18 +1001,9 @@ pub const scenarios = harness.scenarios(
         .{ .name = "lzma2 mixed chunks", .run = runMixedChunks, .workspace_size = 48 * 1024 * 1024, .output_size = (64 << 10) + (2 << 20), .encoded_size = (1 << 20) + 4096 },
         .{ .name = "lzma2 copy floor", .run = runCopyFloor, .workspace_size = 3 * 1024 * 1024, .output_size = 48 << 10, .encoded_size = (48 << 10) + 2048 },
         .{ .name = "lzma2 oversize restore", .run = runOversizeRestore, .workspace_size = 240 * 1024 * 1024, .output_size = 142848 + 16, .encoded_size = 142848 + 4096 },
-        .{ .name = "lzma dictionary cap tentative", .run = runLzmaCap, .workspace_size = 1310720, .output_size = 16, .encoded_size = 256 },
-        .{ .name = "lzma2 dictionary cap tentative", .run = runLzma2Cap, .workspace_size = 3670016, .output_size = 16, .encoded_size = 256 },
+        .{ .name = "lzma dictionary cap provisional", .run = runLzmaCap, .workspace_size = 1310720, .output_size = 16, .encoded_size = 256 },
+        .{ .name = "lzma2 dictionary cap provisional", .run = runLzma2Cap, .workspace_size = 3670016, .output_size = 16, .encoded_size = 256 },
         .{ .name = "xz dictionary cap confirmed", .run = runXzCap, .workspace_size = 8 * 1024 * 1024, .output_size = 16, .encoded_size = 256 },
         .{ .name = "lzma2 scan timing", .run = runScanTiming, .workspace_size = 4 * 1024 * 1024, .output_size = 4 << 20, .encoded_size = 64 },
-        .{ .name = "lzma ab corpus", .run = runLzmaAbCorpus, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab zeros", .run = runLzmaAbZeros, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab same byte", .run = runLzmaAbSameByte, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab random", .run = runLzmaAbRandom, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab sparse runs", .run = runLzmaAbSparseRuns, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab text", .run = runLzmaAbText, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab alternating", .run = runLzmaAbAlternating, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab zeros chunk boundary", .run = runLzmaAbZerosChunkBoundary, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
-        .{ .name = "lzma ab zeros dictionary wrap", .run = runLzmaAbZerosDictionaryWrap, .workspace_size = 680 * 1024 * 1024, .output_size = 16, .encoded_size = 1 << 20, .suite = "lzma_ab" },
     },
 );

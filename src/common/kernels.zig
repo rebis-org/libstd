@@ -3,11 +3,8 @@ const std = @import("std");
 
 const build_options = @import("options");
 
-// NEON is baseline on aarch64; the x86_64 vector ladder measured slower
-// than word-at-a-time copy under x86_64_v2.
 pub const vector_match_copy = !build_options.portable and builtin.target.cpu.arch == .aarch64;
 
-// One shared short-run copy, one comptime answer for the wide path.
 pub inline fn splatShort(dst: []u8, byte: u8) void {
     if (dst.len < 16) {
         for (dst) |*out| out.* = byte;
@@ -35,8 +32,6 @@ pub const CopyMatchCfg = struct {
     short_one: enum { byte_widen, memset } = .byte_widen,
 };
 
-// Short copies dominate, so inline ladders avoid per-call memcpy/memset overhead.
-// Wrappers gate length and supply their own fallback.
 fn copyChunked(window: []u8, out_off: usize, src_off: usize, copy_len: usize, comptime width: usize) void {
     var pos: usize = 0;
     while (pos + width <= copy_len) : (pos += width) {
@@ -52,7 +47,6 @@ pub inline fn copyMatchCore(comptime cfg: CopyMatchCfg, window: []u8, out_off: u
     if (distance >= copy_len) {
         copyShort16(window[out_off..][0..copy_len], window[src_off..][0..copy_len]);
     } else if (distance >= 16) {
-        // Chunks read only finalized bytes. The last chunk overlaps.
         copyChunked(window, out_off, src_off, copy_len, 16);
     } else if (distance >= 8) {
         copyChunked(window, out_off, src_off, copy_len, 8);
@@ -62,7 +56,6 @@ pub inline fn copyMatchCore(comptime cfg: CopyMatchCfg, window: []u8, out_off: u
         } else {
             switch (cfg.short_one) {
                 .byte_widen => {
-                    // Word widening beats a memset call at this size.
                     const repeated: u64 = @as(u64, window[src_off]) * 0x0101_0101_0101_0101;
                     if (copy_len >= 8) {
                         std.mem.writeInt(u64, window[out_off..][0..8], repeated, .little);
@@ -134,8 +127,6 @@ pub inline fn copyShort16(dst: []u8, src: []const u8) void {
     }
 }
 
-// Widen the period to at least one word, then copy word-at-a-time over
-// finalized bytes.
 fn copyMatchPeriodWiden(window: []u8, out_off: usize, distance: usize, copy_len: usize) void {
     var done: usize = 0;
     var period: usize = distance;

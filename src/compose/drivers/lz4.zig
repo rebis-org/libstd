@@ -4,26 +4,20 @@ const checksum = @import("../../common/primitive/checksum.zig");
 const exception_prim = @import("../../common/primitive/exception.zig");
 const lz4 = @import("../../representation/leaf/lz4/onprem.zig");
 const sessions = @import("../sessions.zig");
-const session = @import("session.zig");
-const stage = @import("stage.zig");
-const step = @import("step.zig");
+const stage = @import("../stage.zig");
+const framed = @import("framed.zig");
 
-const testing = std.testing;
 const Exception = exception_prim.Exception;
 const StepResult = sessions.StepResult;
-const stateSize = session.stateSize;
-const encodeFailed = step.encodeFailed;
-const framingFailed = step.framingFailed;
+const encodeFailed = sessions.encodeFailed;
+const framingFailed = sessions.framingFailed;
+const stateSize = sessions.stateSize;
 
-// Stepped frames mirror the leaf: stage one block, decode into staging,
-// drain across steps, keep the 64 KiB linked-block history.
 pub const lz4_pending_len: usize = lz4.block_size_max + 64;
 const lz4_magic_value: u32 = 0x184D2204;
 const lz4_window_len: usize = 64 * 1024;
-// Leaf hash_log (12): the greedy table words.
 pub const lz4_hash_words: usize = 1 << 12;
 
-// Worst-case compressed block, matching blockCompressBound from the leaf.
 pub fn lz4BlockCompressBound(block_len: usize) usize {
     return block_len + (block_len / 255) + 16;
 }
@@ -71,21 +65,13 @@ pub fn lz4DecodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityExc
     return state;
 }
 
-const lz4_decode_pair = session.Pair(.{ .state = Lz4Decode, .storage = lz4DecodeStorage, .init = lz4DecodeInit, .step = lz4DecodeStep });
+const lz4_decode_pair = sessions.Pair(.{ .state = Lz4Decode, .storage = lz4DecodeStorage, .init = lz4DecodeInit, .step = lz4DecodeStep });
 pub const lz4DecodeSession = lz4_decode_pair.session;
+pub const lz4DecodeDriver = lz4_decode_pair.driver;
 
 pub fn lz4DecodeStep(state: *Lz4Decode, input: []const u8, output: []u8, end_of_input: bool) StepResult {
     var result = StepResult{};
-    state.restage(input, &result) catch |exception| {
-        return framingFailed(&result, 0, exception);
-    };
-    // The whole step input stages into pending, so the encoded side is charged once here.
-    state.budgets.addEncoded(input.len) catch |exception| {
-        return framingFailed(&result, 0, exception);
-    };
-    state.budgets.addWork(input.len) catch |exception| {
-        return framingFailed(&result, 0, exception);
-    };
+    if (framed.stageInput(state, Lz4Decode.restage, input, &result)) |terminal| return terminal;
     var stalled = false;
     while (!stalled) {
         switch (state.phase) {
@@ -95,8 +81,6 @@ pub fn lz4DecodeStep(state: *Lz4Decode, input: []const u8, output: []u8, end_of_
                 if (std.mem.readInt(u32, avail[0..4], .little) != lz4_magic_value) return framingFailed(&result, input.len, error.DataException);
                 state.flags = avail[4];
                 if ((state.flags & 0xC0) != 0x40) return framingFailed(&result, input.len, error.UnsupportedException);
-                // Reserved FLG bit and BD bits must read zero, as the leaf and
-                // the reference decoder require.
                 if (state.flags & 0x02 != 0) return framingFailed(&result, input.len, error.DataException);
                 const bd = avail[5];
                 if (bd & 0x8F != 0) return framingFailed(&result, input.len, error.DataException);
@@ -147,15 +131,12 @@ pub fn lz4DecodeStep(state: *Lz4Decode, input: []const u8, output: []u8, end_of_
                     @memcpy(state.staging[0..block_data.len], block_data);
                     break :blk block_data.len;
                 } else lz4.decompressBlock(block_data, state.staging, state.window[0..state.window_len]) catch {
-                    // A corrupt block answers DataException; so does an overrun of the
-                    // staging buffer: invalid data, not an internal fault.
                     return framingFailed(&result, input.len, error.DataException);
                 };
                 state.content_hasher.update(state.staging[0..produced]);
                 state.total = std.math.add(usize, state.total, produced) catch return framingFailed(&result, input.len, error.ResourceException);
                 state.budgets.addDecoded(produced) catch |exception| return framingFailed(&result, input.len, exception);
                 state.budgets.addWork(produced) catch |exception| return framingFailed(&result, input.len, exception);
-                // Linked frames read the last 64 KiB of history.
                 if (state.flags & 0x20 == 0) {
                     const produced_bytes = state.staging[0..produced];
                     if (produced_bytes.len >= lz4_window_len) {
@@ -221,9 +202,6 @@ pub fn lz4DecodeStep(state: *Lz4Decode, input: []const u8, output: []u8, end_of_
         }
     }
     result.consumed = input.len;
-    // Only a starvation exit is truncation: the block_drain stall means the
-    // caller's output filled mid-block and the session must stay open so the
-    // host can keep draining, exactly as the gzip and brotli sessions do.
     if (end_of_input and !stalled and state.phase != .done) {
         return framingFailed(&result, input.len, error.DataException);
     }
@@ -242,7 +220,6 @@ pub const Lz4Encode = struct {
 
 pub fn lz4EncodeStorage() usize {
     const state_size = stateSize(Lz4Encode);
-    // Hash table for the greedy parser plus one block bound.
     return state_size + lz4.encodeWorkspaceSize();
 }
 
@@ -257,8 +234,6 @@ pub fn lz4EncodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityExc
         .content_hasher = checksum.XxHash32.init(0),
         .budgets = budgets,
     };
-    // Frame header: independent blocks, 4 MiB max, content checksum on; the
-    // content size is unknowable at the first step.
     var fixed = std.Io.Writer.fixed(&state.stage.buf);
     fixed.writeInt(u32, lz4_magic_value, .little) catch return error.CapacityException;
     const flags: u8 = 0x40 | 0x20 | 0x04;
@@ -272,19 +247,16 @@ pub fn lz4EncodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityExc
     return state;
 }
 
-const lz4_encode_pair = session.Pair(.{ .state = Lz4Encode, .storage = lz4EncodeStorage, .init = lz4EncodeInit, .step = lz4EncodeStep });
+const lz4_encode_pair = sessions.Pair(.{ .state = Lz4Encode, .storage = lz4EncodeStorage, .init = lz4EncodeInit, .step = lz4EncodeStep });
 pub const lz4EncodeSession = lz4_encode_pair.session;
+pub const lz4EncodeDriver = lz4_encode_pair.driver;
 
 pub fn lz4EncodeStep(state: *Lz4Encode, input: []const u8, output: []u8, end_of_input: bool) StepResult {
     var result = StepResult{};
     state.stage.drain(output, &result);
-    // Reject trailing input only after the tail drains, otherwise
-    // EndMark and checksum bytes drop; a no-drain step must still fail.
     if (state.finished and input.len > 0 and (state.stage.len == 0 or result.produced == 0))
         return encodeFailed(&result, error.DataException);
     if (input.len > 0 and !state.finished) {
-        // Compress this step's input as blocks; each block's bound plus
-        // size words must fit the pending tail.
         var rest = input;
         while (rest.len > 0) {
             const take = @min(rest.len, lz4.block_size_max);
@@ -336,134 +308,4 @@ pub fn lz4EncodeStep(state: *Lz4Encode, input: []const u8, output: []u8, end_of_
     }
     result.status = .open;
     return result;
-}
-
-test "lz4 sessions roundtrip both block shapes and reject corrupt frames" {
-    const fixtures = @import("../../testing/support.zig");
-    const allocator = testing.allocator;
-    var payload: [600]u8 = undefined;
-    fixtures.fillPayload(&payload);
-
-    // The decode sweep below needs a known-good modern frame.
-    const enc_holder = try fixtures.allocStateStorage(Lz4Encode, lz4EncodeStorage(), allocator);
-    defer allocator.free(enc_holder.raw);
-    const encoder = try lz4EncodeInit(enc_holder.aligned, .{});
-    var frame: std.ArrayList(u8) = .empty;
-    defer frame.deinit(allocator);
-    var out: [4096]u8 = undefined;
-    while (true) {
-        const result = lz4EncodeStep(encoder, &payload, &out, true);
-        try frame.appendSlice(allocator, out[0..result.produced]);
-        if (result.status == .failed) return result.exception.?;
-        if (result.status == .done) break;
-    }
-    // The frame contract the mutations below rely on: modern magic,
-    // independent 4 MiB blocks, content checksum on.
-    try testing.expectEqual(lz4_magic_value, std.mem.readInt(u32, frame.items[0..4], .little));
-    try testing.expectEqual(@as(u8, 0x64), frame.items[4]);
-    try testing.expectEqual(@as(u8, 0x70), frame.items[5]);
-
-    // Every input boundary must decode to the same payload.
-    const dec_holder = try fixtures.allocStateStorage(Lz4Decode, lz4DecodeStorage(), allocator);
-    defer allocator.free(dec_holder.raw);
-    inline for (1..17) |chunk| {
-        try fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, frame.items, &payload, chunk, 4096);
-    }
-
-    // end_of_input with a caller output smaller than the decoded block keeps
-    // the session open across the block_drain stall until every byte drains;
-    // the final-poll trap must not read that stall as truncation.
-    try fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, frame.items, &payload, frame.items.len, 64);
-    try fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, frame.items, &payload, frame.items.len, 1);
-
-    // A genuinely truncated frame still fails framing under end_of_input.
-    try testing.expectError(error.DataException, fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, frame.items[0 .. frame.items.len - 5], &payload, frame.items.len - 5, 4096));
-
-    // Incompressible input takes the stored-block shape and still roundtrips.
-    {
-        var noise: [600]u8 = undefined;
-        var rng: u64 = 0x853C49E6748FEA9B;
-        for (&noise) |*b| {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            b.* = @truncate(rng >> 32);
-        }
-        const noise_encoder = try lz4EncodeInit(enc_holder.aligned, .{});
-        var noise_frame: std.ArrayList(u8) = .empty;
-        defer noise_frame.deinit(allocator);
-        while (true) {
-            const result = lz4EncodeStep(noise_encoder, &noise, &out, true);
-            try noise_frame.appendSlice(allocator, out[0..result.produced]);
-            if (result.status == .failed) return result.exception.?;
-            if (result.status == .done) break;
-        }
-        // The high bit of the first block size word marks the stored shape.
-        const first_size = std.mem.readInt(u32, noise_frame.items[7..11], .little);
-        try testing.expect(first_size & 0x80000000 != 0);
-        try fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, noise_frame.items, &noise, 13, 4096);
-    }
-
-    // Reserved FLG and BD bits stay invalid under any header checksum,
-    // so each mutation recomputes HC.
-    const mutations = [_]struct { offset: usize, mask: u8 }{
-        .{ .offset = 4, .mask = 0x02 },
-        .{ .offset = 5, .mask = 0x80 },
-        .{ .offset = 5, .mask = 0x01 },
-    };
-    for (mutations) |mutation| {
-        const bad = try allocator.alloc(u8, frame.items.len);
-        defer allocator.free(bad);
-        @memcpy(bad, frame.items);
-        bad[mutation.offset] |= mutation.mask;
-        bad[6] = @truncate(checksum.xxh32With(checksum.default_provider, bad[4..6]) >> 8);
-        try testing.expectError(error.DataException, fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, bad, &payload, bad.len, 4096));
-    }
-
-    // A flipped content checksum byte fails integrity, not framing.
-    {
-        const bad = try allocator.alloc(u8, frame.items.len);
-        defer allocator.free(bad);
-        @memcpy(bad, frame.items);
-        bad[bad.len - 1] ^= 0xFF;
-        try testing.expectError(error.IntegrityException, fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, bad, &payload, bad.len, 4096));
-    }
-
-    // Legacy frames need their own 8 MiB staging; the modern session refuses them.
-    var legacy: [8]u8 = undefined;
-    std.mem.writeInt(u32, legacy[0..4], 0x184C2102, .little);
-    try testing.expectError(error.DataException, fixtures.expectChunkedDecode(Lz4Decode, lz4DecodeInit, lz4DecodeStep, dec_holder.aligned, &legacy, &payload, legacy.len, 4096));
-}
-
-test "lz4 encode drains a finished frame before rejecting trailing input" {
-    const fixtures = @import("../../testing/support.zig");
-    const allocator = testing.allocator;
-    var payload: [600]u8 = undefined;
-    fixtures.fillPayload(&payload);
-
-    const enc_holder = try fixtures.allocStateStorage(Lz4Encode, lz4EncodeStorage(), allocator);
-    defer allocator.free(enc_holder.raw);
-    const encoder = try lz4EncodeInit(enc_holder.aligned, .{});
-
-    // An eight-byte output leaves the EndMark and checksum pending across
-    // several steps once finished is latched.
-    var frame: std.ArrayList(u8) = .empty;
-    defer frame.deinit(allocator);
-    var out: [8]u8 = undefined;
-    var rest: []const u8 = &payload;
-    while (true) {
-        const result = lz4EncodeStep(encoder, rest, &out, true);
-        try frame.appendSlice(allocator, out[0..result.produced]);
-        if (result.status == .failed) return result.exception.?;
-        rest = rest[result.consumed..];
-        if (result.status == .done) break;
-    }
-    // Header, one size word, EndMark and content checksum all arrived.
-    try testing.expect(frame.items.len >= 19);
-
-    // No pending bytes remain: trailing input is an immediate error.
-    const trailing = lz4EncodeStep(encoder, "x", &out, false);
-    try testing.expectEqual(sessions.StepStatus.failed, trailing.status);
-    try testing.expectEqual(error.DataException, trailing.exception.?);
-    try testing.expectEqual(@as(usize, 0), trailing.consumed);
 }

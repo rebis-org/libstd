@@ -1,3 +1,5 @@
+const std = @import("std");
+
 pub const block = @import("block.zig");
 pub const contract = @import("contract.zig");
 pub const diagnostic = @import("diagnostic.zig");

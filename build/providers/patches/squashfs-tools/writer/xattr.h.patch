@@ -1,0 +1,23 @@
+diff --git i/squashfs-tools/xattr.h w/squashfs-tools/xattr.h
+index 67270bc..8bae277 100644
+--- i/squashfs-tools/xattr.h
++++ w/squashfs-tools/xattr.h
+@@ -90,11 +90,18 @@ static inline int write_xattr(char *pathname, unsigned int xattr)
+ }
+ #endif
+ extern int get_xattrs(int, struct squashfs_super_block *);
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++struct stdk_sqw_context;
++extern int read_xattrs(struct stdk_sqw_context *ctx, void *dir_ent, int type);
++extern long long write_xattrs(struct stdk_sqw_context *ctx);
++extern struct prefix prefix_table[];
++#else
+ extern int read_xattrs(void *, int type);
+ extern long long write_xattrs();
+ extern void save_xattrs();
+ extern void restore_xattrs();
+ extern unsigned int xattr_bytes, total_xattr_bytes;
++#endif
+ extern unsigned int read_xattrs_from_disk(int, struct squashfs_super_block *, int, long long *);
+ extern struct xattr_list *get_xattr(int, unsigned int *, int *);
+ extern void free_xattr(struct xattr_list *, int);

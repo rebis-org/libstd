@@ -55,15 +55,8 @@ static jint checked_len(JNIEnv *env, jbyteArray array, jint len,
 	return len;
 }
 
-/*
- * The JVM resolves every symbol below by its JNI-mandated name
- * (Java_<package>_<class>_<method> from dev.stdk.StdK), needs external
- * linkage, and calls each entry with the exact parameter list declared by
- * the Java native method, so the naming, internal-linkage, and
- * swappable-parameters rules cannot apply to the JNI surface.
- */
 /* NOLINTBEGIN(bugprone-easily-swappable-parameters) */
-/* NOLINTNEXTLINE(misc-use-internal-linkage,readability-identifier-naming) */
+/* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionStorage(JNIEnv *env,
 							  jclass cls,
 							  jstring component,
@@ -86,7 +79,7 @@ JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionStorage(JNIEnv *env,
 }
 
 /* NOLINTBEGIN(bugprone-easily-swappable-parameters) */
-/* NOLINTNEXTLINE(misc-use-internal-linkage,readability-identifier-naming) */
+/* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionCreate(
 	JNIEnv *env, jclass cls, jstring component, jstring verb,
 	jlong max_encoded, jlong max_decoded, jlong max_work, jlong max_entries)
@@ -126,7 +119,7 @@ JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionCreate(
 	return (jlong)storage;
 }
 
-/* NOLINTNEXTLINE(misc-use-internal-linkage,readability-identifier-naming) */
+/* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT jint JNICALL Java_dev_stdk_StdK_nativeSessionStep(
 	JNIEnv *env, jclass cls, jlong session, jbyteArray input,
 	jint input_len, jbyteArray output, jint output_len,
@@ -200,7 +193,7 @@ JNIEXPORT jint JNICALL Java_dev_stdk_StdK_nativeSessionStep(
 	return (jint)ret;
 }
 
-/* NOLINTNEXTLINE(misc-use-internal-linkage,readability-identifier-naming) */
+/* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT jint JNICALL Java_dev_stdk_StdK_nativeSessionFailure(
 	JNIEnv *env, jclass cls, jlong session, jlongArray status_and_detail)
 {
@@ -222,7 +215,7 @@ JNIEXPORT jint JNICALL Java_dev_stdk_StdK_nativeSessionFailure(
 	return (jint)ret;
 }
 
-/* NOLINTNEXTLINE(misc-use-internal-linkage,readability-identifier-naming) */
+/* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT jint JNICALL Java_dev_stdk_StdK_nativeSessionDestroy(JNIEnv *env,
 							       jclass cls,
 							       jlong session)
@@ -234,20 +227,19 @@ JNIEXPORT jint JNICALL Java_dev_stdk_StdK_nativeSessionDestroy(JNIEnv *env,
 	return (jint)stdk_session_destroy(session_ptr);
 }
 
-/* NOLINTNEXTLINE(misc-use-internal-linkage,readability-identifier-naming) */
+/* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT void JNICALL Java_dev_stdk_StdK_nativeSessionFree(JNIEnv *env,
 							    jclass cls,
 							    jlong storage)
 {
 	(void)env;
 	(void)cls;
-	/* JNI jlong and pointer interop is inherently integer-to-pointer. */
 	void *storage_ptr =
 		(void *)storage; /* NOLINT(performance-no-int-to-ptr) */
 	free(storage_ptr);
 }
 
-/* NOLINTNEXTLINE(misc-use-internal-linkage,readability-identifier-naming) */
+/* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT jstring JNICALL Java_dev_stdk_StdK_sessionCatalog(JNIEnv *env,
 							    jclass cls)
 {

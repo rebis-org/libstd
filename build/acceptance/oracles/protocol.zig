@@ -14,7 +14,6 @@ fn setup(r: *Runner) !void {
 
 fn discoveryCapacity(r: *Runner) !void {
     var small_buffer: [4]u8 = @splat(0xa5);
-    // Written by capacityDiagnostic below before any read.
     var required: harness.Node = undefined;
     var available: harness.Node = undefined;
     var diagnostic = harness.capacityDiagnostic(harness.ids.diagnostic_required_capacity, harness.ids.diagnostic_available_capacity, &required, &available);
@@ -158,8 +157,6 @@ fn readOnlyReject(r: *Runner) !void {
     }, .{ .profile = false }, abi.Status.unsupported, &output);
 }
 
-// A write whose sink never declared the write bit must refuse before the
-// hook stages or publishes a single byte.
 fn sinkWriteBitReject(r: *Runner) !void {
     const input = "no write bit";
     var output: [16]u8 = @splat(0xa5);

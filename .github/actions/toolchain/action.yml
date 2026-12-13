@@ -10,3 +10,20 @@ runs:
       with:
         install: true
         cache: ${{ github.ref == 'refs/heads/main' }}
+    - name: Install the host LLVM tools
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        for formula in llvm llvm@20; do
+          prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+          if [ -x "$prefix/bin/llvm-objcopy" ] && [ -x "$prefix/bin/llvm-nm" ]; then
+            echo "Using the image LLVM at $prefix."
+            "$prefix/bin/llvm-objcopy" --version
+            "$prefix/bin/llvm-nm" --version
+            exit 0
+          fi
+        done
+        echo "The image carries no LLVM keg; installing the formula." >&2
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+        "$(brew --prefix llvm)/bin/llvm-objcopy" --version
+        "$(brew --prefix llvm)/bin/llvm-nm" --version

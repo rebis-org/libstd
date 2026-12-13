@@ -4,7 +4,6 @@ const kernel = @import("kernel");
 const contract = @import("interface").contract;
 const surface = @import("interface").surface;
 
-// Enumeration must cover class-shaped verbs and omit absent components (miss maps to unsupported).
 const CatalogEntry = struct {
     name: []const u8,
     kind: []const u8,
@@ -71,16 +70,15 @@ pub fn main(init: std.process.Init) !void {
         catalog_profiles += 1;
         for (&mapping) |pair| {
             if (std.mem.eql(u8, entry.name, pair.profile)) {
-                check(kernel.discovery.findByName(pair.component) != null, pair.profile);
+                check(kernel.catalog.findByName(pair.component) != null, pair.profile);
             }
         }
     }
-    // One profile row per component plus descriptor-less protocol fixtures.
-    const all = kernel.discovery.enumerate();
+    const all = kernel.catalog.enumerate();
     check(catalog_profiles == all.len, "catalog profile count");
     check(all.len == 45, "descriptor count");
     for (all) |*descriptor| {
-        check(kernel.discovery.findById(descriptor.id) == descriptor, "id lookup round trip");
+        check(kernel.catalog.findById(descriptor.id) == descriptor, "id lookup round trip");
     }
 
     for (all) |*descriptor| {
@@ -96,10 +94,8 @@ pub fn main(init: std.process.Init) !void {
         check(!missing_non_encode, descriptor.name);
     }
 
-    check(kernel.discovery.findByName("absent-component") == null, "absent lookup omitted");
+    check(kernel.catalog.findByName("absent-component") == null, "absent lookup omitted");
 
-    // The surface crossing reports the boundary's frozen vocabulary, so one
-    // status decoder serves both entry points.
     check(surface.status_ok == kernel.envelope.Status.ok, "surface ok matches the boundary status");
     check(surface.status_invalid_call == kernel.envelope.Status.invalid_call, "surface invalid_call matches the boundary status");
     check(surface.status_resource_limit == kernel.envelope.Status.resource_limit, "surface resource_limit matches the boundary status");

@@ -8,6 +8,6 @@
     },
     .capabilities = .{},
     .sizing = "unavailable",
-    .commit = "tentative",
+    .commit = "irreversible",
     .limits = .{ .window = 0, .block = 0, .history = 0 },
 }

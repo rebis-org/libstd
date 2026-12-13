@@ -71,6 +71,111 @@ typedef uint32_t (*stdk_call_signature)(stdk_call_envelope *);
 	CHECK(OFFSET, stdk_call_envelope, callback, 64);                       \
 	CHECK(OFFSET, stdk_call_envelope, callback_context, 72);               \
 	CHECK(OFFSET, stdk_call_envelope, reserved, 80);                       \
+	CHECK(TYPE, ((struct stdk_foreign_version_info *)0)->structure_size,   \
+	      uint32_t);                                                       \
+	CHECK(TYPE, ((struct stdk_foreign_version_info *)0)->abi_version,      \
+	      uint32_t);                                                       \
+	CHECK(TYPE,                                                            \
+	      ((struct stdk_foreign_version_info *)0)->descriptor_version,     \
+	      uint32_t);                                                       \
+	CHECK(TYPE, ((struct stdk_foreign_version_info *)0)->provider_mask,    \
+	      uint32_t);                                                       \
+	CHECK(TYPE, ((struct stdk_foreign_version_info *)0)->library_count,    \
+	      uint32_t);                                                       \
+	CHECK(SIZE, struct stdk_foreign_version_info,                          \
+	      STDK_SIZEOF_FOREIGN_VERSION);                                    \
+	CHECK(OFFSET, struct stdk_foreign_version_info, abi_version, 4);       \
+	CHECK(OFFSET, struct stdk_foreign_version_info, descriptor_version,    \
+	      8);                                                              \
+	CHECK(OFFSET, struct stdk_foreign_version_info, provider_mask, 12);    \
+	CHECK(OFFSET, struct stdk_foreign_version_info, library_count, 16);    \
+	CHECK(TYPE, ((struct stdk_foreign_query_request *)0)->output,          \
+	      uint8_t *);                                                      \
+	CHECK(TYPE, ((struct stdk_foreign_query_request *)0)->output_capacity, \
+	      uint64_t);                                                       \
+	CHECK(TYPE, ((struct stdk_foreign_query_request *)0)->output_length,   \
+	      uint64_t *);                                                     \
+	CHECK(TYPE, ((struct stdk_foreign_query_request *)0)->output_required, \
+	      uint64_t *);                                                     \
+	CHECK(TYPE, ((struct stdk_foreign_query_request *)0)->diagnostic,      \
+	      uint8_t *);                                                      \
+	CHECK(TYPE,                                                            \
+	      ((struct stdk_foreign_query_request *)0)->diagnostic_capacity,   \
+	      uint64_t);                                                       \
+	CHECK(TYPE,                                                            \
+	      ((struct stdk_foreign_query_request *)0)->diagnostic_length,     \
+	      uint64_t *);                                                     \
+	CHECK(SIZE, struct stdk_foreign_query_request,                         \
+	      STDK_SIZEOF_FOREIGN_QUERY);                                      \
+	CHECK(OFFSET, struct stdk_foreign_query_request, provider, 8);         \
+	CHECK(OFFSET, struct stdk_foreign_query_request, library, 12);         \
+	CHECK(OFFSET, struct stdk_foreign_query_request, kind, 16);            \
+	CHECK(OFFSET, struct stdk_foreign_query_request, output, 24);          \
+	CHECK(OFFSET, struct stdk_foreign_query_request, output_capacity, 32); \
+	CHECK(OFFSET, struct stdk_foreign_query_request, output_length, 40);   \
+	CHECK(OFFSET, struct stdk_foreign_query_request, output_required, 48); \
+	CHECK(OFFSET, struct stdk_foreign_query_request, diagnostic, 56);      \
+	CHECK(OFFSET, struct stdk_foreign_query_request, diagnostic_capacity,  \
+	      64);                                                             \
+	CHECK(OFFSET, struct stdk_foreign_query_request, diagnostic_length,    \
+	      72);                                                             \
+	CHECK(OFFSET, struct stdk_foreign_query_request, reserved_tail, 80);   \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->arguments,        \
+	      const uint8_t *);                                                \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->arguments_length, \
+	      uint64_t);                                                       \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->output,           \
+	      uint8_t *);                                                      \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->output_capacity,  \
+	      uint64_t);                                                       \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->output_length,    \
+	      uint64_t *);                                                     \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->output_required,  \
+	      uint64_t *);                                                     \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->diagnostic,       \
+	      uint8_t *);                                                      \
+	CHECK(TYPE,                                                            \
+	      ((struct stdk_foreign_call_request *)0)->diagnostic_capacity,    \
+	      uint64_t);                                                       \
+	CHECK(TYPE,                                                            \
+	      ((struct stdk_foreign_call_request *)0)->diagnostic_length,      \
+	      uint64_t *);                                                     \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->workspace,        \
+	      uint8_t *);                                                      \
+	CHECK(TYPE,                                                            \
+	      ((struct stdk_foreign_call_request *)0)->workspace_capacity,     \
+	      uint64_t);                                                       \
+	CHECK(SIZE, struct stdk_foreign_call_request,                          \
+	      STDK_SIZEOF_FOREIGN_CALL);                                       \
+	CHECK(OFFSET, struct stdk_foreign_call_request, arguments, 24);        \
+	CHECK(OFFSET, struct stdk_foreign_call_request, arguments_length, 32); \
+	CHECK(OFFSET, struct stdk_foreign_call_request, output, 40);           \
+	CHECK(OFFSET, struct stdk_foreign_call_request, output_capacity, 48);  \
+	CHECK(OFFSET, struct stdk_foreign_call_request, output_length, 56);    \
+	CHECK(OFFSET, struct stdk_foreign_call_request, output_required, 64);  \
+	CHECK(OFFSET, struct stdk_foreign_call_request, diagnostic, 72);       \
+	CHECK(OFFSET, struct stdk_foreign_call_request, diagnostic_capacity,   \
+	      80);                                                             \
+	CHECK(OFFSET, struct stdk_foreign_call_request, diagnostic_length,     \
+	      88);                                                             \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->callback,         \
+	      stdk_foreign_callback);                                          \
+	CHECK(TYPE, ((struct stdk_foreign_call_request *)0)->callback_context, \
+	      void *);                                                         \
+	CHECK(OFFSET, struct stdk_foreign_call_request, workspace, 96);        \
+	CHECK(OFFSET, struct stdk_foreign_call_request, workspace_capacity,    \
+	      104);                                                            \
+	CHECK(OFFSET, struct stdk_foreign_call_request, callback, 112);        \
+	CHECK(OFFSET, struct stdk_foreign_call_request, callback_context,      \
+	      120);                                                            \
+	CHECK(VALUE, STDK_FOREIGN_ABI_VERSION, 1);                             \
+	CHECK(VALUE, STDK_FOREIGN_DESCRIPTOR_VERSION, 1);                      \
+	CHECK(VALUE, STDK_FOREIGN_QUERY_LIBRARIES, 0);                         \
+	CHECK(VALUE, STDK_FOREIGN_QUERY_FUNCTIONS, 1);                         \
+	CHECK(VALUE, STDK_FOREIGN_QUERY_LAYOUTS, 2);                           \
+	CHECK(VALUE, STDK_FOREIGN_QUERY_ENUMS, 3);                             \
+	CHECK(VALUE, STDK_FOREIGN_QUERY_CONSTANTS, 4);                         \
+	CHECK(VALUE, STDK_FOREIGN_QUERY_UNSUPPORTED, 5);                       \
 	CHECK(VALUE, STDK_ABI_EPOCH, 9);                                       \
 	CHECK(VALUE, STDK_STATUS_OK, 0);                                       \
 	CHECK(VALUE, STDK_STATUS_INVALID_CALL, 1);                             \

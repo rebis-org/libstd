@@ -1,5 +1,3 @@
-// One runner per decode surface, shared by smoke and campaign; nothing touches std.testing, so the campaign binary links this table.
-
 const std = @import("std");
 
 const checksum = @import("../../common/primitive/checksum.zig");
@@ -31,10 +29,9 @@ const squashfs = @import("../../representation/volume/squashfs/onprem.zig");
 const corpus = @import("corpus.zig");
 const Exception = @import("../../common/primitive/exception.zig").Exception;
 
-// Input stays small so structure-aware mutation stays cheap; the bound sizes
-// only fuzz scratch (256 KiB for wrapped windows).
 pub const max_input = 16 * 1024;
 const max_output = 256 * 1024;
+const age_scratch_size = 64 * 1024;
 
 pub fn runGzip(data: []const u8) anyerror!void {
     var history: [gzip.deflate_history_size]u8 = undefined;
@@ -44,7 +41,7 @@ pub fn runGzip(data: []const u8) anyerror!void {
 }
 
 pub fn runZlib(data: []const u8) anyerror!void {
-    var history: [32768]u8 = undefined;
+    var history: [zlib.deflate_history_size]u8 = undefined;
     var out: [max_output]u8 = undefined;
     var sink = std.Io.Writer.fixed(&out);
     _ = zlib.decode(data, &sink, &history, checksum.default_provider) catch {};
@@ -89,11 +86,9 @@ pub fn runLzmaAlone(data: []const u8) anyerror!void {
 pub fn runBzip2(data: []const u8) anyerror!void {
     var out: [max_output]u8 = undefined;
     const size = bzip2.decodeWorkspaceSizeFor(data) catch return;
-    // The BZh9 workspace is ~4.7 MiB; cap fuzz scratch at 8 MiB so every
-    // block size stays reachable.
     const scratch = try std.heap.page_allocator.alloc(u8, @min(size, 8 << 20));
     defer std.heap.page_allocator.free(scratch);
-    _ = bzip2.decode(data, &out, scratch, checksum.default_provider) catch {};
+    _ = bzip2.decode(data, &out, scratch, .{ .provider = checksum.default_provider }) catch {};
 }
 
 pub fn runSevenZip(data: []const u8) anyerror!void {
@@ -101,10 +96,10 @@ pub fn runSevenZip(data: []const u8) anyerror!void {
     defer std.heap.page_allocator.free(backing);
     var cause: crypto.FailureCause = .none;
     var workspace = try io.Workspace.init(backing.ptr, backing.len);
-    const count = sevenzip.sevenZipInspectCountEx(data, &workspace, .{}, &.{ .failure_cause = &cause }) catch return;
+    const count = sevenzip.inspectCount(data, &workspace, .{}, &.{ .failure_cause = &cause }) catch return;
     if (count == 0) return;
     var workspace2 = try io.Workspace.init(backing.ptr, backing.len);
-    _ = sevenzip.sevenZipInspectOrdinalEx(data, &workspace2, .{}, 0, &.{ .failure_cause = &cause }) catch {};
+    _ = sevenzip.inspectOrdinal(data, &workspace2, .{}, 0, &.{ .failure_cause = &cause }) catch {};
 }
 
 pub fn runZip(data: []const u8) anyerror!void {
@@ -124,8 +119,7 @@ pub fn runRar(data: []const u8) anyerror!void {
     var window: [1 << 20]u8 = undefined;
     var table_pool: [rar.table_pool_words]u16 = undefined;
     var state_store: [(rar.max_unpacker_bytes + 7) / 8]u64 = undefined;
-    var pending50: [rar.max_pending50]rar.PendingFilter50 = undefined;
-    var pending29: [rar.max_pending29]rar.PendingFilter29 = undefined;
+    var pending: [rar.max_pending]rar.PendingFilter = undefined;
     var filter_scratch: [window.len + rar.filter_scratch_extra]u8 = undefined;
     var ppm_heap: [1 << 20]u8 = undefined;
     var out: [8192]u8 = undefined;
@@ -133,8 +127,7 @@ pub fn runRar(data: []const u8) anyerror!void {
         .state = std.mem.sliceAsBytes(&state_store),
         .window = &window,
         .table_pool = &table_pool,
-        .pending50 = &pending50,
-        .pending29 = &pending29,
+        .pending = &pending,
         .filter_scratch = &filter_scratch,
         .ppm_heap = &ppm_heap,
     };
@@ -159,8 +152,11 @@ pub fn runCpio(data: []const u8) anyerror!void {
     _ = cpio.decodeOrdinal(data, 0, out[0..size]) catch {};
 }
 
-// The volume and apple-archive formats share one inspect/decode pipeline;
-// age stays a hand runner for its extra options arguments.
+fn entrySize(info: anytype) u64 {
+    if (comptime @hasField(@TypeOf(info), "record")) return info.record.size;
+    return info.size;
+}
+
 fn makeRunner(comptime mod: type) fn ([]const u8) anyerror!void {
     return struct {
         fn run(data: []const u8) anyerror!void {
@@ -169,7 +165,7 @@ fn makeRunner(comptime mod: type) fn ([]const u8) anyerror!void {
             const count = mod.inspectCount(data, scratch) catch return;
             if (count == 0) return;
             const info = mod.inspectOrdinal(data, 0, scratch) catch return;
-            const size: usize = @intCast(@min(info.size, max_output));
+            const size: usize = @intCast(@min(entrySize(info), max_output));
             var out: [max_output]u8 = undefined;
             _ = mod.decodeOrdinal(data, 0, out[0..size], scratch) catch {};
         }
@@ -178,11 +174,19 @@ fn makeRunner(comptime mod: type) fn ([]const u8) anyerror!void {
 
 pub const runWim = makeRunner(wim);
 pub const runXar = makeRunner(xar);
-pub const runXip = makeRunner(xip);
 pub const runPkg = makeRunner(pkg);
 
-// A forward window over the fuzz bytes: the runXip harness shape
-// through window view entries, not the archive slice.
+pub fn runXip(data: []const u8) anyerror!void {
+    const scratch = try std.heap.page_allocator.alloc(u8, xip.scratch_size);
+    defer std.heap.page_allocator.free(scratch);
+    const count = xip.Slice.inspectCount(data, scratch) catch return;
+    if (count == 0) return;
+    const info = xip.Slice.inspectOrdinal(data, 0, scratch) catch return;
+    const size: usize = @intCast(@min(entrySize(info), max_output));
+    var out: [max_output]u8 = undefined;
+    _ = xip.Slice.decodeOrdinal(data, 0, out[0..size], scratch) catch {};
+}
+
 const SliceForward = struct {
     bytes: []const u8,
     front: usize = 0,
@@ -218,18 +222,18 @@ pub fn runXipView(data: []const u8) anyerror!void {
     const scratch = try std.heap.page_allocator.alloc(u8, xip.scratch_size);
     defer std.heap.page_allocator.free(scratch);
     var view = SliceForward{ .bytes = data };
-    const count = xip.inspectCountView(SliceForward, &view, scratch) catch return;
+    const count = xip.View(SliceForward).inspectCount(&view, scratch) catch return;
     if (count == 0) return;
     view.front = 0;
-    const info = xip.inspectOrdinalView(SliceForward, &view, 0, scratch) catch return;
-    const size: usize = @intCast(@min(info.size, max_output));
+    const info = xip.View(SliceForward).inspectOrdinal(&view, 0, scratch) catch return;
+    const size: usize = @intCast(@min(entrySize(info), max_output));
     var out: [max_output]u8 = undefined;
     view.front = 0;
-    _ = xip.decodeOrdinalView(SliceForward, &view, 0, out[0..size], scratch) catch {};
+    _ = xip.View(SliceForward).decodeOrdinal(&view, 0, out[0..size], scratch) catch {};
 }
 
 pub fn runAge(data: []const u8) anyerror!void {
-    const scratch = try std.heap.page_allocator.alloc(u8, age.scratch_size);
+    const scratch = try std.heap.page_allocator.alloc(u8, age_scratch_size);
     defer std.heap.page_allocator.free(scratch);
     const count = age.inspectCount(data, scratch) catch return;
     if (count == 0) return;
@@ -244,7 +248,6 @@ pub const runSquashfs = makeRunner(squashfs);
 pub const runDwarfs = makeRunner(dwarfs);
 pub const runApfs = makeRunner(apfs);
 
-// One table drives the campaign so a codec cannot join the smoke pass and be forgotten.
 pub const Target = struct {
     name: []const u8,
     seed: []const u8,
@@ -259,7 +262,6 @@ const age_magic_seed = "age-encryption.org/v1\n";
 const iso_magic_seed = "\x01CD001\x01\x00";
 const squashfs_magic_seed = "hsqs";
 const dwarfs_magic_seed = "DWARE01";
-// The APFS walk gates on the superblock magic "NXSB" at offset 0x20, so the stub carries 32 zero bytes first.
 const apfs_magic_seed = blk: {
     var seed: [0x24]u8 = @splat(0);
     @memcpy(seed[0x20..0x24], "NXSB");

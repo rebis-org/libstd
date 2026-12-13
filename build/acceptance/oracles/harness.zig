@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const ab_variant = @import("ab_variant");
 const options = @import("options");
 
 const abi = @import("abi.zig");
@@ -12,9 +11,6 @@ pub const Id = abi.Id;
 pub const Node = abi.Node;
 pub const Status = abi.Status;
 pub const isIdEqual = abi.isIdEqual;
-
-// Scenario code reads as the envelope it builds; no hand-counted indices,
-// and the count stays visible.
 
 pub const NodeList = struct {
     nodes: []Node,
@@ -68,8 +64,6 @@ pub const protocol_sizing_mode: u32 = 4;
 pub const protocol_commit_mode: u32 = 5;
 pub const protocol_provider: u32 = 6;
 
-// False only in a uniform onprem build; provider-selection scenarios then
-// step aside for the rejection scenario.
 const capability_impls = .{
     options.sha256_impl,  options.sha1_impl,       options.hmac_impl,
     options.pbkdf2_impl,  options.adler32_impl,    options.xxh32_impl,
@@ -78,6 +72,7 @@ const capability_impls = .{
 };
 
 pub const offprem_servable = blk: {
+    if (options.leaf_impl != .offprem and options.leaf_impl != .mergeable) break :blk false;
     for (capability_impls) |impl| {
         if (impl != .onprem) break :blk true;
     }
@@ -93,9 +88,14 @@ pub const onprem_servable = blk: {
 
 pub const both_servable = offprem_servable and onprem_servable;
 
-// True when the default leaf arm is std, whose flate and lzma2 arms cannot serve the gated scenarios.
 pub const leaf_offprem_default = options.leaf_impl != .onprem;
-// True when the default grammar arm is std, whose tar writer cannot serve the gated scenarios.
+
+const system_leaf_default = options.leaf_system or options.leaf_impl == .mergeable;
+pub const system_gzip_servable = system_leaf_default and options.system_zlib;
+pub const system_bzip2_servable = system_leaf_default and options.system_bzip2;
+pub const system_liblzma_servable = system_leaf_default and options.system_liblzma;
+pub const system_zstd_servable = system_leaf_default and options.system_zstd;
+pub const system_lz4_servable = system_leaf_default and options.system_lz4;
 pub const grammar_offprem_default = options.grammar_impl != .onprem;
 pub const crypto_password: u32 = 1;
 pub const crypto_algorithm: u32 = 2;
@@ -186,7 +186,7 @@ pub const Scenario = struct {
     corpus: usize = 0,
 };
 
-pub const Spec = struct {
+pub const Plan = struct {
     label: []const u8,
     run: *const fn (r: *Runner) anyerror!void,
     workspace_size: usize,
@@ -194,9 +194,7 @@ pub const Spec = struct {
     encoded_size: usize,
 };
 
-// Per-row sizes; a null falls back to the base Spec so only values shared by
-// every row leave the row.
-pub const SpecRow = struct {
+pub const PlanRow = struct {
     label: []const u8,
     run: *const fn (r: *Runner) anyerror!void,
     workspace_size: ?usize = null,
@@ -204,10 +202,10 @@ pub const SpecRow = struct {
     encoded_size: ?usize = null,
 };
 
-pub fn specRows(comptime base: Spec, comptime rows: []const SpecRow) []const Spec {
+pub fn planRows(comptime base: Plan, comptime rows: []const PlanRow) []const Plan {
     const built = comptime blk: {
         @setEvalBranchQuota(10_000);
-        var list: [rows.len]Spec = undefined;
+        var list: [rows.len]Plan = undefined;
         for (rows, 0..) |row, i| {
             list[i] = .{
                 .label = row.label,
@@ -232,19 +230,19 @@ pub const Single = struct {
     corpus: usize = 0,
 };
 
-pub fn scenarios(comptime suite: []const u8, comptime specs: []const Spec, comptime singles: []const Single) [specs.len * 4 + singles.len]Scenario {
+pub fn scenarios(comptime suite: []const u8, comptime plans: []const Plan, comptime singles: []const Single) [plans.len * 4 + singles.len]Scenario {
     @setEvalBranchQuota(100_000);
-    var list: [specs.len * 4 + singles.len]Scenario = undefined;
+    var list: [plans.len * 4 + singles.len]Scenario = undefined;
     var index: usize = 0;
-    for (specs) |spec| {
+    for (plans) |plan| {
         for (0..4) |i| {
             list[index] = .{
-                .name = std.fmt.comptimePrint("{s} corpus_0{d}", .{ spec.label, i + 1 }),
+                .name = std.fmt.comptimePrint("{s} corpus_0{d}", .{ plan.label, i + 1 }),
                 .suite = suite,
-                .run = spec.run,
-                .workspace_size = spec.workspace_size,
-                .output_size = spec.output_size,
-                .encoded_size = spec.encoded_size,
+                .run = plan.run,
+                .workspace_size = plan.workspace_size,
+                .output_size = plan.output_size,
+                .encoded_size = plan.encoded_size,
                 .corpus = i,
             };
             index += 1;
@@ -340,15 +338,11 @@ pub const Runner = struct {
     invalid_status: u32 = 0,
     corrupt_status: u32 = 0,
     write_exact: bool = false,
-    // A partially verified property names what it could not check; the runner reports it apart from a pass.
     unverified: ?[]const u8 = null,
     unverified_storage: [192]u8 = undefined,
 };
 
-// A missing reference oracle leaves only the status assertion; say so where it happens so the report can count it.
 pub fn unverified(r: *Runner, reason: []const u8) void {
-    // The first recorded reason wins: a second call before the runner reads
-    // the record must not overwrite what the report counts.
     if (r.unverified != null) return;
     const length = @min(reason.len, r.unverified_storage.len);
     @memcpy(r.unverified_storage[0..length], reason[0..length]);
@@ -359,6 +353,28 @@ pub fn unverifiedPrint(r: *Runner, comptime format: []const u8, args: anytype) v
     var writer: std.Io.Writer = std.Io.Writer.fixed(&r.unverified_storage);
     writer.print(format, args) catch {};
     r.unverified = writer.buffered();
+}
+
+pub const leaf_vendor_only = options.leaf_impl == .vendor;
+
+pub fn leafVendorSkip(r: *Runner, reason: []const u8) bool {
+    if (!leaf_vendor_only) return false;
+    unverified(r, reason);
+    return true;
+}
+
+pub const grammar_vendor_only = options.grammar_impl == .vendor;
+
+pub fn grammarVendorSkip(r: *Runner, reason: []const u8) bool {
+    if (!grammar_vendor_only) return false;
+    unverified(r, reason);
+    return true;
+}
+
+pub fn leafArmSkip(r: *Runner, reason: []const u8) bool {
+    if (!leaf_offprem_default) return false;
+    unverified(r, reason);
+    return true;
 }
 
 pub fn node(bytes: ?[*]u8, capacity: u64) Node {
@@ -723,7 +739,6 @@ pub const CallOpts = struct {
 };
 
 pub fn call(r: *Runner, operation: Id, nodes: []const Node, opts: CallOpts) u32 {
-    // Zeroed, not undefined: validation reads every node field, and an uninitialized tail once caused an intermittent invalid_call.
     var list: [16]Node = @splat(Node.init());
     const prefix: usize = if (opts.profile) 1 else 0;
     const suffix: usize = if (opts.ctx) 3 else 0;
@@ -785,7 +800,6 @@ pub fn spanCall(r: *Runner, operation: Id, source: []const u8, sink: []u8) !void
     return spanProduce(r, operation, &.{ sourceSpan(source), sinkSpan(sink) });
 }
 
-// Only a write records the frame length: a read reports the decoded size, which must not overwrite it.
 pub fn spanProduce(r: *Runner, operation: Id, nodes: []const Node) !void {
     try expect(r, operation, nodes, .{ .ctx = true }, Status.ok);
     if (abi.isIdEqual(operation, ids.write)) r.encoded_len = @intCast(r.response.byte_length);
@@ -814,23 +828,6 @@ pub fn xorshiftFill(buffer: []u8, seed_base: u64) void {
         byte.* = @truncate(seed >> 56);
         seed = seed *% 0x9e3779b97f4a7c15 +% 0x70d5e2f72d5a9c0b;
     }
-}
-
-// A/B dump: these bytes diff between builds, covering record layout, parser tier, and entropy heuristic; the caller encodes.
-pub fn abDumpEncoded(r: *Runner, label: []const u8) !void {
-    const dir = try std.Io.Dir.path.join(r.gpa, &.{
-        "zig-out", "oracles", "ab", ab_variant.name, r.scenario_name,
-    });
-    defer r.gpa.free(dir);
-    const path = try std.Io.Dir.path.join(r.gpa, &.{ dir, label });
-    defer r.gpa.free(path);
-    if (std.Io.Dir.path.dirname(path)) |parent| {
-        try std.Io.Dir.cwd().createDirPath(oracle_io, parent);
-    }
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{
-        .sub_path = path,
-        .data = r.encoded[0..r.encoded_len],
-    });
 }
 
 pub fn oracleFixture(

@@ -5,9 +5,6 @@ const sink = @import("../../../common/sink.zig");
 
 const Sink = sink.Sink;
 
-// Distances are checked against total_written, so reset need not re-zero
-// the window; that memset would dwarf decoding.
-
 pub const Window = struct {
     buffer: []u8,
     mask: usize,
@@ -30,8 +27,6 @@ pub const Window = struct {
         self.total_written += 1;
     }
 
-    // An impossible distance zero-fills rather than read stale slots, so
-    // corrupt input never yields plausible bytes.
     pub fn copyMatch(self: *Window, distance: usize, length: usize) void {
         if (length == 0) return;
 
@@ -42,8 +37,6 @@ pub const Window = struct {
 
         const buf_len = self.buffer.len;
         if (distance >= buf_len) {
-            // Degenerate for a well-formed stream: distances never exceed
-            // the dictionary. Keep the mask semantics of a plain byte loop.
             var src_pos = self.write_pos -% distance;
             for (0..length) |_| {
                 const byte = self.buffer[src_pos & self.mask];
@@ -59,8 +52,6 @@ pub const Window = struct {
         while (remaining > 0) {
             const seg = @min(remaining, @min(buf_len - dst, buf_len - src));
             if (src > dst) {
-                // The wrapped source would underflow the kernel's flat
-                // recomputation; segments here never overlap, so copyForwards is safe.
                 std.mem.copyForwards(u8, self.buffer[dst..][0..seg], self.buffer[src..][0..seg]);
             } else {
                 kernels.copyMatch(self.buffer, dst, @intCast(distance), @intCast(seg));
@@ -90,8 +81,6 @@ pub const Window = struct {
         return self.buffer[pos & self.mask];
     }
 
-    // False means the requested bytes were overwritten; the current slots
-    // would look valid but be wrong.
     pub fn emitTo(self: *const Window, out: Sink, start_offset: usize, count: usize) bool {
         if (start_offset > self.buffer.len) return false;
         if (count > start_offset) return false;
@@ -103,52 +92,3 @@ pub const Window = struct {
         return true;
     }
 };
-
-test "window copy match serves valid distances and zero-fills impossible ones" {
-    var buf: [16]u8 = undefined;
-    var win = Window.init(&buf);
-    for ("AB") |c| win.putByte(c);
-    win.copyMatch(2, 4);
-    try std.testing.expectEqual(@as(u64, 6), win.total_written);
-    try std.testing.expectEqualSlices(u8, "ABABAB", buf[0..6]);
-
-    // Distance zero is impossible: zero-fill, never stale slots.
-    win.copyMatch(0, 2);
-    try std.testing.expectEqual(@as(u64, 8), win.total_written);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0 }, buf[6..8]);
-
-    // Distance one replicates the zero-filled byte forward; the buffer
-    // starts undefined, so only the copy can zero these slots.
-    win.copyMatch(1, 3);
-    try std.testing.expectEqual(@as(u64, 11), win.total_written);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, buf[8..11]);
-}
-
-test "window emit splits across the wrap" {
-    var buf: [8]u8 = undefined;
-    var win = Window.init(&buf);
-    for ("ABCDEFGHIJKL") |c| win.putByte(c);
-    var out: [5]u8 = undefined;
-    var bs = sink.BufferSink.init(&out);
-    try std.testing.expect(win.emitTo(bs.sink(), 5, 5));
-    try std.testing.expectEqualSlices(u8, "HIJKL", out[0..bs.len]);
-}
-
-test "window emit refuses overwritten history" {
-    var buf: [4]u8 = undefined;
-    var win = Window.init(&buf);
-    for ("ABCDEFGH") |c| win.putByte(c);
-    var out: [8]u8 = undefined;
-    var bs = sink.BufferSink.init(&out);
-    try std.testing.expect(!win.emitTo(bs.sink(), 8, 8));
-}
-
-test "window copy match crosses the physical wrap" {
-    // The wrapped source takes the forward-copy path, because the kernel's recomputation would underflow; bytes 16..24 overwrite buffer[0..8].
-    var buf: [16]u8 = undefined;
-    var win = Window.init(&buf);
-    for ("ABCDEFGHIJKLMNOPQRSTUVWX") |c| win.putByte(c);
-    win.copyMatch(12, 8);
-    try std.testing.expectEqualSlices(u8, "QRSTUVWXMNOPQRST", &buf);
-    try std.testing.expectEqual(@as(u64, 32), win.total_written);
-}

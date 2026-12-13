@@ -2,7 +2,6 @@ const std = @import("std");
 
 const contract = @import("interface").contract;
 
-// Emits a comptime table, so a component change touches only its own files.
 const ZonParameter = struct {
     name: []const u8,
     family: u16,
@@ -55,21 +54,37 @@ const ZonDescriptor = struct {
     class: []const u8,
     verbs: []const []const u8,
     parameters: []const ZonParameter = &.{},
+    parameters_profile: []const u8 = "",
     capabilities: []const []const u8 = &.{},
-    // Directions the format's split-set shape serves: read, write. Empty means no split set, so dispatch refuses the parameter.
     volumes: []const []const u8 = &.{},
     sizing: []const u8 = "unavailable",
-    commit: []const u8 = "tentative",
+    commit: []const u8 = "irreversible",
     limits: ZonLimits = .{},
     benchmark: ?ZonBenchmark = null,
 };
 
-// Descriptor values come from the contract enums; capability names follow
-// kernel/vocabulary.zig's `resource_capability_bit_*` bit order.
+const archive_parameters = [_]ZonParameter{
+    .{ .name = "ordinal", .family = 2, .ordinal = 1, .representation = "scalar_words" },
+    .{ .name = "entry_count", .family = 2, .ordinal = 2, .representation = "scalar_words" },
+    .{ .name = "entry_name", .family = 2, .ordinal = 3, .representation = "bytes" },
+    .{ .name = "entry_size", .family = 2, .ordinal = 4, .representation = "scalar_words" },
+    .{ .name = "entry", .family = 2, .ordinal = 5, .representation = "node_chain" },
+    .{ .name = "entry_data", .family = 2, .ordinal = 6, .representation = "bytes" },
+};
+
+const archive_meta_parameters = archive_parameters ++ [_]ZonParameter{
+    .{ .name = "entry_uid", .family = 2, .ordinal = 11, .representation = "scalar_words" },
+    .{ .name = "entry_mtime", .family = 2, .ordinal = 12, .representation = "scalar_words" },
+};
+
+fn profileParameters(name: []const u8) ?[]const ZonParameter {
+    if (std.mem.eql(u8, name, "archive")) return &archive_parameters;
+    if (std.mem.eql(u8, name, "archive_meta")) return &archive_meta_parameters;
+    return null;
+}
+
 const known_capabilities = [_][]const u8{ "read", "write", "size", "replay", "seek", "range" };
 
-// Volume directions carry the command-mask bits (read 2, write 4), the
-// same values the generated command_mask uses.
 const known_volume_directions = [_][]const u8{ "read", "write" };
 
 fn isKnown(comptime Enum: type, text: []const u8) bool {
@@ -79,8 +94,6 @@ fn isKnown(comptime Enum: type, text: []const u8) bool {
     return false;
 }
 
-// Verb groups map to command bits: sizing answers a query,
-// decode serves a read, encode serves a write.
 const sizing_verbs = [_][]const u8{ "required_size", "decoded_size", "encoded_size_bound", "inspect" };
 const decode_verbs = [_][]const u8{ "decode", "decode_stream", "decode_ordinal" };
 const encode_verbs = [_][]const u8{ "encode", "encode_stream", "encode_ordinal" };
@@ -116,7 +129,6 @@ fn isSafeTag(text: []const u8) bool {
     return true;
 }
 
-// Identifiers reach the generated file unquoted, so only a hex literal may.
 fn isHexLiteral(text: []const u8) bool {
     if (!std.mem.startsWith(u8, text, "0x") or text.len < 3) return false;
     for (text[2..]) |character| {
@@ -139,7 +151,6 @@ pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer args.deinit();
     _ = args.next();
-    // Each descriptor is a file argument, because a directory argument is unfingerprinted.
     var descriptors: std.ArrayList(ZonDescriptor) = .empty;
     var output_override: ?[]const u8 = null;
     while (args.next()) |arg| {
@@ -150,7 +161,7 @@ pub fn main(init: std.process.Init) !void {
         const text = try std.Io.Dir.cwd().readFileAlloc(init.io, arg, allocator, .limited(1 << 20));
         const source = try allocator.dupeSentinel(u8, text, 0);
         var diagnostics: std.zon.parse.Diagnostics = undefined;
-        const parsed = std.zon.parse.fromSlice(ZonDescriptor, .{
+        var parsed = std.zon.parse.fromSlice(ZonDescriptor, .{
             .gpa = std.heap.page_allocator,
             .arena = allocator,
             .source = source,
@@ -159,6 +170,10 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("failed to parse descriptor \"{s}\": {s}.\n", .{ arg, @errorName(err) });
             return err;
         };
+        if (parsed.parameters_profile.len != 0) {
+            if (parsed.parameters.len != 0) return error.profile_and_parameters;
+            parsed.parameters = profileParameters(parsed.parameters_profile) orelse return error.unknown_parameters_profile;
+        }
         try descriptors.append(allocator, parsed);
     }
     const output_path = output_override orelse return error.missing_argument;
@@ -280,8 +295,6 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = output_path, .data = output.items });
 }
 
-// The table derives every identity from the descriptor, so a component
-// is one descriptor file plus one convention-named hook.
 fn profileTag(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     const tagged = try allocator.dupe(u8, name);
     for (tagged) |*character| {

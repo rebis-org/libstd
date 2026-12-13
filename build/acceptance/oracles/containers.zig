@@ -23,13 +23,11 @@ fn runZlib(r: *Runner) anyerror!void {
     try steps.roundtrip(&steps.noParams, r);
     try steps.writeLimitReject(&steps.noParams, r);
     if (!lib.zlibValid(r.encoded[0..r.encoded_len])) return error.ReferenceToolRejectedOutput;
-    // Reference encoder produces, our decoder reads.
     var fixture_input: [65536]u8 = undefined;
     var compressed: [131072]u8 = undefined;
     var decoded: [65536]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &fixture_input);
     try harness.oracleFixture(r, lib.zlibCompress, &fixture_input, &compressed, &decoded);
-    // Adler mismatch is an integrity failure, not silent corruption.
     r.encoded[r.encoded_len - 1] ^= 0xff;
     try harness.reject(r, harness.ids.read, &.{
         harness.sourceSpan(r.encoded[0..r.encoded_len]),
@@ -46,7 +44,6 @@ fn runLz4(r: *Runner) anyerror!void {
     var decoded: [65536]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &fixture_input);
     try harness.oracleFixture(r, lib.lz4Compress, &fixture_input, &compressed, &decoded);
-    // Content-checksum mismatch is an integrity failure.
     r.encoded[r.encoded_len - 1] ^= 0xff;
     try harness.reject(r, harness.ids.read, &.{
         harness.sourceSpan(r.encoded[0..r.encoded_len]),
@@ -68,10 +65,7 @@ fn runLz4Hc(r: *Runner) anyerror!void {
 fn runZstdSeekable(r: *Runner) anyerror!void {
     setupContainer(r, harness.ids.zstd_seekable);
     try steps.roundtrip(&steps.noParams, r);
-    // The payload is a plain multi-frame zstd stream (seek table skippable)
-    // and must decode with the reference library.
     if (!lib.zstdValid(r.encoded[0..r.encoded_len])) return error.ReferenceToolRejectedOutput;
-    // The seek table footer magic must be the file's last bytes.
     r.encoded[r.encoded_len - 1] ^= 0xff;
     try harness.reject(r, harness.ids.read, &.{
         harness.sourceSpan(r.encoded[0..r.encoded_len]),
@@ -83,8 +77,6 @@ var zdict_sample_data: [8 * 2048]u8 = undefined;
 
 fn runZdict(r: *Runner) anyerror!void {
     harness.setup(r, harness.ids.zdict, harness.mode_stream);
-    // Deterministic sample corpus: shared sentence structure so the trained
-    // content is genuinely referenceable by later encodes.
     const phrases = [_][]const u8{
         "the quick brown fox jumps over the lazy dog and runs through the forest. ",
         "pack my box with five dozen liquor jugs then seal the box with tape. ",
@@ -105,17 +97,14 @@ fn runZdict(r: *Runner) anyerror!void {
     }, .{});
     try harness.requireStatus(r, abi.Status.ok);
     const dictionary = r.encoded[0..@intCast(r.response.byte_length)];
-    const dictionary_header_size = 28; // Magic/id (8), huffman (2), 3 FSE tables (6), rep offsets (12).
+    const dictionary_header_size = 28;
     if (dictionary.len <= dictionary_header_size or std.mem.readInt(u32, dictionary[0..4], .little) != 0xEC30A437) return error.DictionaryShapeInvalid;
-    // Reading the dictionary extracts its content (the window bytes).
     var content_out: [8 * 2048]u8 = undefined;
     _ = harness.call(r, harness.ids.read, &.{
         harness.sourceSpan(dictionary),
         harness.sinkSpan(&content_out),
     }, .{ .ctx = true });
     try harness.requireStatus(r, abi.Status.ok);
-    // Fastcover content: 50-byte windows of the samples, in deterministic
-    // order.
     const content = content_out[0..r.response.byte_length];
     if (r.response.byte_length != dictionary.len - dictionary_header_size) return error.DictionaryShapeInvalid;
     var offset: usize = 0;
@@ -145,10 +134,8 @@ fn runZdict(r: *Runner) anyerror!void {
     }
     const input = zdict_sample_data[0..sample_size];
 
-    // Recorded incompleteness: stdlib's zstd decoder takes no preloaded dictionary.
-    if (harness.leaf_offprem_default) return;
+    if (harness.leafArmSkip(r, "the non-onprem leaf implementation cannot decode a preloaded zstd dictionary.")) return;
 
-    // Ours encodes with the dictionary, the reference decodes with it.
     var encoded_with_dict: [4096]u8 = undefined;
     _ = harness.call(r, harness.ids.write, &.{
         harness.paramProfile(harness.ids.zstd),
@@ -168,7 +155,6 @@ fn runZdict(r: *Runner) anyerror!void {
         return error.ReferenceDecodeWithDictionaryMismatch;
     }
 
-    // The reference encodes with the dictionary, ours decodes with it.
     var reference_encoded: [4096]u8 = undefined;
     const reference_len = lib.zstdCompressUsingDict(input, dictionary, &reference_encoded) orelse return error.ReferenceEncodeFailed;
     var ours_decoded: [2048]u8 = undefined;
