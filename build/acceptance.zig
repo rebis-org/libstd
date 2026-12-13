@@ -42,14 +42,16 @@ fn addAcceptanceApp(
     host: common.HostLibraries,
     step_name: []const u8,
     step_description: []const u8,
+    bind_step: bool,
+    passthru: bool,
 ) AcceptanceApp {
     const module = modules.createFor(b, vendor, target, optimize, ctx);
     for (extra_imports) |import| module.addImport(import.name, import.module);
     const exe = b.addExecutable(.{ .name = name, .root_module = module });
     exe.root_module.linkLibrary(host.dynamic_library);
     const run = b.addRunArtifact(exe);
-    run.addPassthruArgs();
-    b.step(step_name, step_description).dependOn(&run.step);
+    if (passthru) run.addPassthruArgs();
+    if (bind_step) b.step(step_name, step_description).dependOn(&run.step);
     return .{ .exe = exe, .run = run };
 }
 
@@ -128,13 +130,15 @@ fn addOracleApp(
     const app = addAcceptanceApp(b, ctx, exe_name, modules.oracles, ctx.target, ctx.optimize, &.{
         .{ .name = "c", .module = c_module },
         .{ .name = "components", .module = modules_pair.components },
-    }, host, step_name, step_description);
+    }, host, step_name, step_description, false, false);
     linkOracleRefs(app, refs, ctx.generated.catalog);
     return app;
 }
 
 const OracleApp = struct {
     app: AcceptanceApp,
+    trap: *std.Build.Step.Run,
+    contract: *std.Build.Step.Run,
     modules_pair: modules.Components,
     c_module: *std.Build.Module,
     run_ctx: common.Settings,
@@ -161,17 +165,19 @@ fn baselineOracle(
     const c_module = translateCModule(b, ctx.target, ctx.optimize);
     const app = addOracleApp(b, &run_ctx, refs, exe_name, modules_pair, c_module, run_ctx.host, step_name, step_description);
 
-    refs.dependOnTools(&app.run.step);
+    const trap = addTrapRun(b, &run_ctx, ctx.target, ctx.optimize, trap_name);
+    const contract = addContractCheck(b, modules_pair.interface, modules_pair.components, &run_ctx, ctx.target, ctx.optimize, sanitize_c, contract_name, ctx.generated.catalog);
 
-    app.run.step.dependOn(&addTrapRun(b, &run_ctx, ctx.target, ctx.optimize, trap_name).step);
-    app.run.step.dependOn(&addContractCheck(b, modules_pair.interface, modules_pair.components, &run_ctx, ctx.target, ctx.optimize, sanitize_c, contract_name, ctx.generated.catalog).step);
-
-    return .{ .app = app, .modules_pair = modules_pair, .c_module = c_module, .run_ctx = run_ctx };
+    return .{ .app = app, .trap = trap, .contract = contract, .modules_pair = modules_pair, .c_module = c_module, .run_ctx = run_ctx };
 }
 
 fn addOracles(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void {
     const oracle = baselineOracle(b, ctx, refs, ctx.sanitize_c, "oracles", "oracles", "Run the oracle suite against the system libraries", "oracles_trap", "contract_check");
     const app = oracle.app;
+    const state = b.step("oracles", "Run the oracle suite against the system libraries");
+    state.dependOn(&oracle.trap.step);
+    state.dependOn(&oracle.contract.step);
+    refs.dependOnTools(state);
 
     const compose_ab_module = b.createModule(.{
         .root_source_file = b.path("src/compose.zig"),
@@ -183,7 +189,35 @@ fn addOracles(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void {
     providers.attach(b, compose_ab_module, ctx.target, ctx.optimize, ctx);
     const compose_ab_exe = b.addExecutable(.{ .name = "compose_ab", .root_module = compose_ab_module });
     const compose_ab_run = b.addRunArtifact(compose_ab_exe);
-    app.run.step.dependOn(&compose_ab_run.step);
+    state.dependOn(&compose_ab_run.step);
+
+    const suites = b.option([]const u8, "suites", "Comma-separated oracle suites to run; absent runs every suite");
+    const strict = b.option(bool, "strict", "Fail the oracle run on any unverified or skipped scenario") orelse false;
+    if (suites) |list| {
+        var selected: usize = 0;
+        var tokens = std.mem.splitScalar(u8, list, ',');
+        while (tokens.next()) |raw| {
+            const name = std.mem.trim(u8, raw, " \t");
+            if (name.len == 0) continue;
+            selected += 1;
+            const run = b.addRunArtifact(app.exe);
+            run.addArg("--suite");
+            run.addArg(name);
+            if (strict) run.addArg("--strict");
+            run.addFileArg2(ctx.generated.catalog, .{});
+            const log = run.captureStdOut(.{ .basename = b.fmt("{s}.txt", .{name}) });
+            state.dependOn(&run.step);
+            const install = b.addInstallFileWithDir(log, .prefix, b.fmt("oracles-summary-{s}.txt", .{name}));
+            state.dependOn(&install.step);
+        }
+        if (selected == 0) @panic("the suites option names no suite.");
+    } else {
+        if (strict) app.run.addArg("--strict");
+        const log = app.run.captureStdOut(.{ .basename = "oracles.txt" });
+        const install = b.addInstallFileWithDir(log, .prefix, "oracles-summary.txt");
+        state.dependOn(&app.run.step);
+        state.dependOn(&install.step);
+    }
 
     const build_only = b.addInstallArtifact(app.exe, .{ .dest_sub_path = "oracles" });
     b.step("oracles_build", "Build the oracle app without running it").dependOn(&build_only.step);
@@ -191,6 +225,11 @@ fn addOracles(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void {
 
 fn addOraclesUbsan(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void {
     const oracle = baselineOracle(b, ctx, refs, .full, "ubsan", "ubsan", "Run the oracle suite with UBSan", "oracles_trap_ubsan", "contract_check_ubsan");
+    const state = b.step("ubsan", "Run the oracle suite with UBSan");
+    state.dependOn(&oracle.app.run.step);
+    state.dependOn(&oracle.trap.step);
+    state.dependOn(&oracle.contract.step);
+    refs.dependOnTools(state);
     if (b.option([]const u8, "suite", "Restrict the ubsan oracle run to one suite")) |suite| {
         oracle.app.run.addArg("--suite");
         oracle.app.run.addArg(suite);
@@ -219,7 +258,7 @@ fn addBenchmarkApp(
         extra[extra_count] = .{ .name = "bypass", .module = bypass };
         extra_count += 1;
     }
-    const app = addAcceptanceApp(b, ctx, exe_name, modules.benchmark, target, ctx.optimize, extra[0..extra_count], host, step_name, step_description);
+    const app = addAcceptanceApp(b, ctx, exe_name, modules.benchmark, target, ctx.optimize, extra[0..extra_count], host, step_name, step_description, true, true);
     linkBenchmarkExe(b, app.exe, app.run, refs, target, ctx.optimize, catalog, sdk_usr_lib);
     return app;
 }

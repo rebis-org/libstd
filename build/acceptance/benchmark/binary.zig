@@ -94,12 +94,18 @@ pub fn main(init: std.process.Init) !void {
     const cache_dir = try argNext(&args, error.missing_cache_dir);
     const archive_name = try argNext(&args, error.missing_archive_name);
     const stage_dir = try argNext(&args, error.missing_stage_dir);
+    const member_count = std.fmt.parseInt(usize, try argNext(&args, error.missing_member_count), 10) catch return error.bad_member_count;
+    if (member_count == 0) return error.missing_member;
     var members = std.ArrayList([]const u8).empty;
     defer members.deinit(std.heap.page_allocator);
-    while (args.next()) |member| {
-        try members.append(std.heap.page_allocator, member);
+    for (0..member_count) |_| {
+        try members.append(std.heap.page_allocator, try argNext(&args, error.missing_member));
     }
-    if (members.items.len == 0) return error.missing_member;
+    var outputs = std.ArrayList([]const u8).empty;
+    defer outputs.deinit(std.heap.page_allocator);
+    for (0..member_count) |_| {
+        try outputs.append(std.heap.page_allocator, try argNext(&args, error.missing_output));
+    }
 
     try std.Io.Dir.cwd().createDirPath(io, cache_dir);
     try std.Io.Dir.cwd().createDirPath(io, stage_dir);
@@ -127,4 +133,17 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try extract(io, init, archive_path, stage_dir, members.items);
+
+    for (members.items, outputs.items) |member, output| {
+        const source = try std.heap.page_allocator.print("{s}/{s}", .{ stage_dir, member });
+        defer std.heap.page_allocator.free(source);
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, source, std.heap.page_allocator, .limited(1 << 30));
+        defer std.heap.page_allocator.free(data);
+        if (std.mem.findScalarLast(u8, output, '/')) |slash| {
+            try std.Io.Dir.cwd().createDirPath(io, output[0..slash]);
+        }
+        var file = try std.Io.Dir.cwd().createFile(io, output, .{ .truncate = true, .permissions = @fromBackingInt(@intCast(0o755)) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+    }
 }

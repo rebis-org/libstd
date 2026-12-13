@@ -35,6 +35,21 @@ on:
         type: string
         required: false
         default: ''
+      suites:
+        description: Comma-separated oracle suites to run (empty runs every suite).
+        type: string
+        required: false
+        default: ''
+      suite_set:
+        description: Fixed suite set this leg runs, overriding the change classifier.
+        type: string
+        required: false
+        default: ''
+      strict:
+        description: Fail the oracle run on any unverified or skipped scenario.
+        type: boolean
+        required: false
+        default: false
       recursive:
         description: Run the fresh recursive-checkout source consumer acceptance.
         type: boolean
@@ -57,6 +72,11 @@ on:
         default: false
       benchmark:
         description: Run the benchmark campaign.
+        type: boolean
+        required: false
+        default: false
+      canonical:
+        description: Save this run's build caches; only canonical runs may write them.
         type: boolean
         required: false
         default: false
@@ -104,11 +124,13 @@ jobs:
         name: Resolve cache keys
         env:
           SOURCE_HASH: ${{ hashFiles('build.zig', 'build.zig.zon', 'build/**', 'src/**') }}
+          CONFIG: ${{ inputs.impl }}-${{ inputs.leaf_impl }}-${{ inputs.grammar_impl }}-${{ inputs.portable }}${{ inputs.sanitizer }}${{ inputs.variant }}
         run: |
           zig="$(zig version)"
           vendor="$(git ls-files --stage | awk '$1 == "160000" { print $2, $4 }' | sha256sum | cut -d' ' -f1)"
           cache="$(zig env | sed -n 's/^[[:space:]]*\.global_cache_dir = "\(.*\)",$/\1/p')"
           [ -d "$cache" ] || { echo "unresolved zig global cache: '$cache'" >&2; exit 1; }
+          config="$(printf '%s' "$CONFIG" | sha256sum | cut -c1-16)"
           formulae="autoconf automake bison libtool gettext pkg-config cmake boost fmt utf8cpp nlohmann-json libarchive xxhash zstd lz4 lzo xz brotli openssl@3"
           brew="$(brew list --versions $formulae 2>/dev/null | sort | sha256sum | cut -d' ' -f1 || true)"
           pkg="$(pkg-config --modversion libcrypto libarchive xxhash zstd 2>/dev/null | sha256sum | cut -d' ' -f1 || true)"
@@ -119,6 +141,7 @@ jobs:
             echo "cache=$cache"
             echo "brew=$brew"
             echo "pkg=$pkg"
+            echo "config=$config"
             echo "formulae=$formulae"
           } >> "$GITHUB_OUTPUT"
       - id: global
@@ -132,8 +155,9 @@ jobs:
         uses: ./.github/actions/restore
         with:
           path: .zig-cache
-          key: zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.source }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
+          key: zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ inputs.profile }}-${{ steps.keys.outputs.config }}-${{ steps.keys.outputs.source }}
           restore-keys: |
+            zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ inputs.profile }}-
             zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-
       - id: brew
         name: Restore the Homebrew cache
@@ -144,6 +168,8 @@ jobs:
           restore-keys: |
             brew-${{ runner.os }}-${{ runner.arch }}-
       - id: corpus
+        name: Restore the benchmark corpus
+        if: inputs.benchmark
         uses: ./.github/actions/restore
         with:
           path: |
@@ -153,7 +179,7 @@ jobs:
           restore-keys: |
             benchmark-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-
       - name: Materialize the corpus
-        if: steps.corpus.outputs.cache-hit != 'true'
+        if: inputs.benchmark && steps.corpus.outputs.cache-hit != 'true'
         run: zig build corpus
       - id: gomod
         name: Restore the Go module cache
@@ -205,20 +231,21 @@ jobs:
           git -C /tmp/date-src checkout -q FETCH_HEAD
           mkdir -p /tmp/date_include/date
           cp /tmp/date-src/include/date/date.h /tmp/date_include/date/date.h
-      - name: Build and package
-        if: inputs.profile == 'build'
+      - name: Build the ABI, foreign, and host layers
+        if: inputs.profile == 'layers'
         run: |
           zig build abi -Doptimize=debug
           zig build abi -Doptimize=safe
           zig build foreign -Doptimize=safe
+      - name: Build the release modes and the benchmark
+        if: inputs.profile == 'modes'
+        run: |
           zig build -Doptimize=fast
           zig build -Doptimize=small
-          zig build abi
-          [ "${{ inputs.benchmark }}" = true ] && zig build benchmark -Doptimize=fast
-          brew list --versions llvm >/dev/null 2>&1 || brew install llvm
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          zig build dist -Doptimize=fast
-          zig build package -Doptimize=fast
+          zig build
+          if [ "${{ inputs.benchmark }}" = true ]; then
+            zig build benchmark -Doptimize=fast
+          fi
       - name: Build and package the provider set
         if: inputs.profile == 'providers'
         run: |
@@ -234,7 +261,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.export
         with:
-          name: dist
+          name: dist-${{ inputs.dist_provider != '' && inputs.dist_provider || 'all' }}
           path: |
             zig-out/*.zip
             zig-out/*.aar
@@ -249,20 +276,26 @@ jobs:
           IMPL: ${{ inputs.impl }}
           LEAF: ${{ inputs.leaf_impl }}
           GRAMMAR: ${{ inputs.grammar_impl }}
+          SUITES: ${{ inputs.suites }}
+          SUITE_SET: ${{ inputs.suite_set }}
+          STRICT: ${{ inputs.strict }}
         run: |
+          set -eu
           case "$IMPL" in
             onprem|offprem|mergeable|vendor|system) ;;
             *) echo "unknown primitive implementation: '$IMPL'" >&2; exit 1 ;;
           esac
-          layers=()
-          [ -n "$LEAF" ] && layers+=("-Dleaf_impl=$LEAF")
-          [ -n "$GRAMMAR" ] && layers+=("-Dgrammar_impl=$GRAMMAR")
-          case "$IMPL:$LEAF:$GRAMMAR:${{ inputs.portable }}" in
-            onprem:::false)
-              zig build oracles "-Dprimitives_impl=$IMPL" "${layers[@]}" -Dportable=false -Doptimize=safe ;;
-            vendor:vendor:vendor:false|system:system:onprem:false)
-              zig build oracles "-Dprimitives_impl=$IMPL" "${layers[@]}" -Dportable=false -Doptimize=safe -- --suite provider --strict ;;
-          esac
+          args=("-Doptimize=safe" "-Dprimitives_impl=$IMPL" "-Dportable=${{ inputs.portable }}")
+          [ -z "$LEAF" ] || args+=("-Dleaf_impl=$LEAF")
+          [ -z "$GRAMMAR" ] || args+=("-Dgrammar_impl=$GRAMMAR")
+          if [ "$SUITES" = all ]; then SUITES=""; fi
+          if [ -n "$SUITE_SET" ]; then SUITES="$SUITE_SET"; fi
+          if [ -n "$SUITES" ]; then args+=("-Dsuites=$SUITES"); fi
+          if [ "$STRICT" = true ]; then args+=("-Dstrict=true"); fi
+          zig build oracles "${args[@]}"
+          for summary in zig-out/oracles-summary*.txt; do
+            if [ -f "$summary" ]; then cat "$summary"; fi
+          done
       - id: ubsan
         name: Restore the UBSan cache
         if: inputs.profile == 'suite' && inputs.sanitizer == 'ubsan'
@@ -278,17 +311,23 @@ jobs:
           IMPL: ${{ inputs.impl }}
           LEAF: ${{ inputs.leaf_impl }}
           GRAMMAR: ${{ inputs.grammar_impl }}
+          SUITES: ${{ inputs.suites }}
         run: |
+          set -eu
           case "${{ inputs.ubsan_shard }}" in
-            archive) suites="archive" ;;
-            codecs) suites="lzma seven_zip tar xz zip zstd inflate" ;;
-            kernel) suites="api bound checksum containers interop protocol provider transform" ;;
+            archive) shard="archive" ;;
+            codecs) shard="lzma seven_zip tar xz zip zstd inflate" ;;
+            kernel) shard="api bound checksum containers interop protocol provider transform" ;;
             *) echo "unknown ubsan shard: '${{ inputs.ubsan_shard }}'" >&2; exit 1 ;;
           esac
           layers=("-Dprimitives_impl=${IMPL:-onprem}")
-          [ -n "$LEAF" ] && layers+=("-Dleaf_impl=$LEAF")
-          [ -n "$GRAMMAR" ] && layers+=("-Dgrammar_impl=$GRAMMAR")
-          for suite in $suites; do
+          [ -z "${LEAF:-}" ] || layers+=("-Dleaf_impl=$LEAF")
+          [ -z "${GRAMMAR:-}" ] || layers+=("-Dgrammar_impl=$GRAMMAR")
+          if [ "$SUITES" = all ]; then SUITES=""; fi
+          for suite in $shard; do
+            if [ -n "$SUITES" ]; then
+              case ",$SUITES," in *",$suite,"*) ;; *) continue ;; esac
+            fi
             zig build ubsan "-Dsuite=$suite" "${layers[@]}" --cache-dir ".zig-cache-ubsan-${{ inputs.ubsan_shard }}"
           done
       - name: Save the dependency cache
@@ -302,13 +341,13 @@ jobs:
         with:
           path: .zig-cache
           key: ${{ steps.project.outputs.primary-key }}
-          enabled: ${{ steps.project.outcome == 'success' && steps.project.outputs.cache-hit != 'true' }}
+          enabled: ${{ inputs.canonical && steps.project.outcome == 'success' && steps.project.outputs.cache-hit != 'true' }}
       - name: Save the UBSan cache
         uses: ./.github/actions/save
         with:
           path: .zig-cache-ubsan-${{ inputs.ubsan_shard }}
           key: ${{ steps.ubsan.outputs.primary-key }}
-          enabled: ${{ steps.ubsan.outcome == 'success' && steps.ubsan.outputs.cache-hit != 'true' }}
+          enabled: ${{ inputs.canonical && steps.ubsan.outcome == 'success' && steps.ubsan.outputs.cache-hit != 'true' }}
       - name: Save the vendored build tree
         uses: ./.github/actions/save
         with:
@@ -322,7 +361,7 @@ jobs:
             zig-out/benchmark/bin/pkgs
             zig-out/benchmark/corpus
           key: ${{ steps.corpus.outputs.primary-key }}
-          enabled: ${{ steps.corpus.outcome == 'success' && steps.corpus.outputs.cache-hit != 'true' }}
+          enabled: ${{ inputs.benchmark && steps.corpus.outcome == 'success' && steps.corpus.outputs.cache-hit != 'true' }}
       - name: Save the Homebrew cache
         uses: ./.github/actions/save
         with:

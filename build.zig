@@ -446,6 +446,13 @@ pub fn build(b: *std.Build) void {
     providers.expand(b, &ctx);
     providers.expandSystem(b, &ctx);
 
+    if (ctx.refs) |refs| {
+        const bins = b.step("bins", "Install the reference release binaries");
+        bins.dependOn(&refs.sevenzz_bin.step);
+        bins.dependOn(&refs.rar_bin.step);
+        bins.dependOn(&refs.unrar_bin.step);
+    }
+
     {
         const dudect_module = b.createModule(.{
             .root_source_file = b.path("src/dudect.zig"),
@@ -457,6 +464,19 @@ pub fn build(b: *std.Build) void {
         const dudect_exe = b.addExecutable(.{ .name = "dudect", .root_module = dudect_module });
         const dudect_step = b.step("dudect", "Run the constant-time timing evidence session");
         dudect_step.dependOn(&b.addRunArtifact(dudect_exe).step);
+    }
+
+    {
+        const select_step = b.step("select", "Classify changed paths into oracle suites and build surfaces");
+        const select_exe = b.addExecutable(.{ .name = "select", .root_module = b.createModule(.{
+            .root_source_file = b.path("build/selection.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }) });
+        const select_run = b.addRunArtifact(select_exe);
+        select_run.setCwd(b.path("."));
+        select_run.addPassthruArgs();
+        select_step.dependOn(&select_run.step);
     }
 
     const fuzz_module = modules.createFor(b, modules.fuzz, ctx.target, ctx.optimize, &ctx);

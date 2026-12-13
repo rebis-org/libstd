@@ -31,3 +31,7 @@ jobs:
       publish: true
       benchmark: ${{ inputs.benchmark }}
       scope: ${{ inputs.ci && 'ALL' || 'publish' }}
+      full: ${{ inputs.ci || false }}
+      providers: true
+      runtime: ${{ inputs.ci || false }}
+      targets: ${{ inputs.ci || false }}

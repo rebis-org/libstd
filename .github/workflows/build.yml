@@ -16,51 +16,100 @@ on:
         type: string
         required: false
         default: ALL
+      docs:
+        description: The change touches documentation only; every job skips.
+        type: boolean
+        required: false
+        default: false
+      full:
+        description: Run every matrix leg with every suite.
+        type: boolean
+        required: false
+        default: true
+      providers:
+        description: Run the distribution provider matrix.
+        type: boolean
+        required: false
+        default: true
+      runtime:
+        description: Run the host runtime matrix.
+        type: boolean
+        required: false
+        default: true
+      targets:
+        description: Run the support-target compile matrix.
+        type: boolean
+        required: false
+        default: true
+      suites:
+        description: Comma-separated oracle suites the change reaches; empty runs every suite.
+        type: string
+        required: false
+        default: ''
   workflow_dispatch:
     inputs:
-      scope:
-        description: "Job set to run"
-        required: true
-        type: choice
-        default: ALL
-        options:
-          - ALL
-          - build
-          - suite
-          - targets
-          - runtime
-          - publish
+      full:
+        description: Run every matrix leg with every suite.
+        type: boolean
+        default: true
+      providers:
+        description: Run the distribution provider matrix.
+        type: boolean
+        default: true
+      runtime:
+        description: Run the host runtime matrix.
+        type: boolean
+        default: true
+      targets:
+        description: Run the support-target compile matrix.
+        type: boolean
+        default: true
+      suites:
+        description: Comma-separated oracle suites (empty runs every suite).
+        type: string
+        default: ''
 
 jobs:
-  build:
-    name: Build
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'build' || inputs.scope == 'publish'
+  layers:
+    name: ABI and descriptors
+    if: ${{ !inputs.docs }}
     uses: ./.github/workflows/cache.yml
     with:
-      profile: build
+      profile: layers
       impl: onprem
       portable: false
-      export: ${{ inputs.publish || inputs.scope == 'publish' }}
+      benchmark: ${{ inputs.benchmark }}
+      canonical: true
+
+  modes:
+    name: Release modes
+    if: ${{ !inputs.docs }}
+    uses: ./.github/workflows/cache.yml
+    with:
+      profile: modes
+      impl: onprem
+      portable: false
       benchmark: ${{ inputs.benchmark }}
 
   suite:
     name: Test matrix
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'suite'
+    if: ${{ !inputs.docs && (inputs.full || inputs.suites != '') }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { impl: onprem, portable: false, sanitizer: ubsan, ubsan_shard: archive }
-          - { impl: onprem, portable: false, sanitizer: ubsan, ubsan_shard: codecs }
-          - { impl: onprem, portable: false, sanitizer: ubsan, ubsan_shard: kernel }
-          - { impl: offprem, portable: false, sanitizer: "" }
-          - { impl: mergeable, portable: false, sanitizer: "" }
-          - { impl: onprem, portable: true, sanitizer: "" }
-          - { impl: mergeable, portable: true, sanitizer: "" }
-          - { impl: vendor, leaf: vendor, grammar: vendor, variant: vendor, portable: false, sanitizer: "" }
-          - { impl: system, leaf: system, grammar: onprem, variant: system, portable: false, sanitizer: "" }
-          - { impl: mergeable, leaf: mergeable, grammar: mergeable, variant: mergeable, portable: false, sanitizer: "" }
-          - { impl: vendor, leaf: vendor, grammar: vendor, variant: vendor-ubsan, portable: false, sanitizer: ubsan, ubsan_shard: codecs }
+          - { impl: onprem, portable: false, sanitizer: '', variant: suite-onprem, canonical: true }
+          - { impl: offprem, portable: false, sanitizer: '', variant: suite-offprem }
+          - { impl: mergeable, portable: false, sanitizer: '', variant: suite-mergeable }
+          - { impl: onprem, portable: true, sanitizer: '', variant: suite-onprem-portable }
+          - { impl: mergeable, portable: true, sanitizer: '', variant: suite-mergeable-portable }
+          - { impl: mergeable, portable: false, leaf: mergeable, grammar: mergeable, variant: suite-mergeable-layers }
+          - { impl: vendor, portable: false, leaf: vendor, grammar: vendor, variant: suite-vendor, suite_set: provider, strict: true }
+          - { impl: system, portable: false, leaf: system, grammar: onprem, variant: suite-system, suite_set: provider, strict: true }
+          - { impl: onprem, portable: false, sanitizer: ubsan, ubsan_shard: archive, variant: ubsan-archive }
+          - { impl: onprem, portable: false, sanitizer: ubsan, ubsan_shard: codecs, variant: ubsan-codecs }
+          - { impl: onprem, portable: false, sanitizer: ubsan, ubsan_shard: kernel, variant: ubsan-kernel }
+          - { impl: vendor, portable: false, leaf: vendor, grammar: vendor, sanitizer: ubsan, ubsan_shard: codecs, variant: ubsan-vendor-codecs }
     uses: ./.github/workflows/cache.yml
     with:
       profile: suite
@@ -71,10 +120,14 @@ jobs:
       portable: ${{ matrix.portable }}
       sanitizer: ${{ matrix.sanitizer }}
       ubsan_shard: ${{ matrix.ubsan_shard }}
+      suite_set: ${{ matrix.suite_set }}
+      strict: ${{ matrix.strict || false }}
+      suites: ${{ inputs.suites }}
+      canonical: ${{ matrix.canonical || false }}
 
   targets:
     name: Support matrix
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'targets'
+    if: ${{ !inputs.docs && inputs.targets }}
     runs-on: ubuntu-latest
     env:
       GIT_CONFIG_COUNT: "2"
@@ -91,7 +144,7 @@ jobs:
         run: zig build targets -Doptimize=fast
 
   runtime:
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'runtime'
+    if: ${{ !inputs.docs && inputs.runtime }}
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -119,7 +172,7 @@ jobs:
 
   providers:
     name: Provider distributions (${{ matrix.provider }})
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'build'
+    if: ${{ !inputs.docs && (inputs.providers || inputs.publish || inputs.scope == 'publish') }}
     strategy:
       fail-fast: false
       matrix:
@@ -137,10 +190,11 @@ jobs:
       dist_provider: ${{ matrix.provider }}
       variant: dist-${{ matrix.provider }}
       recursive: ${{ matrix.recursive || false }}
+      export: ${{ inputs.publish || inputs.scope == 'publish' }}
 
   providers-system:
     name: Provider (system)
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'ALL' || inputs.scope == 'build'
+    if: ${{ !inputs.docs && (inputs.providers || inputs.publish || inputs.scope == 'publish') }}
     runs-on: ubuntu-26.04
     env:
       GIT_CONFIG_COUNT: "2"
@@ -172,7 +226,7 @@ jobs:
 
   gate:
     name: Gate
-    needs: [build, suite, targets, runtime, providers, providers-system]
+    needs: [layers, modes, suite, targets, runtime, providers, providers-system]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -183,10 +237,11 @@ jobs:
           printf '%s\n' "$NEEDS" | jq -e '
             to_entries | all(.value.result == "success" or .value.result == "skipped")
           ' > /dev/null || { echo "verification matrix is not green" >&2; exit 1; }
+          printf '%s' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
 
   publish:
     name: Publish
-    needs: [build, suite, targets, runtime, providers, providers-system, gate]
+    needs: [layers, modes, suite, targets, runtime, providers, providers-system, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.scope == 'publish') || inputs.publish) }}
     runs-on: ubuntu-latest
     steps:
@@ -196,7 +251,8 @@ jobs:
       - name: Download the archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist
       - id: provenance
         name: Attest the archives

@@ -4,6 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Verification scope; selective compares this ref with its base"
+        required: true
+        type: choice
+        default: selective
+        options:
+          - selective
+          - full
 
 permissions:
   actions: write
@@ -14,6 +31,81 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  classify:
+    name: Classify
+    runs-on: ubuntu-latest
+    outputs:
+      docs: ${{ steps.select.outputs.docs }}
+      full: ${{ steps.select.outputs.full }}
+      providers: ${{ steps.select.outputs.providers }}
+      runtime: ${{ steps.select.outputs.runtime }}
+      targets: ${{ steps.select.outputs.targets }}
+      suites: ${{ steps.select.outputs.suites }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/toolchain
+      - id: select
+        name: Classify the change
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+          SCOPE: ${{ inputs.scope }}
+          LABEL_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+        run: |
+          set -eu
+          forced=false
+          [ "$SCOPE" = full ] && forced=true || true
+          [ "$LABEL_FULL" = true ] && forced=true || true
+          if [ "$EVENT" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then forced=true; fi
+          if [ "$EVENT" = merge_group ]; then forced=true; fi
+          changed="$(mktemp)"
+          : > "$changed"
+          if [ "$forced" != true ]; then
+            case "$EVENT" in
+              pull_request)
+                git fetch --no-tags origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+                git diff --name-only "origin/$BASE_REF" HEAD > "$changed"
+                ;;
+              push)
+                if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                  git diff --name-only "$BEFORE" HEAD > "$changed"
+                else
+                  forced=true
+                fi
+                ;;
+              workflow_dispatch)
+                base=""
+                if [ "$GITHUB_REF" = refs/heads/main ]; then
+                  base="$(git rev-parse --verify -q "HEAD^" || true)"
+                else
+                  git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+                  base="$(git merge-base origin/main HEAD || true)"
+                fi
+                if [ -n "$base" ]; then
+                  git diff --name-only "$base" HEAD > "$changed"
+                else
+                  forced=true
+                fi
+                ;;
+              *) forced=true ;;
+            esac
+          fi
+          tracked="$(mktemp)"
+          git ls-files > "$tracked"
+          zig run build/selection.zig -- --changed "$changed" --full "$forced" --github-output "$GITHUB_OUTPUT"
+          zig run build/selection.zig -- --check --tracked "$tracked"
+
   ci:
     name: CI
+    needs: classify
     uses: ./.github/workflows/build.yml
+    with:
+      docs: ${{ needs.classify.outputs.docs == 'true' }}
+      full: ${{ needs.classify.outputs.full == 'true' }}
+      providers: ${{ needs.classify.outputs.providers == 'true' }}
+      runtime: ${{ needs.classify.outputs.runtime == 'true' }}
+      targets: ${{ needs.classify.outputs.targets == 'true' }}
+      suites: ${{ needs.classify.outputs.suites }}

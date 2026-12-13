@@ -118,31 +118,50 @@ fn binaryName(binary: Binary) []const u8 {
     };
 }
 
-fn make(b: *std.Build, cwd: []const u8, argv: []const []const u8) *std.Build.Step.Run {
-    const step = b.addSystemCommand(argv);
+const Product = struct { source: []const u8, name: []const u8 };
+
+const Products = struct { paths: []std.Build.LazyPath, step: *std.Build.Step.Run };
+
+fn treeDigest(b: *std.Build, root: []const u8) ?[]const u8 {
+    const head = std.process.run(b.allocator, b.graph.io, .{ .argv = &.{ "git", "-C", root, "rev-parse", "HEAD" } }) catch return null;
+    if (head.term != .exited or head.term.exited != 0) return null;
+    const status = std.process.run(b.allocator, b.graph.io, .{ .argv = &.{ "git", "-C", root, "status", "--porcelain", "--untracked-files=no" } }) catch return null;
+    if (status.term != .exited or status.term.exited != 0) return null;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(head.stdout);
+    hash.update(status.stdout);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return b.fmt("{s}", .{hex});
+}
+
+fn productStep(b: *std.Build, cwd: []const u8, pre: ?*std.Build.Step, argv: []const []const u8, products: []const Product) Products {
+    var buffer: [8192]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writer.writeAll("set -eu\n") catch @panic("oom");
+    for (products, 0..) |_, index| {
+        writer.print("o{d}=\"${d}\"\n", .{ index + 1, index + 1 }) catch @panic("oom");
+    }
+    writer.print("shift {d}\n\"$@\"\n", .{products.len}) catch @panic("oom");
+    for (products, 0..) |product, index| {
+        writer.print("cp {s} \"$o{d}\"\n", .{ product.source, index + 1 }) catch @panic("oom");
+    }
+    const step = b.addSystemCommand(&.{ "sh", "-c", writer.buffered(), "sh" });
+    var paths: [8]std.Build.LazyPath = undefined;
+    for (products, 0..) |product, index| paths[index] = step.addOutputFileArg(product.name);
+    step.addArgs(argv);
     step.setCwd(b.path(cwd));
-    return step;
+    if (pre) |dep| step.step.dependOn(dep);
+    if (treeDigest(b, cwd)) |digest| step.setEnvironmentVariable("STDK_TREE", digest) else step.has_side_effects = true;
+    const list = b.allocator.alloc(std.Build.LazyPath, products.len) catch @panic("oom");
+    @memcpy(list, paths[0..products.len]);
+    return .{ .paths = list, .step = step };
 }
 
-fn cmake(b: *std.Build, source: []const u8, build_dir: []const u8, options: []const []const u8) struct { configure: *std.Build.Step.Run, build: *std.Build.Step.Run } {
-    var argv = std.ArrayList([]const u8).empty;
-    argv.appendSlice(b.allocator, &.{ "cmake", "-S", source, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release" }) catch @panic("oom");
-    argv.appendSlice(b.allocator, options) catch @panic("oom");
-    const configure = b.addSystemCommand(argv.items);
-    const build = b.addSystemCommand(&.{ "cmake", "--build", build_dir, "-j4" });
-    build.step.dependOn(&configure.step);
-    return .{ .configure = configure, .build = build };
-}
-
-fn copyOut(b: *std.Build, dep: *std.Build.Step, source: []const u8, name: []const u8) std.Build.LazyPath {
-    const copy = b.addSystemCommand(&.{"cp"});
-    copy.addFileArg2(b.path(source), .{});
-    copy.step.dependOn(dep);
-    return copy.addOutputFileArg(name);
-}
-
-fn installOut(b: *std.Build, dep: *std.Build.Step, source: []const u8, name: []const u8) *std.Build.Step.InstallFile {
-    return b.addInstallFileWithDir(copyOut(b, dep, source, name), .{ .custom = "benchmark/bin" }, name);
+fn relativeTo(cwd: []const u8, path: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, path, cwd) and path.len > cwd.len and path[cwd.len] == '/') return path[cwd.len + 1 ..];
+    return path;
 }
 
 fn gnu(b: *std.Build, cwd: []const u8, argv: []const []const u8, dummy_dir: std.Build.LazyPath) *std.Build.Step.Run {
@@ -150,6 +169,7 @@ fn gnu(b: *std.Build, cwd: []const u8, argv: []const []const u8, dummy_dir: std.
         "sh", "-c",
         \\dummy="$(cd "$1" && pwd)"
         \\export MAKEINFO="$dummy/makeinfo" TEXI2PDF="$dummy/texi2pdf"
+        \\export PATH="$dummy:$PATH"
         \\shift
         \\exec "$@"
         ,
@@ -161,20 +181,20 @@ fn gnu(b: *std.Build, cwd: []const u8, argv: []const []const u8, dummy_dir: std.
     return step;
 }
 
-fn gnuChain(b: *std.Build, cwd: []const u8, dummy_dir: std.Build.LazyPath, pre: ?*std.Build.Step, bootstrap_argv: []const []const u8, configure_argv: []const []const u8, make_argv: []const []const u8) *std.Build.Step.Run {
-    const bootstrap = gnu(b, cwd, bootstrap_argv, dummy_dir);
-    if (pre) |dep| bootstrap.step.dependOn(dep);
-    const configure = gnu(b, cwd, configure_argv, dummy_dir);
-    configure.step.dependOn(&bootstrap.step);
-    const make_step = gnu(b, cwd, make_argv, dummy_dir);
-    make_step.step.dependOn(&configure.step);
-    return make_step;
+fn gnuTool(b: *std.Build, cwd: []const u8, script: []const u8, dummy_dir: std.Build.LazyPath, pre: ?*std.Build.Step, name: []const u8) *std.Build.Step.InstallFile {
+    const step = gnu(b, cwd, &.{ "sh", "-c", script, "sh" }, dummy_dir);
+    if (pre) |dep| step.step.dependOn(dep);
+    if (treeDigest(b, cwd)) |digest| step.setEnvironmentVariable("STDK_TREE", digest) else step.has_side_effects = true;
+    const bin = step.addOutputFileArg(name);
+    return b.addInstallFileWithDir(bin, .{ .custom = "benchmark/bin" }, name);
 }
 fn archiveFileName(url: []const u8) []const u8 {
     return url[std.mem.findScalarLast(u8, url, '/').? + 1 ..];
 }
 
-fn addBinaryFetch(b: *std.Build, ctx: *const common.Settings, ref: BinaryRef) *std.Build.Step.Run {
+const Fetched = struct { step: *std.Build.Step.Run, paths: []std.Build.LazyPath };
+
+fn addBinaryFetch(b: *std.Build, ctx: *const common.Settings, ref: BinaryRef) Fetched {
     const stage = b.fmt("{s}/{s}.d", .{ bin_pkgs_dir, archiveFileName(ref.url) });
     const fetch_exe = b.addExecutable(.{
         .name = "binary_fetch",
@@ -187,14 +207,15 @@ fn addBinaryFetch(b: *std.Build, ctx: *const common.Settings, ref: BinaryRef) *s
     });
     const fetch = b.addRunArtifact(fetch_exe);
     fetch.addArgs(&.{ ref.url, ref.sha256, bin_pkgs_dir, archiveFileName(ref.url), stage });
-    for (ref.installs) |install| {
-        fetch.addArg(install.member);
-    }
-    return fetch;
+    fetch.addArg(b.fmt("{d}", .{ref.installs.len}));
+    for (ref.installs) |install| fetch.addArg(install.member);
+    const paths = b.allocator.alloc(std.Build.LazyPath, ref.installs.len) catch @panic("oom");
+    for (ref.installs, 0..) |install, index| paths[index] = fetch.addOutputFileArg(binaryName(install.binary));
+    return .{ .step = fetch, .paths = paths };
 }
 
 fn addBinaryRefs(b: *std.Build, ctx: *const common.Settings) struct { sevenzz: *std.Build.Step.InstallFile, rar: *std.Build.Step.InstallFile, unrar: *std.Build.Step.InstallFile } {
-    var fetches: [binary_refs.len]?*std.Build.Step.Run = @splat(null);
+    var fetches: [binary_refs.len]?Fetched = @splat(null);
     var installs: [3]?*std.Build.Step.InstallFile = .{ null, null, null };
     for (binary_refs, 0..) |ref, i| {
         const fetch = blk: {
@@ -205,12 +226,10 @@ fn addBinaryRefs(b: *std.Build, ctx: *const common.Settings) struct { sevenzz: *
             fetches[i] = created;
             break :blk created;
         };
-        for (ref.installs) |install| {
+        for (ref.installs, 0..) |install, index| {
             const slot = @backingInt(install.binary);
             if (installs[slot] != null) continue;
-            const source = b.path(b.fmt("{s}/{s}.d/{s}", .{ bin_pkgs_dir, archiveFileName(ref.url), install.member }));
-            const target = b.addInstallFileWithDir(source, .{ .custom = "benchmark/bin/bins" }, binaryName(install.binary));
-            target.step.dependOn(&fetch.step);
+            const target = b.addInstallFileWithDir(fetch.paths[index], .{ .custom = "benchmark/bin/bins" }, binaryName(install.binary));
             installs[slot] = target;
         }
     }
@@ -218,21 +237,20 @@ fn addBinaryRefs(b: *std.Build, ctx: *const common.Settings) struct { sevenzz: *
 }
 
 fn addSevenZz(b: *std.Build) struct { sevenzz: *std.Build.Step.InstallFile, lzma: *std.Build.Step.InstallFile } {
-    const make_7zz = make(b, "vendor/7zip/CPP/7zip/Bundles/Alone2", &.{ "make", "-f", "../../cmpl_mac_arm64.mak", "DISABLE_RAR_COMPRESS=1", "CFLAGS_WARN_WALL=-Werror -Wall -Wextra -Wno-lifetime-safety-intra-tu-suggestions -Wno-lifetime-safety-cross-tu-suggestions" });
-    const make_lzma = make(b, "vendor/7zip/CPP/7zip/Bundles/LzmaCon", &.{ "make", "-f", "makefile.gcc", "-j4" });
+    const sevenzz = productStep(b, "vendor/7zip/CPP/7zip/Bundles/Alone2", null, &.{ "make", "-f", "../../cmpl_mac_arm64.mak", "DISABLE_RAR_COMPRESS=1", "CFLAGS_WARN_WALL=-Werror -Wall -Wextra -Wno-lifetime-safety-intra-tu-suggestions -Wno-lifetime-safety-cross-tu-suggestions" }, &.{.{ .source = "b/m_arm64/7zz", .name = "7zz" }});
+    const lzma = productStep(b, "vendor/7zip/CPP/7zip/Bundles/LzmaCon", null, &.{ "make", "-f", "makefile.gcc", "-j4" }, &.{.{ .source = "_o/lzma", .name = "lzma" }});
     return .{
-        .sevenzz = installOut(b, &make_7zz.step, "vendor/7zip/CPP/7zip/Bundles/Alone2/b/m_arm64/7zz", "7zz"),
-        .lzma = installOut(b, &make_lzma.step, "vendor/7zip/CPP/7zip/Bundles/LzmaCon/_o/lzma", "lzma"),
+        .sevenzz = b.addInstallFileWithDir(sevenzz.paths[0], .{ .custom = "benchmark/bin" }, "7zz"),
+        .lzma = b.addInstallFileWithDir(lzma.paths[0], .{ .custom = "benchmark/bin" }, "lzma"),
     };
 }
 
 fn addMakePair(b: *std.Build, cwd: []const u8, cmd_arg: []const u8, cmd_src: []const u8, cmd_name: []const u8, lib_arg: []const u8, lib_src: []const u8, lib_name: []const u8) MakePair {
-    const make_cmd = make(b, cwd, &.{ "make", cmd_arg });
-    const make_lib = make(b, cwd, &.{ "make", lib_arg });
-    make_lib.step.dependOn(&make_cmd.step);
+    const cmd = productStep(b, cwd, null, &.{ "make", cmd_arg }, &.{.{ .source = relativeTo(cwd, cmd_src), .name = cmd_name }});
+    const lib = productStep(b, cwd, &cmd.step.step, &.{ "make", lib_arg }, &.{.{ .source = relativeTo(cwd, lib_src), .name = lib_name }});
     return .{
-        .cmd = installOut(b, &make_cmd.step, cmd_src, cmd_name),
-        .lib = copyOut(b, &make_lib.step, lib_src, lib_name),
+        .cmd = b.addInstallFileWithDir(cmd.paths[0], .{ .custom = "benchmark/bin" }, cmd_name),
+        .lib = lib.paths[0],
     };
 }
 
@@ -243,32 +261,25 @@ fn addZstd(b: *std.Build) MakePair {
 }
 
 fn addXz(b: *std.Build) struct { cmd: *std.Build.Step.InstallFile, lib: std.Build.LazyPath } {
-    const xz = cmake(b, "vendor/xz", "zig-out/benchmark/build/xz", &.{
-        "-DBUILD_SHARED_LIBS=OFF",
-        "-DXZ_TOOL_XZ=ON",
-        "-DXZ_TOOL_XZDEC=OFF",
-        "-DXZ_TOOL_LZMADEC=OFF",
-        "-DXZ_TOOL_LZMAINFO=OFF",
-        "-DXZ_NLS=OFF",
-        "-DXZ_DOC=OFF",
-        "-DXZ_DOXYGEN=OFF",
+    const products = productStep(b, ".", null, &.{ "sh", "-c", "cmake -S vendor/xz -B zig-out/benchmark/build/xz -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DXZ_TOOL_XZ=ON -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF -DXZ_NLS=OFF -DXZ_DOC=OFF -DXZ_DOXYGEN=OFF && cmake --build zig-out/benchmark/build/xz -j4" }, &.{
+        .{ .source = "zig-out/benchmark/build/xz/xz", .name = "xz" },
+        .{ .source = "zig-out/benchmark/build/xz/liblzma.a", .name = "liblzma.a" },
     });
     return .{
-        .cmd = installOut(b, &xz.build.step, "zig-out/benchmark/build/xz/xz", "xz"),
-        .lib = copyOut(b, &xz.build.step, "zig-out/benchmark/build/xz/liblzma.a", "liblzma.a"),
+        .cmd = b.addInstallFileWithDir(products.paths[0], .{ .custom = "benchmark/bin" }, "xz"),
+        .lib = products.paths[1],
     };
 }
 
 fn addBzip2(b: *std.Build) struct { cmd: *std.Build.Step.InstallFile, lib: std.Build.LazyPath, lib_install: *std.Build.Step.InstallFile } {
-    const bzip2 = cmake(b, "vendor/bzip2", "zig-out/benchmark/build/bzip2", &.{
-        "-DENABLE_STATIC_LIB=ON",
-        "-DENABLE_SHARED_LIB=OFF",
+    const products = productStep(b, ".", null, &.{ "sh", "-c", "cmake -S vendor/bzip2 -B zig-out/benchmark/build/bzip2 -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC_LIB=ON -DENABLE_SHARED_LIB=OFF && cmake --build zig-out/benchmark/build/bzip2 -j4" }, &.{
+        .{ .source = "zig-out/benchmark/build/bzip2/bzip2", .name = "bzip2" },
+        .{ .source = "zig-out/benchmark/build/bzip2/libbz2_static.a", .name = "libbz2.a" },
     });
-    const lib = copyOut(b, &bzip2.build.step, "zig-out/benchmark/build/bzip2/libbz2_static.a", "libbz2.a");
     return .{
-        .cmd = installOut(b, &bzip2.build.step, "zig-out/benchmark/build/bzip2/bzip2", "bzip2"),
-        .lib = lib,
-        .lib_install = b.addInstallFileWithDir(lib, .{ .custom = "benchmark/bin" }, "libbz2.a"),
+        .cmd = b.addInstallFileWithDir(products.paths[0], .{ .custom = "benchmark/bin" }, "bzip2"),
+        .lib = products.paths[1],
+        .lib_install = b.addInstallFileWithDir(products.paths[1], .{ .custom = "benchmark/bin" }, "libbz2.a"),
     };
 }
 
@@ -287,7 +298,6 @@ fn addTexinfoDummy(b: *std.Build) std.Build.LazyPath {
 }
 
 fn addGzip(b: *std.Build, dummy_dir: std.Build.LazyPath) *std.Build.Step.InstallFile {
-    const bootstrap = gnu(b, "vendor/gzip", &.{ "./bootstrap", "--skip-po" }, dummy_dir);
     const patch = b.addSystemCommand(&.{
         "sh", "-c",
         \\if grep -q 'defined __cplusplus ?  : 0' vendor/gzip/lib/stdckdint.h 2>/dev/null; then
@@ -296,77 +306,73 @@ fn addGzip(b: *std.Build, dummy_dir: std.Build.LazyPath) *std.Build.Step.Install
         ,
         "sh",
     });
-    patch.step.dependOn(&bootstrap.step);
-    const configure = gnu(b, "vendor/gzip", &.{"./configure"}, dummy_dir);
-    configure.step.dependOn(&patch.step);
-    const make_gzip = gnu(b, "vendor/gzip", &.{ "make", "-j4" }, dummy_dir);
-    make_gzip.step.dependOn(&configure.step);
-    return installOut(b, &make_gzip.step, "vendor/gzip/gzip", "gzip");
+    const script =
+        \\set -eu
+        \\./bootstrap --skip-po
+        \\./configure
+        \\make -j4
+        \\cp gzip "$1"
+    ;
+    return gnuTool(b, "vendor/gzip", script, dummy_dir, &patch.step, "gzip");
 }
 
 fn addTar(b: *std.Build, dummy_dir: std.Build.LazyPath) *std.Build.Step.InstallFile {
     const check_bison = b.addSystemCommand(&.{ "sh", "-c", "if [ ! -x /opt/homebrew/opt/bison/bin/bison ]; then echo 'GNU tar build requires bison >= 2.4 (for example Homebrew bison); install it and retry' >&2; exit 1; fi" });
-    const make_tar = gnuChain(b, "vendor/tar", dummy_dir, &check_bison.step, &.{ "sh", "-c", "export PATH=\"/opt/homebrew/opt/bison/bin:$PATH\"; exec ./bootstrap --skip-po" }, &.{ "sh", "-c", "export PATH=\"/opt/homebrew/opt/bison/bin:$PATH\"; export CXX=\"${CXX:-c++}\"; exec ./configure --disable-nls" }, &.{ "sh", "-c", "export PATH=\"/opt/homebrew/opt/bison/bin:$PATH\"; exec make -j4 LIBS=-liconv MAKEINFO=true" });
-    return installOut(b, &make_tar.step, "vendor/tar/src/tar", "tar");
+    const script =
+        \\set -eu
+        \\export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+        \\export CXX="${CXX:-c++}"
+        \\./bootstrap --skip-po
+        \\./configure --disable-nls
+        \\make -j4 LIBS=-liconv MAKEINFO=true
+        \\cp src/tar "$1"
+    ;
+    return gnuTool(b, "vendor/tar", script, dummy_dir, &check_bison.step, "tar");
 }
 
 fn addLibzip(b: *std.Build) struct { cmd: *std.Build.Step.InstallFile, lib: std.Build.LazyPath, configure: *std.Build.Step.Run, build: *std.Build.Step.Run } {
-    const libzip = cmake(b, "vendor/libzip", libzip_build_dir, &.{
-        "-DBUILD_TOOLS=ON",
-        "-DBUILD_SHARED_LIBS=OFF",
-        "-DBUILD_DOC=OFF",
-        "-DBUILD_EXAMPLES=OFF",
-        "-DBUILD_REGRESS=OFF",
-        "-DBUILD_OSSFUZZ=OFF",
+    const script = b.fmt("cmake -S vendor/libzip -B {s} -DCMAKE_BUILD_TYPE=Release -DBUILD_TOOLS=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_DOC=OFF -DBUILD_EXAMPLES=OFF -DBUILD_REGRESS=OFF -DBUILD_OSSFUZZ=OFF && cmake --build {s} -j4", .{ libzip_build_dir, libzip_build_dir });
+    const products = productStep(b, ".", null, &.{ "sh", "-c", script }, &.{
+        .{ .source = libzip_build_dir ++ "/src/ziptool", .name = "ziptool" },
+        .{ .source = libzip_build_dir ++ "/lib/libzip.a", .name = "liblibzip_a.a" },
     });
     return .{
-        .cmd = installOut(b, &libzip.build.step, libzip_build_dir ++ "/src/ziptool", "ziptool"),
-        .lib = copyOut(b, &libzip.build.step, libzip_build_dir ++ "/lib/libzip.a", "liblibzip_a.a"),
-        .configure = libzip.configure,
-        .build = libzip.build,
+        .cmd = b.addInstallFileWithDir(products.paths[0], .{ .custom = "benchmark/bin" }, "ziptool"),
+        .lib = products.paths[1],
+        .configure = products.step,
+        .build = products.step,
     };
 }
 
 fn addUnrar(b: *std.Build) struct { cmd: *std.Build.Step.InstallFile, lib: std.Build.LazyPath } {
-    const make_lib = b.addSystemCommand(&.{ "sh", "-c", "make clean && make -j4 lib" });
-    make_lib.setCwd(b.path("vendor/unrar"));
-    const copy = b.addSystemCommand(&.{"cp"});
-    copy.addFileArg2(b.path("vendor/unrar/libunrar.a"), .{});
-    copy.step.dependOn(&make_lib.step);
-    const lib = copy.addOutputFileArg("libunrar.a");
-    const make_cmd = b.addSystemCommand(&.{ "sh", "-c", "make clean && make -j4" });
-    make_cmd.setCwd(b.path("vendor/unrar"));
-    make_cmd.step.dependOn(&copy.step);
+    const lib = productStep(b, "vendor/unrar", null, &.{ "sh", "-c", "make clean && make -j4 lib" }, &.{.{ .source = "libunrar.a", .name = "libunrar.a" }});
+    const cmd = productStep(b, "vendor/unrar", &lib.step.step, &.{ "sh", "-c", "make clean && make -j4" }, &.{.{ .source = "unrar", .name = "unrar" }});
     return .{
-        .cmd = installOut(b, &make_cmd.step, "vendor/unrar/unrar", "unrar"),
-        .lib = lib,
+        .cmd = b.addInstallFileWithDir(cmd.paths[0], .{ .custom = "benchmark/bin" }, "unrar"),
+        .lib = lib.paths[0],
     };
 }
 
 fn addFastLzma2(b: *std.Build) struct { lib: std.Build.LazyPath, test_run: *std.Build.Step.Run } {
-    const make_lib = b.addSystemCommand(&.{ "sh", "-c", "make -j4 $(ls *.c | sed 's/\\.c$/.o/')" });
-    make_lib.setCwd(b.path("vendor/fast-lzma2"));
-    const archive = b.addSystemCommand(&.{ "sh", "-c", "ar rcs \"$1\" vendor/fast-lzma2/*.o", "sh" });
-    const lib = archive.addOutputFileArg("libfast-lzma2.a");
-    archive.step.dependOn(&make_lib.step);
+    const products = productStep(b, "vendor/fast-lzma2", null, &.{ "sh", "-c", "make -j4 $(ls *.c | sed 's/\\.c$/.o/') && ar rcs libfast-lzma2.a *.o" }, &.{.{ .source = "libfast-lzma2.a", .name = "libfast-lzma2.a" }});
     const make_test = b.addSystemCommand(&.{ "make", "-j4", "CFLAGS=-Wall -O1 -pthread -I.." });
-    make_test.addFileArg2(lib, .{ .prefix = "LIB=" });
+    make_test.addFileArg2(products.paths[0], .{ .prefix = "LIB=" });
     make_test.setCwd(b.path("vendor/fast-lzma2/test"));
-    make_test.step.dependOn(&archive.step);
-    return .{ .lib = lib, .test_run = make_test };
+    make_test.step.dependOn(&products.step.step);
+    return .{ .lib = products.paths[0], .test_run = make_test };
 }
 
 fn addWimlib(b: *std.Build, dummy_dir: std.Build.LazyPath) *std.Build.Step.InstallFile {
-    const make_wimlib = gnuChain(
-        b,
-        "vendor/wimlib",
-        dummy_dir,
-        null,
-        &.{ "sh", "-c", "export LIBTOOLIZE=glibtoolize; exec autoreconf -i" },
-        &.{ "sh", "-c", "exec ./configure --without-fuse --without-ntfs-3g --disable-shared" },
-        &.{ "sh", "-c", "make clean >/dev/null 2>&1; exec make -j4 wimlib-imagex" },
-    );
-    return installOut(b, &make_wimlib.step, "vendor/wimlib/wimlib-imagex", "wimlib-imagex");
+    const script =
+        \\set -eu
+        \\export LIBTOOLIZE=glibtoolize
+        \\autoreconf -i
+        \\./configure --without-fuse --without-ntfs-3g --disable-shared
+        \\make clean >/dev/null 2>&1 || true
+        \\make -j4 wimlib-imagex
+        \\cp wimlib-imagex "$1"
+    ;
+    return gnuTool(b, "vendor/wimlib", script, dummy_dir, null, "wimlib-imagex");
 }
 
 fn addSquashfsTools(b: *std.Build) struct { mksquashfs: *std.Build.Step.InstallFile, unsquashfs: *std.Build.Step.InstallFile } {
@@ -374,52 +380,38 @@ fn addSquashfsTools(b: *std.Build) struct { mksquashfs: *std.Build.Step.InstallF
         "sh",                                                                                                                                                     "-c",
         "git -C vendor/squashfs-tools checkout -- squashfs-tools/mksquashfs.c && git -C vendor/squashfs-tools apply ../../patch/squashfs-tools/mksquashfs.patch",
     });
-    const make_tools = make(b, "vendor/squashfs-tools/squashfs-tools", &.{
+    const products = productStep(b, "vendor/squashfs-tools/squashfs-tools", &apply_patch.step, &.{
         "sh",                                                                                                                                                                                                               "-c",
         "make clean >/dev/null 2>&1; exec make -j4 XZ_SUPPORT=1 LZO_SUPPORT=1 LZ4_SUPPORT=1 ZSTD_SUPPORT=1 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS=-I/opt/homebrew/include EXTRA_LDFLAGS=-L/opt/homebrew/lib mksquashfs unsquashfs",
+    }, &.{
+        .{ .source = "mksquashfs", .name = "mksquashfs" },
+        .{ .source = "unsquashfs", .name = "unsquashfs" },
     });
-    make_tools.step.dependOn(&apply_patch.step);
     return .{
-        .mksquashfs = installOut(b, &make_tools.step, "vendor/squashfs-tools/squashfs-tools/mksquashfs", "mksquashfs"),
-        .unsquashfs = installOut(b, &make_tools.step, "vendor/squashfs-tools/squashfs-tools/unsquashfs", "unsquashfs"),
+        .mksquashfs = b.addInstallFileWithDir(products.paths[0], .{ .custom = "benchmark/bin" }, "mksquashfs"),
+        .unsquashfs = b.addInstallFileWithDir(products.paths[1], .{ .custom = "benchmark/bin" }, "unsquashfs"),
     };
 }
 
 fn addDwarfsTools(b: *std.Build) struct { mkdwarfs: *std.Build.Step.InstallFile, dwarfsck: *std.Build.Step.InstallFile, dwarfsextract: *std.Build.Step.InstallFile } {
-    var cfg = std.ArrayList([]const u8).empty;
-    cfg.appendSlice(b.allocator, &.{
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DNIXPKGS_DWARFS_VERSION_OVERRIDE=v0.11.3",
-        "-ULIBCRYPTO*",
-        "-Upkgcfg_lib_LIBCRYPTO*",
-        "-DWITH_FUSE_DRIVER=OFF",
-        "-DWITH_TESTS=OFF",
-        "-DWITH_BENCHMARKS=OFF",
-        "-DWITH_MAN_PAGES=OFF",
-        "-DWITH_MAN_OPTION=OFF",
-        "-DWITH_DESKTOP_INTEGRATION=OFF",
-        "-DENABLE_STACKTRACE=OFF",
-        "-DTRY_ENABLE_FLAC=OFF",
-        "-DFETCHCONTENT_SOURCE_DIR_RANGE-V3=/tmp/range-v3",
-        "-DCMAKE_CXX_FLAGS=-I/tmp/date_include",
-    }) catch @panic("oom");
-    const env = b.addSystemCommand(&.{ "sh", "-c", "export PKG_CONFIG_PATH=/opt/homebrew/opt/libarchive/lib/pkgconfig:$PKG_CONFIG_PATH; exec cmake -S vendor/dwarfs -B zig-out/benchmark/build/dwarfs \"$@\"", "sh" });
-    env.addArgs(cfg.items);
-    const build = b.addSystemCommand(&.{ "sh", "-c", "export PKG_CONFIG_PATH=/opt/homebrew/opt/libarchive/lib/pkgconfig:$PKG_CONFIG_PATH; exec cmake --build zig-out/benchmark/build/dwarfs -j4 --target mkdwarfs dwarfsck dwarfsextract", "sh" });
-    build.step.dependOn(&env.step);
+    const script = b.fmt("export PKG_CONFIG_PATH=/opt/homebrew/opt/libarchive/lib/pkgconfig:$PKG_CONFIG_PATH; cmake -S vendor/dwarfs -B zig-out/benchmark/build/dwarfs -DCMAKE_BUILD_TYPE=Release -DNIXPKGS_DWARFS_VERSION_OVERRIDE=v0.11.3 -ULIBCRYPTO* -Upkgcfg_lib_LIBCRYPTO* -DWITH_FUSE_DRIVER=OFF -DWITH_TESTS=OFF -DWITH_BENCHMARKS=OFF -DWITH_MAN_PAGES=OFF -DWITH_MAN_OPTION=OFF -DWITH_DESKTOP_INTEGRATION=OFF -DENABLE_STACKTRACE=OFF -DTRY_ENABLE_FLAC=OFF -DFETCHCONTENT_SOURCE_DIR_RANGE-V3=/tmp/range-v3 -DCMAKE_CXX_FLAGS=-I/tmp/date_include && cmake --build zig-out/benchmark/build/dwarfs -j4 --target mkdwarfs dwarfsck dwarfsextract", .{});
+    const products = productStep(b, ".", null, &.{ "sh", "-c", script }, &.{
+        .{ .source = "zig-out/benchmark/build/dwarfs/mkdwarfs", .name = "mkdwarfs" },
+        .{ .source = "zig-out/benchmark/build/dwarfs/dwarfsck", .name = "dwarfsck" },
+        .{ .source = "zig-out/benchmark/build/dwarfs/dwarfsextract", .name = "dwarfsextract" },
+    });
     return .{
-        .mkdwarfs = installOut(b, &build.step, "zig-out/benchmark/build/dwarfs/mkdwarfs", "mkdwarfs"),
-        .dwarfsck = installOut(b, &build.step, "zig-out/benchmark/build/dwarfs/dwarfsck", "dwarfsck"),
-        .dwarfsextract = installOut(b, &build.step, "zig-out/benchmark/build/dwarfs/dwarfsextract", "dwarfsextract"),
+        .mkdwarfs = b.addInstallFileWithDir(products.paths[0], .{ .custom = "benchmark/bin" }, "mkdwarfs"),
+        .dwarfsck = b.addInstallFileWithDir(products.paths[1], .{ .custom = "benchmark/bin" }, "dwarfsck"),
+        .dwarfsextract = b.addInstallFileWithDir(products.paths[2], .{ .custom = "benchmark/bin" }, "dwarfsextract"),
     };
 }
 
 fn addBrotli(b: *std.Build) *std.Build.Step.InstallFile {
-    const brotli = cmake(b, "vendor/brotli", "zig-out/benchmark/build/brotli", &.{
-        "-DBUILD_SHARED_LIBS=OFF",
-        "-DBROTLI_DISABLE_TESTS=ON",
+    const products = productStep(b, ".", null, &.{ "sh", "-c", "cmake -S vendor/brotli -B zig-out/benchmark/build/brotli -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBROTLI_DISABLE_TESTS=ON && cmake --build zig-out/benchmark/build/brotli -j4" }, &.{
+        .{ .source = "zig-out/benchmark/build/brotli/brotli", .name = "brotli" },
     });
-    return installOut(b, &brotli.build.step, "zig-out/benchmark/build/brotli/brotli", "brotli");
+    return b.addInstallFileWithDir(products.paths[0], .{ .custom = "benchmark/bin" }, "brotli");
 }
 
 fn addLz4(b: *std.Build) MakePair {

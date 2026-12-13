@@ -217,7 +217,10 @@ pub fn main(init: std.process.Init) !void {
             verified += 1;
         }
     }
-    std.debug.print("ORACLES_END verified={d} unverified={d} skipped={d}\n", .{ verified, unverified, skipped });
+    var verdict_buffer: [160]u8 = undefined;
+    const verdict = std.mem.print(&verdict_buffer, "ORACLES_END verified={d} unverified={d} skipped={d}\n", .{ verified, unverified, skipped }) catch "ORACLES_END\n";
+    std.debug.print("{s}", .{verdict});
+    std.Io.File.stdout().writeStreamingAll(init.io, verdict) catch {};
     if (strict and (unverified != 0 or skipped != 0)) {
         std.debug.print("strict run: {d} unverified and {d} skipped scenarios.\n", .{ unverified, skipped });
         std.process.exit(1);
