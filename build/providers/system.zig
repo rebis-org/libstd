@@ -210,7 +210,7 @@ pub const primitive_profiles = [_]Profile{ .sha1, .sha256, .hmac, .pbkdf2, .aes 
 
 pub fn familyOf(target: std.Build.ResolvedTarget) Family {
     return switch (target.result.os.tag) {
-        .macos, .ios, .tvos, .watchos, .visionos => .apple,
+        .macos, .ios, .maccatalyst, .tvos, .watchos, .visionos => .apple,
         .linux => switch (target.result.abi) {
             .gnu, .gnuabin32, .gnuabi64, .gnueabi, .gnueabihf => .linux_gnu,
             .musl, .muslabin32, .muslabi64, .musleabi, .musleabihf => .linux_musl,

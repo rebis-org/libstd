@@ -89,6 +89,14 @@ fn uniformCapabilities(comptime impl: Implementation) [capabilities.len]Implemen
     return choices;
 }
 
+fn systemIntegrations(comptime family: system.Family) std.EnumSet(system.Integration) {
+    var set: std.EnumSet(system.Integration) = .empty;
+    for (system.system_table) |row| {
+        if (row.family == family) set.insert(row.integration);
+    }
+    return set;
+}
+
 fn distUniformRow(b: *std.Build, comptime provider: []const u8) DistPlan {
     const impl: Implementation = comptime if (std.mem.eql(u8, provider, "onprem"))
         .onprem
@@ -169,13 +177,24 @@ fn mergeableRow(b: *std.Build, comptime form: manifest.Distribution) DistPlan {
     inline for (capabilities, 0..) |capability, index| common.putCapability(provider_options, capability, choices[index], false);
     provider_options.addOption(Implementation, "leaf_impl", leaf_impl);
     provider_options.addOption(Implementation, "grammar_impl", grammar_impl);
-    common.putSystemLayers(provider_options, .{}, false, false, false);
-    const demand = providers.Demand.compute(.{
+    const darwin_system: std.EnumSet(system.Integration) = if (comptime std.mem.startsWith(u8, form.id, "darwin."))
+        systemIntegrations(.apple)
+    else
+        .empty;
+    common.putSystemLayers(provider_options, darwin_system, false, false, false);
+    const base_demand = providers.Demand.compute(.{
         .primitives = primitives_impl,
         .leaf = leaf_impl,
         .grammar = grammar_impl,
         .capabilities = &choices,
     });
+    const demand = if (comptime std.mem.startsWith(u8, form.id, "darwin.")) blk: {
+        var with_system = base_demand;
+        with_system.system = darwin_system;
+        with_system.system_family = .apple;
+        with_system.system_per_target = true;
+        break :blk with_system;
+    } else base_demand;
     return .{ .options = provider_options.createModule(), .demand = demand };
 }
 
@@ -189,12 +208,14 @@ fn mergeableOnTarget(target: std.Build.ResolvedTarget, impl: Implementation, lib
 
 fn systemFamilyOfForm(comptime form: manifest.Distribution) system.Family {
     if (comptime std.mem.startsWith(u8, form.id, "macos.")) return .apple;
+    if (comptime std.mem.startsWith(u8, form.id, "darwin.")) return .apple;
     if (comptime std.mem.startsWith(u8, form.id, "linux.gnu.")) return .linux_gnu;
     @compileError("the support table publishes a system row with no target family: " ++ form.id);
 }
 
 fn systemRowTarget(b: *std.Build, comptime form: manifest.Distribution) std.Build.ResolvedTarget {
     const macos = comptime std.mem.startsWith(u8, form.id, "macos.");
+    if (comptime !macos and !std.mem.startsWith(u8, form.id, "linux.gnu.")) @compileError("the single-target system row names no target: " ++ form.id);
     const arch_name: []const u8 = comptime if (form.arch) |arch| arch else if (macos) manifest.apple_arches[0] else manifest.linux_gnu_arches[0];
     const slice = comptime manifest.sliceFor(arch_name);
     var query = std.Target.Query{ .cpu_arch = slice.arch, .os_tag = if (macos) .macos else .linux };
@@ -238,16 +259,27 @@ fn systemDistRow(b: *std.Build, comptime form: manifest.Distribution) DistPlan {
     provider_options.addOption(Implementation, "leaf_impl", .onprem);
     provider_options.addOption(Implementation, "grammar_impl", .onprem);
     common.putSystemLayers(provider_options, required, true, true, false);
-    const target = systemRowTarget(b, form);
-    const plan = system.plan(b, target, required, null, null) catch |err| {
-        std.debug.print("invalid configuration: the system distribution row {s} has no provisioned target plan: {s}.\n", .{ form.id, @errorName(err) });
-        std.process.exit(1);
-    };
     var libraries: std.ArrayList([]const u8) = .empty;
     var iterator = required.iterator();
     while (iterator.next()) |integration| {
         libraries.append(b.allocator, b.fmt("-l{s}", .{system.descriptor(integration).library})) catch @panic("the distribution library list is out of memory.");
     }
+    if (comptime std.mem.startsWith(u8, form.id, "darwin.")) {
+        return .{
+            .options = provider_options.createModule(),
+            .demand = .{
+                .system = required,
+                .system_family = family,
+                .system_per_target = true,
+            },
+            .libraries_private = libraries.items,
+        };
+    }
+    const target = systemRowTarget(b, form);
+    const plan = system.plan(b, target, required, null, null) catch |err| {
+        std.debug.print("invalid configuration: the system distribution row {s} has no provisioned target plan: {s}.\n", .{ form.id, @errorName(err) });
+        std.process.exit(1);
+    };
     const triple = target.result.zigTriple(b.allocator) catch @panic("the distribution target cannot allocate the target triple.");
     return .{
         .options = provider_options.createModule(),

@@ -188,6 +188,7 @@ pub const Demand = struct {
     system_triple: []const u8 = "",
     system_family: system.Family = .unknown,
     dist_system: bool = false,
+    system_per_target: bool = false,
 
     pub const Selection = struct {
         primitives: common.Implementation = .onprem,
@@ -275,6 +276,17 @@ pub const Demand = struct {
         return self.libs.count() == 0;
     }
 
+    fn systemInputsForTarget(self: Demand, b: *std.Build, target: std.Build.ResolvedTarget) []const system.Inputs {
+        if (!self.system_per_target) return self.system_inputs;
+        return system.plan(b, target, self.system, null, null) catch |err| {
+            std.debug.print("invalid configuration: the system provider plan failed for {s}: {s}.\n", .{
+                target.result.zigTriple(b.allocator) catch "the unknown target",
+                @errorName(err),
+            });
+            std.process.exit(1);
+        };
+    }
+
     pub fn attach(self: Demand, b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, sanitize: ?std.zig.SanitizeC, required: bool) void {
         self.attachSystem(b, module, target, optimize);
         if (self.isEmpty()) return;
@@ -294,6 +306,11 @@ pub const Demand = struct {
 
     fn attachSystem(self: Demand, b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
         if (self.system.count() == 0) return;
+        if (self.system_per_target) {
+            if (system.familyOf(target) != self.system_family) return;
+            system.attach(b, module, target, optimize, self.systemInputsForTarget(b, target));
+            return;
+        }
         if (self.dist_system) {
             if (system.familyOf(target) != self.system_family) return;
         } else {
@@ -832,7 +849,7 @@ pub fn foreign(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     var system_libraries: usize = 0;
     var system_expectations: ?common.RowCounts = .{};
     if (demand.system.count() != 0 and system.hostRow(b, target)) {
-        system_libraries = appendSystemSurface(b, target, optimize, demand.system_inputs, triple, &fragments, &documents, &adapter_fragments, &root_content, &import_index, &system_expectations);
+        system_libraries = appendSystemSurface(b, target, optimize, demand.systemInputsForTarget(b, target), triple, &fragments, &documents, &adapter_fragments, &root_content, &import_index, &system_expectations);
     }
     if (import_index == 0) return null;
     root_content.appendSlice(b.allocator, "} };\n") catch @panic("the vendor root file is out of memory.");

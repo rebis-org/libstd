@@ -187,7 +187,7 @@ fn rankedLibraries(io: std.Io, allocator: std.mem.Allocator, args: Args) ![]cons
     return list.toOwnedSlice(allocator);
 }
 
-const TargetSlice = struct { arch: []const u8, os: []const u8 };
+const TargetSlice = struct { arch: []const u8, os: []const u8, simulator: bool = false };
 
 const Facet = struct {
     defined: std.ArrayList([]const u8) = .empty,
@@ -427,21 +427,25 @@ fn osName(token: []const u8) ?[]const u8 {
 }
 
 fn targetSlice(triple: []const u8) ?TargetSlice {
-    const dash = std.mem.findScalar(u8, triple, '-') orelse return null;
-    const arch = archName(triple[0..dash]) orelse return null;
-    const rest = triple[dash + 1 ..];
+    const simulator = std.mem.endsWith(u8, triple, "-simulator");
+    const body = if (simulator) triple[0 .. triple.len - "-simulator".len] else triple;
+    const dash = std.mem.findScalar(u8, body, '-') orelse return null;
+    const arch = archName(body[0..dash]) orelse return null;
+    const rest = body[dash + 1 ..];
     const dot = std.mem.findScalar(u8, rest, '.') orelse rest.len;
     const os = osName(rest[0..dot]) orelse return null;
-    return .{ .arch = arch, .os = os };
+    return .{ .arch = arch, .os = os, .simulator = simulator };
 }
 
 fn stubTargetMatches(token: []const u8, slice: TargetSlice) bool {
-    const dash = std.mem.findScalar(u8, token, '-') orelse return false;
-    const arch = archName(token[0..dash]) orelse return false;
-    const rest = token[dash + 1 ..];
+    const simulator = std.mem.endsWith(u8, token, "-simulator");
+    const body = if (simulator) token[0 .. token.len - "-simulator".len] else token;
+    const dash = std.mem.findScalar(u8, body, '-') orelse return false;
+    const arch = archName(body[0..dash]) orelse return false;
+    const rest = body[dash + 1 ..];
     const dot = std.mem.findScalar(u8, rest, '.') orelse rest.len;
     const os = osName(rest[0..dot]) orelse return false;
-    return std.mem.eql(u8, arch, slice.arch) and std.mem.eql(u8, os, slice.os);
+    return std.mem.eql(u8, arch, slice.arch) and std.mem.eql(u8, os, slice.os) and simulator == slice.simulator;
 }
 
 fn parseBracketList(allocator: std.mem.Allocator, data: []const u8, open: usize) ![]const []const u8 {

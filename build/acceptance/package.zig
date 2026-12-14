@@ -476,7 +476,7 @@ fn expectedSystemLibraries(form: manifest.Distribution) []const []const u8 {
 }
 
 fn expectedSystemDependencies(form: manifest.Distribution) []const []const u8 {
-    if (std.mem.startsWith(u8, form.id, "macos.")) return &.{ "libz.", "libbz2", "liblzma" };
+    if (std.mem.startsWith(u8, form.id, "macos.") or std.mem.startsWith(u8, form.id, "darwin.")) return &.{ "libz.", "libbz2", "liblzma" };
     return &.{ "libz.so", "libbz2.so", "liblzma.so", "libzstd.so", "liblz4.so", "libcrypto.so" };
 }
 

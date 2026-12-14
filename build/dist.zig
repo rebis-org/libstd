@@ -86,6 +86,7 @@ pub fn expand(b: *std.Build, ctx: *common.Settings) void {
                 };
                 dist.dependOn(&b.addInstallFile(archive, file_name).step);
                 if (row.system_target) |target| providers.system.addChecks(b, dist, target, row.demand.system_inputs);
+                if (row.demand.system_per_target) addSystemSliceChecks(b, dist, form, row.demand);
                 form_archives.append(b.allocator, archive) catch @panic("the distribution registry is out of memory.");
                 artifacts.append(b.allocator, .{ .provider = provider, .form = form, .archive = archive }) catch @panic("the distribution registry is out of memory.");
                 row_foreigns.append(b.allocator, provider_ctx.foreign) catch @panic("the foreign surface list is out of memory.");
@@ -95,6 +96,24 @@ pub fn expand(b: *std.Build, ctx: *common.Settings) void {
     ctx.dist_forms = form_archives.items;
     ctx.dist_artifacts = artifacts.items;
     ctx.dist_row_foreign = row_foreigns.items;
+}
+
+fn addSystemSliceChecks(b: *std.Build, step: *std.Build.Step, form: manifest.Distribution, demand: providers.Demand) void {
+    const slices = form.apple orelse return;
+    for (slices) |slice| {
+        for (slice.arches) |arch| {
+            const target = darwin.sliceTarget(b, arch);
+            const inputs = providers.system.plan(b, target, demand.system, null, null) catch |err| {
+                std.debug.print("invalid configuration: the system distribution row {s} has no provisioned slice plan for {s}: {s}.\n", .{
+                    form.id,
+                    target.result.zigTriple(b.allocator) catch "the unknown target",
+                    @errorName(err),
+                });
+                std.process.exit(1);
+            };
+            providers.system.addChecks(b, step, target, inputs);
+        }
+    }
 }
 
 fn osTag(comptime id: []const u8) std.Target.Os.Tag {

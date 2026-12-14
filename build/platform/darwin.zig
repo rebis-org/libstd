@@ -60,7 +60,7 @@ fn buildSlice(b: *std.Build, ctx: *const common.Settings, slice: manifest.AppleS
 }
 
 fn buildArch(b: *std.Build, ctx: *const common.Settings, name: []const u8, install_name: []const u8, arch: manifest.AppleArch) std.Build.LazyPath {
-    const target = b.resolveTargetQuery(targetQuery(arch));
+    const target = sliceTarget(b, arch);
     var slice_ctx = ctx.*;
     slice_ctx.foreign = common.targetForeign(b, ctx, target);
     if (arch.zig) {
@@ -74,6 +74,10 @@ fn buildArch(b: *std.Build, ctx: *const common.Settings, name: []const u8, insta
     });
     const link_dylib = b.addSystemCommand(&.{ "xcrun", "--sdk", arch.sdk, "clang", "-target", arch.triple, "-dynamiclib" });
     if (providers.demandsCxx(slice_ctx.demand)) link_dylib.addArgs(&.{ "-lc++", "-lc++abi" });
+    var system_iterator = slice_ctx.demand.system.iterator();
+    while (system_iterator.next()) |integration| {
+        link_dylib.addArg(b.fmt("-l{s}", .{providers.system.descriptor(integration).library}));
+    }
     link_dylib.addFileArg2(object.getEmittedBin(), .{});
     link_dylib.addArgs(&.{ "-install_name", install_name, "-o" });
     return link_dylib.addOutputFileArg(b.fmt("{s}.dylib", .{name}));
@@ -91,6 +95,10 @@ fn targetQuery(arch: manifest.AppleArch) std.Target.Query {
     if (arch.abi) |abi| query.abi = abi;
     if (arch.os_version_min) |version| query.os_version_min = .{ .semver = version };
     return query;
+}
+
+pub fn sliceTarget(b: *std.Build, arch: manifest.AppleArch) std.Build.ResolvedTarget {
+    return b.resolveTargetQuery(targetQuery(arch));
 }
 
 fn archName(arch: std.Target.Cpu.Arch) []const u8 {

@@ -340,7 +340,7 @@ fn vendorSupport(form: Distribution) Support {
 fn systemSupport(form: Distribution) Support {
     const host = hostFamily();
     const builtin = @import("builtin");
-    if (std.mem.startsWith(u8, form.id, "macos.")) {
+    if (std.mem.startsWith(u8, form.id, "macos.") or std.mem.startsWith(u8, form.id, "darwin.")) {
         if (host != .apple) return .{ .unsupported = "the system provider needs the Apple target SDK on the build host." };
         return .supported;
     }
@@ -356,7 +356,6 @@ fn systemSupport(form: Distribution) Support {
     if (std.mem.startsWith(u8, form.id, "windows.")) return .{ .unsupported = "the Windows target ships no compatible system codec library." };
     if (std.mem.startsWith(u8, form.id, "wasi.")) return .{ .unsupported = "the WASI target has no system codec library." };
     if (std.mem.startsWith(u8, form.id, "freebsd.") or std.mem.startsWith(u8, form.id, "openbsd.") or std.mem.startsWith(u8, form.id, "netbsd.")) return .{ .unsupported = "the BSD target has no provisioned system codec input." };
-    if (std.mem.startsWith(u8, form.id, "darwin.")) return .{ .unsupported = "the XCFramework spans iOS, simulator and Mac Catalyst SDKs whose system integration plans are not provisioned on this host." };
     return .{ .unsupported = "the target has no recorded system-library family." };
 }
 
