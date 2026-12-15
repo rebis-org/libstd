@@ -421,6 +421,6 @@ pub const catalog_json = blk: {
     for (sorted_descriptors, 0..) |descriptor, index| {
         descriptor_json = descriptor_json ++ descriptorJson(descriptor, index + 1 == sorted_descriptors.len);
     }
-    break :blk "{\n  \"epoch\": 9,\n  \"parameter_selector\": \"value_high: family(16)|ordinal(32)|attrs(8)|flags(8); value_low: scalar value\",\n  \"descriptors\": [\n" ++
+    break :blk "{\n  \"epoch\": 13,\n  \"parameter_selector\": \"value_high: family(16)|ordinal(32)|attrs(8)|flags(8); value_low: scalar value\",\n  \"descriptors\": [\n" ++
         descriptor_json ++ "  ],\n" ++ foreign_json ++ "}\n";
 };

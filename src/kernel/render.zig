@@ -9,7 +9,7 @@ pub const framework_module_map = renderFrameworkModuleMap();
 
 fn renderHeader() []const u8 {
     comptime {
-        var statuses: []const u8 = "#define STDK_ABI_EPOCH UINT32_C(9)\n";
+        var statuses: []const u8 = "#define STDK_ABI_EPOCH UINT32_C(13)\n";
         for (envelope.Status.definitions) |status| {
             statuses = statuses ++ std.fmt.comptimePrint("#define STDK_STATUS_{s} UINT32_C({d})\n", .{ status.name, status.value });
         }

@@ -52,7 +52,12 @@ pub fn lz4DecodeStorage() usize {
     return stateSize(Lz4Decode) + lz4.block_size_max + lz4_window_len;
 }
 
-pub fn lz4DecodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityException}!*Lz4Decode {
+pub fn lz4DecodeServed(provider: sessions.Provider) bool {
+    return provider == .onprem and checksum.XxHash32.served(provider);
+}
+
+pub fn lz4DecodeInit(storage: []u8, budgets: sessions.Budgets, provider: sessions.Provider) error{CapacityException}!*Lz4Decode {
+    _ = provider;
     const state_size = stateSize(Lz4Decode);
     if (storage.len < state_size + lz4.block_size_max + lz4_window_len) return error.CapacityException;
     const state: *Lz4Decode = @ptrCast(@alignCast(storage.ptr));
@@ -223,7 +228,12 @@ pub fn lz4EncodeStorage() usize {
     return state_size + lz4.encodeWorkspaceSize();
 }
 
-pub fn lz4EncodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityException}!*Lz4Encode {
+pub fn lz4EncodeServed(provider: sessions.Provider) bool {
+    return provider == .onprem and checksum.XxHash32.served(provider);
+}
+
+pub fn lz4EncodeInit(storage: []u8, budgets: sessions.Budgets, provider: sessions.Provider) error{CapacityException}!*Lz4Encode {
+    _ = provider;
     const state_size = stateSize(Lz4Encode);
     if (storage.len < state_size + lz4.encodeWorkspaceSize()) return error.CapacityException;
     const state: *Lz4Encode = @ptrCast(@alignCast(storage.ptr));

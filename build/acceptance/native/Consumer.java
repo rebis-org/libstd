@@ -18,11 +18,20 @@ public final class Consumer {
     public static void main(String[] args) throws Exception {
         byte[] plain = "native JNI consumer".getBytes(StandardCharsets.UTF_8);
         byte[] encoded = gzip(plain);
-        long storage = StdK.sessionStorage("gzip", "decode");
+        long storage = 0;
+        int provider = 0;
+        for (int candidate = 0; candidate < 4; candidate++) {
+            long probe = StdK.sessionStorage("gzip", "decode", candidate);
+            if (probe != 0) {
+                storage = probe;
+                provider = candidate;
+                break;
+            }
+        }
         if (storage == 0) {
             throw new AssertionError("no session storage for gzip/decode");
         }
-        long session = StdK.sessionCreate("gzip", "decode", 1 << 20, 1 << 20, 1 << 22, 1024);
+        long session = StdK.sessionCreate("gzip", "decode", 1 << 20, 1 << 20, 1 << 22, 1024, provider);
         if (session == 0) {
             throw new AssertionError("sessionCreate failed");
         }
@@ -49,7 +58,7 @@ public final class Consumer {
         }
         StdK.sessionFree(session);
         String catalog = StdK.sessionCatalog();
-        if (!catalog.startsWith("v1:") || !catalog.contains("gzip/decode")) {
+        if (!catalog.startsWith("v13:") || !catalog.contains("gzip/decode")) {
             throw new AssertionError("session catalog mismatch: " + catalog);
         }
         System.out.println("java jni ok: " + catalog);

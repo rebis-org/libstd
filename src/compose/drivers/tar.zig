@@ -24,7 +24,8 @@ pub fn tarEncodeStorage() usize {
     return stateSize(TarEncode);
 }
 
-pub fn tarEncodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityException}!*TarEncode {
+pub fn tarEncodeInit(storage: []u8, budgets: sessions.Budgets, provider: sessions.Provider) error{CapacityException}!*TarEncode {
+    _ = provider;
     if (storage.len < stateSize(TarEncode)) return error.CapacityException;
     const state: *TarEncode = @ptrCast(@alignCast(storage.ptr));
     state.* = .{ .budgets = budgets };

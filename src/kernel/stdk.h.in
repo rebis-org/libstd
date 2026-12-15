@@ -101,13 +101,20 @@ STDK_NODISCARD uint32_t stdk_group(struct stdk_submission *submissions, uint64_t
 STDK_NODISCARD uint32_t stdk_poll(struct stdk_completion *completion);
 STDK_NODISCARD uint32_t stdk_cancel(struct stdk_completion *completion);
 
-STDK_NODISCARD uint64_t stdk_session_storage(const char *component, const char *verb);
+#define STDK_PROVIDER_ONPREM UINT32_C(0)
+#define STDK_PROVIDER_OFFPREM UINT32_C(1)
+#define STDK_PROVIDER_VENDOR UINT32_C(2)
+#define STDK_PROVIDER_SYSTEM UINT32_C(3)
+STDK_NODISCARD uint64_t stdk_session_storage(const char *component, const char *verb,
+					   uint32_t provider);
 STDK_NODISCARD uint32_t stdk_session_create(const char *component, const char *verb,
-			     void *storage, uint64_t storage_len);
+			     void *storage, uint64_t storage_len,
+			     uint32_t provider);
 STDK_NODISCARD uint32_t stdk_session_bounded(const char *component, const char *verb,
 			      void *storage, uint64_t storage_len,
 			      uint64_t max_encoded, uint64_t max_decoded,
-			      uint64_t max_work, uint64_t max_entries);
+			      uint64_t max_work, uint64_t max_entries,
+			      uint32_t provider);
 STDK_NODISCARD uint32_t stdk_session_step(void *session, const uint8_t *input,
 			   uint64_t input_len, uint8_t *output,
 			   uint64_t output_len, int end_of_input,

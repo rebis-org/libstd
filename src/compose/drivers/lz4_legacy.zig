@@ -32,7 +32,8 @@ pub fn lz4LegacyDecodeStorage() usize {
     return stateSize(Lz4LegacyDecode) + lz4_legacy_bound + lz4_legacy_block_size;
 }
 
-pub fn lz4LegacyDecodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityException}!*Lz4LegacyDecode {
+pub fn lz4LegacyDecodeInit(storage: []u8, budgets: sessions.Budgets, provider: sessions.Provider) error{CapacityException}!*Lz4LegacyDecode {
+    _ = provider;
     const size = stateSize(Lz4LegacyDecode);
     if (storage.len < size + lz4_legacy_bound + lz4_legacy_block_size) return error.CapacityException;
     const state: *Lz4LegacyDecode = @ptrCast(@alignCast(storage.ptr));

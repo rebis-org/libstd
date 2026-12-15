@@ -216,6 +216,22 @@ fn Wrapper(comptime mode: Mode, comptime family: Family, comptime On: type, comp
             } };
         }
 
+        pub fn served(provider: Provider) bool {
+            if (comptime mode == .mergeable) {
+                return switch (provider) {
+                    .onprem, .offprem, .vendor => true,
+                    .system => System != null,
+                };
+            }
+            return switch (mode) {
+                .onprem => provider == .onprem,
+                .offprem => provider == .offprem,
+                .vendor => provider == .vendor,
+                .system => provider == .system,
+                .mergeable => unreachable,
+            };
+        }
+
         pub fn update(self: *@This(), input: []const u8) void {
             if (comptime mode == .mergeable) {
                 switch (self.state) {

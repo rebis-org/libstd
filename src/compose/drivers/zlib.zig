@@ -16,6 +16,7 @@ const restageInflated = framed.restageInflated;
 
 pub const ZlibDecode = struct {
     inflater: deflate_seam.Decode,
+    provider: deflate_seam.Provider,
     history: []u8 = &.{},
     pending: [pending_cap]u8,
     pending_len: usize = 0,
@@ -32,18 +33,23 @@ pub fn zlibDecodeStorage() usize {
     return stateSize(ZlibDecode) + zlib.deflate_history_size;
 }
 
-pub fn zlibDecodeInit(storage: []u8, budgets: sessions.Budgets) error{ CapacityException, UnsupportedException }!*ZlibDecode {
+pub fn zlibDecodeServed(provider: deflate_seam.Provider) bool {
+    return deflate_seam.decodeServed(provider) and checksum.Adler32.served(provider);
+}
+
+pub fn zlibDecodeInit(storage: []u8, budgets: sessions.Budgets, provider: deflate_seam.Provider) error{ CapacityException, UnsupportedException }!*ZlibDecode {
     const carved = try carveHistory(ZlibDecode, storage, zlib.deflate_history_size);
     const state = carved.state;
     const history = carved.history;
     state.* = .{
         .inflater = undefined,
+        .provider = provider,
         .history = history,
         .pending = undefined,
-        .adler = checksum.Adler32.init({}),
+        .adler = checksum.Adler32.bind(provider, {}),
         .budgets = budgets,
     };
-    try deflate_seam.initDecodeEmptyInPlace(&state.inflater, zlib.default_provider, history);
+    try deflate_seam.initDecodeEmptyInPlace(&state.inflater, provider, history);
     return state;
 }
 
@@ -73,8 +79,8 @@ pub fn zlibDecodeStep(state: *ZlibDecode, input: []const u8, output: []u8, end_o
             return result;
         };
         if (header.hasDictionary()) return framingFailed(&result, input.len, error.UnsupportedException);
-        state.adler = checksum.Adler32.init({});
-        state.inflater.initSliceBoundInPlace(zlib.default_provider, state.pending[0..state.pending_len], state.history) catch |exception| return framingFailed(&result, input.len, exception);
+        state.adler = checksum.Adler32.bind(state.provider, {});
+        state.inflater.initSliceBoundInPlace(state.provider, state.pending[0..state.pending_len], state.history) catch |exception| return framingFailed(&result, input.len, exception);
         state.inflater.setFramePos(header.encodedLength());
         state.started = true;
     }

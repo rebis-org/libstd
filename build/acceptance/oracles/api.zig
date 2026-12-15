@@ -5,8 +5,8 @@ const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 const steps = @import("steps.zig");
 
-extern fn stdk_session_storage(component: [*:0]const u8, verb: [*:0]const u8) u64;
-extern fn stdk_session_create(component: [*:0]const u8, verb: [*:0]const u8, storage: ?[*]u8, storage_len: u64) u32;
+extern fn stdk_session_storage(component: [*:0]const u8, verb: [*:0]const u8, provider: u32) u64;
+extern fn stdk_session_create(component: [*:0]const u8, verb: [*:0]const u8, storage: ?[*]u8, storage_len: u64, provider: u32) u32;
 extern fn stdk_session_bounded(
     component: [*:0]const u8,
     verb: [*:0]const u8,
@@ -16,6 +16,7 @@ extern fn stdk_session_bounded(
     max_decoded: u64,
     max_work: u64,
     max_entries: u64,
+    provider: u32,
 ) u32;
 extern fn stdk_session_step(
     session: ?*anyopaque,
@@ -30,6 +31,26 @@ extern fn stdk_session_step(
 extern fn stdk_session_failure(session: ?*anyopaque, status_out: ?*u32, detail_out: ?*u64) u32;
 extern fn stdk_session_catalog() [*:0]const u8;
 extern fn stdk_session_destroy(session: ?*anyopaque) u32;
+
+fn servedSessionProvider(component: [*:0]const u8, verb: [*:0]const u8) ?u32 {
+    for (0..4) |raw| {
+        const provider: u32 = @intCast(raw);
+        if (stdk_session_storage(component, verb, provider) != 0) return provider;
+    }
+    return null;
+}
+
+fn assertSessionUnavailable(r: *harness.Runner, component: [*:0]const u8, verb: [*:0]const u8) !void {
+    var counts: [2]u64 = undefined;
+    var state: c_int = 0;
+    for (0..4) |raw| {
+        const candidate: u32 = @intCast(raw);
+        if (stdk_session_storage(component, verb, candidate) != 0) return error.UnservedProviderStored;
+        if (stdk_session_create(component, verb, r.workspace.ptr, r.workspace.len, candidate) != abi.Status.unsupported) return error.UnservedProviderAccepted;
+        if (stdk_session_destroy(r.workspace.ptr) != abi.Status.ok) return error.UnservedProviderPoison;
+        if (stdk_session_step(r.workspace.ptr, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.UnservedProviderStep;
+    }
+}
 
 fn pumpDecode(r: *harness.Runner, storage: ?*anyopaque, encoded: []const u8, decoded: []u8) !void {
     var counts: [2]u64 = undefined;
@@ -53,6 +74,12 @@ fn pumpDecode(r: *harness.Runner, storage: ?*anyopaque, encoded: []const u8, dec
 
 fn run(r: *harness.Runner) anyerror!void {
     harness.setup(r, harness.ids.gzip, harness.mode_stream);
+    const provider = servedSessionProvider("gzip", "decode") orelse {
+        try assertSessionUnavailable(r, "gzip", "decode");
+        const fallback_catalog = std.mem.span(stdk_session_catalog());
+        if (!std.mem.startsWith(u8, fallback_catalog, "v13:") or std.mem.find(u8, fallback_catalog, "gzip/decode") == null) return error.CatalogMissingGzip;
+        return;
+    };
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
     try steps.writeSpan(&steps.noParams, r);
@@ -60,13 +87,13 @@ fn run(r: *harness.Runner) anyerror!void {
     try steps.queryRead(&steps.noParams, r);
     try steps.readSpan(&steps.noParams, r);
 
-    const storage_len = stdk_session_storage("gzip", "decode");
+    const storage_len = stdk_session_storage("gzip", "decode", provider);
     if (storage_len == 0 or storage_len > r.workspace.len) return error.StorageSize;
-    if (stdk_session_storage("absent", "decode") != 0) return error.AbsentStorage;
-    if (stdk_session_storage("gzip", "absent") != 0) return error.AbsentVerbStorage;
+    if (stdk_session_storage("absent", "decode", provider) != 0) return error.AbsentStorage;
+    if (stdk_session_storage("gzip", "absent", provider) != 0) return error.AbsentVerbStorage;
 
     const storage = r.workspace.ptr;
-    if (stdk_session_create("gzip", "decode", storage, storage_len) != abi.Status.ok) return error.CreateFailed;
+    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.CreateFailed;
 
     var decoded: [64]u8 = undefined;
     try pumpDecode(r, storage, r.encoded[0..r.encoded_len], &decoded);
@@ -77,12 +104,42 @@ fn run(r: *harness.Runner) anyerror!void {
     var state: c_int = 0;
     if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.StepAfterDestroy;
 
+    for ([_]u32{ 0, 1, 2, 3 }) |candidate| {
+        if (candidate == provider) continue;
+        if (stdk_session_storage("gzip", "decode", candidate) == 0) continue;
+        if (stdk_session_create("gzip", "decode", storage, storage_len, candidate) != abi.Status.ok) return error.AlternateProviderCreate;
+        try pumpDecode(r, storage, r.encoded[0..r.encoded_len], &decoded);
+        if (stdk_session_destroy(storage) != abi.Status.ok) return error.AlternateProviderDestroy;
+    }
+
+    for ([_]u32{ 1, 2, 3 }) |candidate| {
+        if (stdk_session_storage("lz4", "decode", candidate) != 0) return error.OnpremOnlyAvailability;
+    }
+    if (stdk_session_storage("gzip", "decode", 4) != 0) return error.InvalidProviderStorage;
+    if (stdk_session_create("gzip", "decode", storage, storage_len, 4) != abi.Status.invalid_call) return error.InvalidProviderAccepted;
+    if (stdk_session_destroy(storage) != abi.Status.ok) return error.InvalidProviderPoison;
+    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.InvalidProviderStep;
+
+    var unserved: ?u32 = null;
+    for ([_]u32{ 0, 1, 2, 3 }) |candidate| {
+        if (stdk_session_storage("gzip", "decode", candidate) == 0) {
+            unserved = candidate;
+            break;
+        }
+    }
+    if (unserved) |candidate| {
+        if (candidate == provider) return error.ProbeAndProviderDisagree;
+        if (stdk_session_create("gzip", "decode", storage, storage_len, candidate) != abi.Status.unsupported) return error.UnservedProviderAccepted;
+        if (stdk_session_destroy(storage) != abi.Status.ok) return error.UnservedProviderPoison;
+        if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.UnservedProviderStep;
+    }
+
     const catalog = std.mem.span(stdk_session_catalog());
-    if (!std.mem.startsWith(u8, catalog, "v1:")) return error.CatalogVersion;
+    if (!std.mem.startsWith(u8, catalog, "v13:")) return error.CatalogVersion;
     if (std.mem.find(u8, catalog, "gzip/decode") == null) return error.CatalogMissingGzip;
     if (std.mem.find(u8, catalog, "tar/write") != null) return error.CatalogRetiredPair;
 
-    if (stdk_session_create("gzip", "decode", storage, storage_len) != abi.Status.ok) return error.CreateFailed;
+    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.CreateFailed;
     var oversized: [132096]u8 = undefined;
     @memset(&oversized, 0);
     const over_status = stdk_session_step(storage, &oversized, oversized.len, null, 0, 0, &counts, &state);
@@ -102,6 +159,7 @@ fn run(r: *harness.Runner) anyerror!void {
         8,
         std.math.maxInt(u64),
         std.math.maxInt(u64),
+        provider,
     ) != abi.Status.ok) return error.BoundedCreateFailed;
     var bounded_failed = false;
     var pos: usize = 0;
@@ -142,6 +200,7 @@ fn run(r: *harness.Runner) anyerror!void {
         std.math.maxInt(u64),
         8,
         std.math.maxInt(u64),
+        provider,
     ) != abi.Status.ok) return error.BoundedCreateFailed;
     var work_failed = false;
     pos = 0;
@@ -176,17 +235,17 @@ fn run(r: *harness.Runner) anyerror!void {
     harness.setup(r, harness.ids.deflate, harness.mode_stream);
     r.input = r.corpus_buffer[0..];
     try steps.writeSpan(&steps.noParams, r);
-    const deflate_storage_len = stdk_session_storage("deflate", "decode");
+    const deflate_storage_len = stdk_session_storage("deflate", "decode", provider);
     if (deflate_storage_len == 0 or deflate_storage_len > r.workspace.len) return error.DeflateStorageSize;
     const deflate_storage = r.workspace.ptr;
-    if (stdk_session_create("deflate", "decode", deflate_storage, deflate_storage_len) != abi.Status.ok) return error.DeflateCreateFailed;
+    if (stdk_session_create("deflate", "decode", deflate_storage, deflate_storage_len, provider) != abi.Status.ok) return error.DeflateCreateFailed;
     @memset(&decoded, 0);
     try pumpDecode(r, deflate_storage, r.encoded[0..r.encoded_len], &decoded);
     if (stdk_session_destroy(deflate_storage) != abi.Status.ok) return error.DestroyFailed;
     const catalog_check = std.mem.span(stdk_session_catalog());
     if (std.mem.find(u8, catalog_check, "deflate/decode") == null) return error.CatalogMissingDeflate;
 
-    try runLifecycle(r);
+    try runLifecycle(r, provider);
 }
 
 fn runExtended(r: *harness.Runner) anyerror!void {
@@ -194,19 +253,23 @@ fn runExtended(r: *harness.Runner) anyerror!void {
     var state: c_int = 0;
 
     harness.setup(r, harness.ids.zlib, harness.mode_stream);
+    const provider = servedSessionProvider("zlib", "decode") orelse {
+        try assertSessionUnavailable(r, "zlib", "decode");
+        return;
+    };
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
     try steps.writeSpan(&steps.noParams, r);
     try steps.queryRead(&steps.noParams, r);
     try steps.readSpan(&steps.noParams, r);
-    const zlib_storage_len = stdk_session_storage("zlib", "decode");
+    const zlib_storage_len = stdk_session_storage("zlib", "decode", provider);
     if (zlib_storage_len == 0 or zlib_storage_len > r.workspace.len) return error.ZlibStorageSize;
     const zlib_storage = r.workspace.ptr;
-    if (stdk_session_create("zlib", "decode", zlib_storage, zlib_storage_len) != abi.Status.ok) return error.ZlibCreateFailed;
+    if (stdk_session_create("zlib", "decode", zlib_storage, zlib_storage_len, provider) != abi.Status.ok) return error.ZlibCreateFailed;
     var decoded: [64]u8 = undefined;
     try pumpDecode(r, zlib_storage, r.encoded[0..r.encoded_len], &decoded);
     if (stdk_session_destroy(zlib_storage) != abi.Status.ok) return error.DestroyFailed;
-    if (stdk_session_create("zlib", "decode", zlib_storage, zlib_storage_len) != abi.Status.ok) return error.ZlibCreateFailed;
+    if (stdk_session_create("zlib", "decode", zlib_storage, zlib_storage_len, provider) != abi.Status.ok) return error.ZlibCreateFailed;
     r.encoded[r.encoded_len - 1] ^= 0xFF;
     const corrupt_status = stdk_session_step(zlib_storage, r.encoded.ptr, r.encoded_len, decoded[0..].ptr, decoded.len, 1, &counts, &state);
     r.encoded[r.encoded_len - 1] ^= 0xFF;
@@ -220,10 +283,14 @@ fn runExtended(r: *harness.Runner) anyerror!void {
         .{ .component = "lz4", .profile = harness.ids.lz4 },
     };
     for (encode_cases) |case| {
-        const storage_len = stdk_session_storage(case.component, "encode");
+        const case_provider = servedSessionProvider(case.component, "encode") orelse {
+            try assertSessionUnavailable(r, case.component, "encode");
+            continue;
+        };
+        const storage_len = stdk_session_storage(case.component, "encode", case_provider);
         if (storage_len == 0 or storage_len > r.workspace.len) return error.EncodeStorageSize;
         const storage = r.workspace.ptr;
-        if (stdk_session_create(case.component, "encode", storage, storage_len) != abi.Status.ok) return error.EncodeCreateFailed;
+        if (stdk_session_create(case.component, "encode", storage, storage_len, case_provider) != abi.Status.ok) return error.EncodeCreateFailed;
         var produced: usize = 0;
         var pos: usize = 0;
         var guard: usize = 0;
@@ -256,19 +323,29 @@ fn runExtended(r: *harness.Runner) anyerror!void {
     harness.setup(r, harness.ids.lz4, harness.mode_stream);
     r.input = r.corpus_buffer[0..];
     try steps.writeSpan(&steps.noParams, r);
-    const lz4_storage_len = stdk_session_storage("lz4", "decode");
+    const lz4_provider = servedSessionProvider("lz4", "decode") orelse {
+        try assertSessionUnavailable(r, "lz4", "decode");
+        return;
+    };
+    const lz4_storage_len = stdk_session_storage("lz4", "decode", lz4_provider);
     if (lz4_storage_len == 0 or lz4_storage_len > r.workspace.len) return error.Lz4StorageSize;
     const lz4_storage = r.workspace.ptr;
-    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len) != abi.Status.ok) return error.Lz4CreateFailed;
+    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len, lz4_provider) != abi.Status.ok) return error.Lz4CreateFailed;
     @memset(&decoded, 0);
     try pumpDecode(r, lz4_storage, r.encoded[0..r.encoded_len], &decoded);
     if (stdk_session_destroy(lz4_storage) != abi.Status.ok) return error.DestroyFailed;
-    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len) != abi.Status.ok) return error.Lz4CreateFailed;
+    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len, lz4_provider) != abi.Status.ok) return error.Lz4CreateFailed;
     r.encoded[r.encoded_len - 1] ^= 0xFF;
     const lz4_corrupt = stdk_session_step(lz4_storage, r.encoded.ptr, r.encoded_len, decoded[0..].ptr, decoded.len, 1, &counts, &state);
     r.encoded[r.encoded_len - 1] ^= 0xFF;
     if (lz4_corrupt != abi.Status.integrity_failure) return error.Lz4CorruptAccepted;
     if (stdk_session_destroy(lz4_storage) != abi.Status.ok) return error.DestroyFailed;
+
+    if (lz4_provider != 0) return error.Lz4ProviderNotOnprem;
+    if (stdk_session_storage("lz4", "decode", 1) != 0) return error.OnpremOnlyAvailability;
+    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len, 1) != abi.Status.unsupported) return error.OnpremOnlyAccepted;
+    if (stdk_session_destroy(lz4_storage) != abi.Status.ok) return error.OnpremOnlyPoison;
+    if (stdk_session_step(lz4_storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.OnpremOnlyStep;
 
     const catalog = std.mem.span(stdk_session_catalog());
     for ([_][]const u8{ "zlib/decode", "deflate/encode", "gzip/encode", "zlib/encode", "lz4/decode", "lz4/encode" }) |pair| {
@@ -438,7 +515,7 @@ fn runCancel(r: *harness.Runner) anyerror!void {
     if (abi.stdk_cancel(&plain_record) != abi.Status.ok) return error.LateCancelRejected;
 }
 
-fn runLifecycle(r: *harness.Runner) anyerror!void {
+fn runLifecycle(r: *harness.Runner, provider: u32) anyerror!void {
     harness.setup(r, harness.ids.gzip, harness.mode_stream);
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
@@ -446,15 +523,15 @@ fn runLifecycle(r: *harness.Runner) anyerror!void {
 
     var counts: [2]u64 = undefined;
     var state: c_int = 0;
-    const storage_len = stdk_session_storage("gzip", "decode");
+    const storage_len = stdk_session_storage("gzip", "decode", provider);
     if (storage_len == 0 or storage_len > r.workspace.len) return error.StorageSize;
     const storage = r.workspace.ptr;
 
-    if (stdk_session_create("gzip", "decode", storage, storage_len - 1) != abi.Status.insufficient_capacity) return error.FailedCreateStatus;
+    if (stdk_session_create("gzip", "decode", storage, storage_len - 1, provider) != abi.Status.insufficient_capacity) return error.FailedCreateStatus;
     if (stdk_session_destroy(storage) != abi.Status.ok) return error.FailedCreateDestroy;
     if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.FailedCreateStep;
 
-    if (stdk_session_create("gzip", "decode", storage, storage_len) != abi.Status.ok) return error.CreateFailed;
+    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.CreateFailed;
     var decoded: [64]u8 = undefined;
     const first = @min(@as(usize, 16), r.encoded_len);
     const started = stdk_session_step(storage, r.encoded.ptr, first, decoded[0..].ptr, decoded.len, 0, &counts, &state);
@@ -463,13 +540,17 @@ fn runLifecycle(r: *harness.Runner) anyerror!void {
     if (stdk_session_destroy(storage) != abi.Status.ok) return error.MidDecodeDestroyAgain;
     if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.MidDecodeStepAfterDestroy;
 
-    if (stdk_session_create("gzip", "decode", storage, storage_len) != abi.Status.ok) return error.RecreateFailed;
+    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.RecreateFailed;
     try pumpDecode(r, storage, r.encoded[0..r.encoded_len], &decoded);
     if (stdk_session_destroy(storage) != abi.Status.ok) return error.RecreateDestroy;
 
-    const encode_len = stdk_session_storage("gzip", "encode");
+    const encode_provider = servedSessionProvider("gzip", "encode") orelse {
+        try assertSessionUnavailable(r, "gzip", "encode");
+        return;
+    };
+    const encode_len = stdk_session_storage("gzip", "encode", encode_provider);
     if (encode_len == 0 or encode_len > r.workspace.len) return error.EncodeStorageSize;
-    if (stdk_session_create("gzip", "encode", storage, encode_len) != abi.Status.ok) return error.EncodeCreateFailed;
+    if (stdk_session_create("gzip", "encode", storage, encode_len, encode_provider) != abi.Status.ok) return error.EncodeCreateFailed;
     const encoded = r.encoded;
     const mid = @min(@as(usize, 32), r.input.len);
     if (stdk_session_step(storage, r.input.ptr, mid, encoded.ptr, encoded.len, 0, &counts, &state) != abi.Status.ok) return error.MidEncodeStep;
@@ -485,11 +566,15 @@ fn runLifecycle(r: *harness.Runner) anyerror!void {
         .{ .component = "deflate", .verb = "decode" },
     };
     for (pairs) |pair| {
-        const pair_len = stdk_session_storage(pair.component, pair.verb);
+        const pair_provider = servedSessionProvider(pair.component, pair.verb) orelse {
+            try assertSessionUnavailable(r, pair.component, pair.verb);
+            continue;
+        };
+        const pair_len = stdk_session_storage(pair.component, pair.verb, pair_provider);
         if (pair_len == 0 or pair_len > r.workspace.len) return error.CycleStorageSize;
         var cycle: usize = 0;
         while (cycle < 3) : (cycle += 1) {
-            if (stdk_session_create(pair.component, pair.verb, storage, pair_len) != abi.Status.ok) return error.CycleCreate;
+            if (stdk_session_create(pair.component, pair.verb, storage, pair_len, pair_provider) != abi.Status.ok) return error.CycleCreate;
             if (stdk_session_step(storage, null, 0, null, 0, 0, &counts, &state) != abi.Status.ok) return error.CycleStep;
             if (stdk_session_destroy(storage) != abi.Status.ok) return error.CycleDestroy;
             if (stdk_session_destroy(storage) != abi.Status.ok) return error.CycleDestroyAgain;

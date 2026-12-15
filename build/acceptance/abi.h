@@ -176,7 +176,11 @@ typedef uint32_t (*stdk_call_signature)(stdk_call_envelope *);
 	CHECK(VALUE, STDK_FOREIGN_QUERY_ENUMS, 3);                             \
 	CHECK(VALUE, STDK_FOREIGN_QUERY_CONSTANTS, 4);                         \
 	CHECK(VALUE, STDK_FOREIGN_QUERY_UNSUPPORTED, 5);                       \
-	CHECK(VALUE, STDK_ABI_EPOCH, 9);                                       \
+	CHECK(VALUE, STDK_ABI_EPOCH, 13);                                      \
+	CHECK(VALUE, STDK_PROVIDER_ONPREM, 0);                                 \
+	CHECK(VALUE, STDK_PROVIDER_OFFPREM, 1);                                \
+	CHECK(VALUE, STDK_PROVIDER_VENDOR, 2);                                 \
+	CHECK(VALUE, STDK_PROVIDER_SYSTEM, 3);                                 \
 	CHECK(VALUE, STDK_STATUS_OK, 0);                                       \
 	CHECK(VALUE, STDK_STATUS_INVALID_CALL, 1);                             \
 	CHECK(VALUE, STDK_STATUS_UNSUPPORTED, 2);                              \

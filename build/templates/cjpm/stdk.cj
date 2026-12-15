@@ -1,6 +1,6 @@
 package stdk
 
-public let STDK_ABI_EPOCH: UInt32 = 9
+public let STDK_ABI_EPOCH: UInt32 = 13
 public let STDK_STATUS_OK: UInt32 = 0
 public let STDK_STATUS_INVALID_CALL: UInt32 = 1
 public let STDK_STATUS_UNSUPPORTED: UInt32 = 2
@@ -53,12 +53,12 @@ public struct CallEnvelope {
 // cjlint-ignore -start !G.FUN.01
 foreign func stdk_call(call: CPointer<CallEnvelope>): UInt32
 
-foreign func stdk_session_storage(component: CString, verb: CString): UInt64
+foreign func stdk_session_storage(component: CString, verb: CString, provider: UInt32): UInt64
 
-foreign func stdk_session_create(component: CString, verb: CString, storage: CPointer<UInt8>, storage_len: UInt64): UInt32
+foreign func stdk_session_create(component: CString, verb: CString, storage: CPointer<UInt8>, storage_len: UInt64, provider: UInt32): UInt32
 
 foreign func stdk_session_bounded(component: CString, verb: CString, storage: CPointer<UInt8>, storage_len: UInt64,
-    max_encoded: UInt64, max_decoded: UInt64, max_work: UInt64, max_entries: UInt64): UInt32
+    max_encoded: UInt64, max_decoded: UInt64, max_work: UInt64, max_entries: UInt64, provider: UInt32): UInt32
 
 foreign func stdk_session_step(session: CPointer<Unit>, input: CPointer<UInt8>, input_len: UInt64,
     output: CPointer<UInt8>, output_len: UInt64, end_of_input: Int32, counts_out: CPointer<UInt64>,
@@ -74,17 +74,17 @@ public func invoke(call: CPointer<CallEnvelope>): UInt32 {
     unsafe { stdk_call(call) }
 }
 
-public func sessionStorage(component: CString, verb: CString): UInt64 {
-    unsafe { stdk_session_storage(component, verb) }
+public func sessionStorage(component: CString, verb: CString, provider: UInt32): UInt64 {
+    unsafe { stdk_session_storage(component, verb, provider) }
 }
 
-public func sessionCreate(component: CString, verb: CString, storage: CPointer<UInt8>, storageLen: UInt64): UInt32 {
-    unsafe { stdk_session_create(component, verb, storage, storageLen) }
+public func sessionCreate(component: CString, verb: CString, storage: CPointer<UInt8>, storageLen: UInt64, provider: UInt32): UInt32 {
+    unsafe { stdk_session_create(component, verb, storage, storageLen, provider) }
 }
 
 public func sessionBounded(component: CString, verb: CString, storage: CPointer<UInt8>, storageLen: UInt64,
-    maxEncoded: UInt64, maxDecoded: UInt64, maxWork: UInt64, maxEntries: UInt64): UInt32 {
-    unsafe { stdk_session_bounded(component, verb, storage, storageLen, maxEncoded, maxDecoded, maxWork, maxEntries) }
+    maxEncoded: UInt64, maxDecoded: UInt64, maxWork: UInt64, maxEntries: UInt64, provider: UInt32): UInt32 {
+    unsafe { stdk_session_bounded(component, verb, storage, storageLen, maxEncoded, maxDecoded, maxWork, maxEntries, provider) }
 }
 
 public func sessionStep(session: CPointer<Unit>, input: CPointer<UInt8>, inputLen: UInt64, output: CPointer<UInt8>,

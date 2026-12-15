@@ -849,7 +849,7 @@ fn runCangjieRow(ctx: *Context) !void {
     try env.put("DYLD_LIBRARY_PATH", try fmt(ctx, "{s}:{s}", .{ runtime_dir, library_dir }));
     const stdout = try command(ctx, &.{exe}, null, &env);
     printTrimmed(stdout);
-    if (std.mem.find(u8, stdout, "v1:") == null or std.mem.find(u8, stdout, "gzip/decode") == null) {
+    if (std.mem.find(u8, stdout, "v13:") == null or std.mem.find(u8, stdout, "gzip/decode") == null) {
         return error.CangjieConsumerMismatch;
     }
     std.debug.print("native: cangjie consumer: the published stdk.cj wrapper compiled and called the host C ABI.\n", .{});
@@ -863,7 +863,7 @@ const cangjie_main =
     \\
     \\main(): Int64 {
     \\    let catalog = sessionCatalog()
-    \\    if (!catalog.startsWith("v1:")) {
+    \\    if (!catalog.startsWith("v13:")) {
     \\        return 1
     \\    }
     \\    println(catalog)

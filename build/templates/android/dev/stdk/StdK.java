@@ -1,7 +1,7 @@
 package dev.stdk;
 
 public final class StdK {
-    public static final int ABI_EPOCH = 9;
+    public static final int ABI_EPOCH = 13;
     public static final int OK = 0;
     public static final int INVALID_CALL = 1;
     public static final int UNSUPPORTED = 2;
@@ -23,7 +23,7 @@ public final class StdK {
 
     private StdK() {}
 
-    public static native long sessionStorage(String component, String verb);
+    public static native long sessionStorage(String component, String verb, int provider);
 
     public static native long sessionCreate(
             String component,
@@ -31,7 +31,8 @@ public final class StdK {
             long maxEncoded,
             long maxDecoded,
             long maxWork,
-            long maxEntries);
+            long maxEntries,
+            int provider);
 
     public static int sessionStep(
             long session,

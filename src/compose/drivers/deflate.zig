@@ -22,6 +22,7 @@ const restageInflated = framed.restageInflated;
 
 pub const DeflateDecode = struct {
     inflater: deflate_seam.Decode,
+    provider: deflate_seam.Provider,
     history: []u8 = &.{},
     pending: [pending_cap]u8,
     pending_len: usize = 0,
@@ -37,17 +38,22 @@ pub fn deflateDecodeStorage() usize {
     return stateSize(DeflateDecode) + deflate.history_size;
 }
 
-pub fn deflateDecodeInit(storage: []u8, budgets: sessions.Budgets) error{ CapacityException, UnsupportedException }!*DeflateDecode {
+pub fn deflateDecodeServed(provider: deflate_seam.Provider) bool {
+    return deflate_seam.decodeServed(provider);
+}
+
+pub fn deflateDecodeInit(storage: []u8, budgets: sessions.Budgets, provider: deflate_seam.Provider) error{ CapacityException, UnsupportedException }!*DeflateDecode {
     const carved = try carveHistory(DeflateDecode, storage, deflate.history_size);
     const state = carved.state;
     const history = carved.history;
     state.* = .{
         .inflater = undefined,
+        .provider = provider,
         .history = history,
         .pending = undefined,
         .budgets = budgets,
     };
-    try deflate_seam.initDecodeEmptyInPlace(&state.inflater, deflate_seam.default_provider, history);
+    try deflate_seam.initDecodeEmptyInPlace(&state.inflater, provider, history);
     return state;
 }
 
@@ -68,7 +74,7 @@ pub fn deflateDecodeStep(state: *DeflateDecode, input: []const u8, output: []u8,
     var result = StepResult{};
     if (framed.stageInput(state, DeflateDecode.restage, input, &result)) |terminal| return terminal;
     if (!state.started) {
-        state.inflater.initSliceBoundInPlace(deflate_seam.default_provider, state.pending[0..state.pending_len], state.history) catch |exception| return framingFailed(&result, 0, exception);
+        state.inflater.initSliceBoundInPlace(state.provider, state.pending[0..state.pending_len], state.history) catch |exception| return framingFailed(&result, 0, exception);
         state.started = true;
     }
     if (output.len != 0 and result.produced < output.len) {
@@ -106,6 +112,7 @@ const EncodeWrap = enum { raw, gzip, zlib };
 const DeflateEncode = struct {
     const Self = @This();
     compressor: deflate_seam.Compress,
+    provider: deflate_seam.Provider,
     history: []u8 = &.{},
     downstream: std.Io.Writer,
     stage: stage.Stage(encode_pending_len),
@@ -125,7 +132,7 @@ fn writePrologue(comptime wrap: EncodeWrap, state: *DeflateEncode) Exception!voi
             var writer = std.Io.Writer.fixed(state.stage.buf[state.stage.len..]);
             try gzip_frame.HeaderLayout.init(.{}).write(&writer);
             state.stage.len += writer.end;
-            state.hasher = checksum.Crc32.init({});
+            state.hasher = checksum.Crc32.bind(state.provider, {});
         },
         .zlib => {
             if (state.stage.room() < zlib_frame.header_size) return error.CapacityException;
@@ -133,7 +140,7 @@ fn writePrologue(comptime wrap: EncodeWrap, state: *DeflateEncode) Exception!voi
             const header = zlib_frame.Header{ .window_size = zlib_frame.window_size_max };
             try header.write(&writer);
             state.stage.len += writer.end;
-            state.adler = checksum.Adler32.init({});
+            state.adler = checksum.Adler32.bind(state.provider, {});
         },
     }
     state.header_written = true;
@@ -164,21 +171,34 @@ fn encodeStorage() usize {
     return stateSize(DeflateEncode) + deflate.history_size;
 }
 
-fn deflateEncodeInitImpl(storage: []u8, budgets: sessions.Budgets) Exception!*DeflateEncode {
+pub fn deflateEncodeServed(provider: deflate_seam.Provider) bool {
+    return deflate_seam.encodeServed(provider);
+}
+
+pub fn gzipEncodeServed(provider: deflate_seam.Provider) bool {
+    return deflate_seam.encodeServed(provider) and checksum.Crc32.served(provider);
+}
+
+pub fn zlibEncodeServed(provider: deflate_seam.Provider) bool {
+    return deflate_seam.encodeServed(provider) and checksum.Adler32.served(provider);
+}
+
+fn deflateEncodeInitImpl(storage: []u8, budgets: sessions.Budgets, provider: deflate_seam.Provider) Exception!*DeflateEncode {
     const carved = try carveHistory(DeflateEncode, storage, deflate.history_size);
     const state = carved.state;
     const history = carved.history;
     state.* = .{
         .compressor = undefined,
+        .provider = provider,
         .history = history,
         .stage = .{},
         .downstream = undefined,
-        .hasher = checksum.Crc32.init({}),
-        .adler = checksum.Adler32.init({}),
+        .hasher = undefined,
+        .adler = undefined,
         .budgets = budgets,
     };
     state.downstream = std.Io.Writer.fixed(&state.stage.buf);
-    state.compressor = try deflate_seam.initCompress(deflate_seam.default_provider, &state.downstream, history, deflate_encode_options);
+    state.compressor = try deflate_seam.initCompress(provider, &state.downstream, history, deflate_encode_options);
     return state;
 }
 

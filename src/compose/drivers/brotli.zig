@@ -24,7 +24,8 @@ pub fn brotliDecodeStorage() usize {
     return stateSize(BrotliDecode) + brotli.incrementalWorkspaceSize(.{}) + brotli_in_staging_len + brotli_out_staging_len;
 }
 
-pub fn brotliDecodeInit(storage: []u8, budgets: sessions.Budgets) error{ CapacityException, UnsupportedException }!*BrotliDecode {
+pub fn brotliDecodeInit(storage: []u8, budgets: sessions.Budgets, provider: sessions.Provider) error{ CapacityException, UnsupportedException }!*BrotliDecode {
+    _ = provider;
     const size = stateSize(BrotliDecode);
     const ws = brotli.incrementalWorkspaceSize(.{});
     if (storage.len < size + ws + brotli_in_staging_len + brotli_out_staging_len) return error.CapacityException;

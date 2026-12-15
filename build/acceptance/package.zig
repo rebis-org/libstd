@@ -122,11 +122,11 @@ pub fn main(init: std.process.Init) !void {
         try requireNoticeContent(init, allocator, archive, row, notices_dir, project_notice, &notices_checked);
         const header = try extractEntry(init, archive, row.form.header);
         defer std.heap.page_allocator.free(header);
-        if (std.mem.find(u8, header, "#define STDK_ABI_EPOCH UINT32_C(9)") == null) return error.header_epoch_mismatch;
+        if (std.mem.find(u8, header, "#define STDK_ABI_EPOCH UINT32_C(13)") == null) return error.header_epoch_mismatch;
         try requireBytes(header, reference_header, error.header_mismatch);
         const catalog = try extractEntry(init, archive, row.form.catalog);
         defer std.heap.page_allocator.free(catalog);
-        if (std.mem.find(u8, catalog, "\"epoch\": 9") == null) return error.catalog_epoch_mismatch;
+        if (std.mem.find(u8, catalog, "\"epoch\": 13") == null) return error.catalog_epoch_mismatch;
         try requireBytes(catalog, reference_catalog, error.catalog_mismatch);
         try checkPkgConfig(init, archive, row, allocator, entries, &pc_checked, &pc_skipped);
         const markers_seen = try allocator.alloc(bool, row.descriptor_markers.len);
@@ -202,8 +202,8 @@ fn requireBytes(actual: []const u8, expected: []const u8, err: anyerror) !void {
 }
 
 fn requireEpochConstants(java_template: []const u8, cj_template: []const u8) !void {
-    if (std.mem.find(u8, java_template, "public static final int ABI_EPOCH = 9;") == null) return error.java_epoch_mismatch;
-    if (std.mem.find(u8, cj_template, "public let STDK_ABI_EPOCH: UInt32 = 9") == null) return error.cj_epoch_mismatch;
+    if (std.mem.find(u8, java_template, "public static final int ABI_EPOCH = 13;") == null) return error.java_epoch_mismatch;
+    if (std.mem.find(u8, cj_template, "public let STDK_ABI_EPOCH: UInt32 = 13") == null) return error.cj_epoch_mismatch;
 }
 
 fn requireExactEntries(allocator: std.mem.Allocator, entries_text: []const u8, row: Row) !void {

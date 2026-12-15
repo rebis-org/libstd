@@ -1,7 +1,9 @@
 const std = @import("std");
 
 const build_options = @import("options");
+const Provider = @import("seam").Provider;
 
+const availability = @import("../kernel/availability.zig");
 const envelope = @import("../kernel/envelope.zig");
 const vocabulary = @import("../kernel/vocabulary.zig");
 const dispatch = @import("dispatch.zig");
@@ -32,19 +34,20 @@ const SessionDef = struct {
     component: [:0]const u8,
     verb: [:0]const u8,
     driver: sessions.Driver,
+    served: *const fn (Provider) bool,
 };
 const session_defs = [_]SessionDef{
-    .{ .component = "gzip", .verb = "decode", .driver = drivers.gzipDecodeDriver },
-    .{ .component = "deflate", .verb = "decode", .driver = drivers.deflateDecodeDriver },
-    .{ .component = "zlib", .verb = "decode", .driver = drivers.zlibDecodeDriver },
-    .{ .component = "deflate", .verb = "encode", .driver = drivers.deflateEncodeDriver },
-    .{ .component = "gzip", .verb = "encode", .driver = drivers.gzipEncodeDriver },
-    .{ .component = "zlib", .verb = "encode", .driver = drivers.zlibEncodeDriver },
-    .{ .component = "lz4", .verb = "decode", .driver = drivers.lz4DecodeDriver },
-    .{ .component = "lz4", .verb = "encode", .driver = drivers.lz4EncodeDriver },
-    .{ .component = "brotli", .verb = "decode", .driver = drivers.brotliDecodeDriver },
-    .{ .component = "lz4-legacy", .verb = "decode", .driver = drivers.lz4LegacyDecodeDriver },
-    .{ .component = "tar", .verb = "encode", .driver = drivers.tarEncodeDriver },
+    .{ .component = "gzip", .verb = "decode", .driver = drivers.gzipDecodeDriver, .served = drivers.gzipDecodeServed },
+    .{ .component = "deflate", .verb = "decode", .driver = drivers.deflateDecodeDriver, .served = drivers.deflateDecodeServed },
+    .{ .component = "zlib", .verb = "decode", .driver = drivers.zlibDecodeDriver, .served = drivers.zlibDecodeServed },
+    .{ .component = "deflate", .verb = "encode", .driver = drivers.deflateEncodeDriver, .served = drivers.deflateEncodeServed },
+    .{ .component = "gzip", .verb = "encode", .driver = drivers.gzipEncodeDriver, .served = drivers.gzipEncodeServed },
+    .{ .component = "zlib", .verb = "encode", .driver = drivers.zlibEncodeDriver, .served = drivers.zlibEncodeServed },
+    .{ .component = "lz4", .verb = "decode", .driver = drivers.lz4DecodeDriver, .served = drivers.lz4DecodeServed },
+    .{ .component = "lz4", .verb = "encode", .driver = drivers.lz4EncodeDriver, .served = drivers.lz4EncodeServed },
+    .{ .component = "brotli", .verb = "decode", .driver = drivers.brotliDecodeDriver, .served = sessions.onpremOnly },
+    .{ .component = "lz4-legacy", .verb = "decode", .driver = drivers.lz4LegacyDecodeDriver, .served = sessions.onpremOnly },
+    .{ .component = "tar", .verb = "encode", .driver = drivers.tarEncodeDriver, .served = sessions.onpremOnly },
 };
 
 fn matchSessionIndex(component: ?[*:0]const u8, verb: ?[*:0]const u8) ?usize {
@@ -91,8 +94,10 @@ fn checkAlive(handle: ?*anyopaque) ?*Session {
     };
 }
 
-pub export fn stdk_session_storage(component: ?[*:0]const u8, verb: ?[*:0]const u8) callconv(.c) u64 {
+pub export fn stdk_session_storage(component: ?[*:0]const u8, verb: ?[*:0]const u8, provider_value: u32) callconv(.c) u64 {
     const index = matchSessionIndex(component, verb) orelse return 0;
+    const provider = availability.providerForWire(@as(u64, provider_value)) orelse return 0;
+    if (!session_defs[index].served(provider)) return 0;
     return driverStateOffset() + session_defs[index].driver.storage();
 }
 
@@ -102,11 +107,20 @@ fn createWithBudgets(
     storage: ?[*]u8,
     storage_len: u64,
     budgets: sessions.Budgets,
+    provider_value: u32,
 ) u32 {
     const index = matchSessionIndex(component, verb) orelse {
         if (storage) |bytes| markDead(bytes, storage_len);
         return envelope.Status.unsupported;
     };
+    const provider = availability.providerForWire(@as(u64, provider_value)) orelse {
+        if (storage) |bytes| markDead(bytes, storage_len);
+        return envelope.Status.invalid_call;
+    };
+    if (!session_defs[index].served(provider)) {
+        if (storage) |bytes| markDead(bytes, storage_len);
+        return envelope.Status.unsupported;
+    }
     const bytes = storage orelse return envelope.Status.invalid_call;
     if (@intFromPtr(bytes) % @alignOf(Session) != 0) {
         markDead(bytes, storage_len);
@@ -121,7 +135,7 @@ fn createWithBudgets(
         return envelope.Status.insufficient_capacity;
     };
     const state_storage = bytes[driverStateOffset()..state_len];
-    const session = session_defs[index].driver.session(state_storage, budgets) catch |exception| {
+    const session = session_defs[index].driver.session(state_storage, budgets, provider) catch |exception| {
         markDead(bytes, storage_len);
         return exceptionStatus(exception);
     };
@@ -137,13 +151,14 @@ export fn stdk_session_create(
     verb: ?[*:0]const u8,
     storage: ?[*]u8,
     storage_len: u64,
+    provider: u32,
 ) callconv(.c) u32 {
     return createWithBudgets(component, verb, storage, storage_len, .{
         .max_encoded = default_max_encoded,
         .max_decoded = default_max_decoded,
         .max_work = default_max_work,
         .max_entries = default_max_entries,
-    });
+    }, provider);
 }
 
 export fn stdk_session_bounded(
@@ -155,13 +170,14 @@ export fn stdk_session_bounded(
     max_decoded: u64,
     max_work: u64,
     max_entries: u64,
+    provider: u32,
 ) callconv(.c) u32 {
     return createWithBudgets(component, verb, storage, storage_len, .{
         .max_encoded = max_encoded,
         .max_decoded = max_decoded,
         .max_work = max_work,
         .max_entries = max_entries,
-    });
+    }, provider);
 }
 
 fn driverStateOffset() usize {
@@ -341,7 +357,7 @@ export fn stdk_cancel(record: ?*Completion) callconv(.c) u32 {
 }
 
 const session_catalog_text: [:0]const u8 = blk: {
-    var text: [:0]const u8 = "v1:";
+    var text: [:0]const u8 = "v13:";
     for (session_defs, 0..) |def, index| {
         const entry = def.component ++ "/" ++ def.verb;
         text = if (index == 0) text ++ entry else text ++ "," ++ entry;

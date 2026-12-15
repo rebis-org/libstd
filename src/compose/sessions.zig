@@ -1,6 +1,10 @@
 const std = @import("std");
 
+const seam = @import("seam");
+
 const Exception = @import("../common/primitive/exception.zig").Exception;
+
+pub const Provider = seam.Provider;
 
 pub const StepStatus = enum { open, done, failed };
 
@@ -72,8 +76,12 @@ pub const Session = struct {
 
 pub const Driver = struct {
     storage: *const fn () usize,
-    session: *const fn ([]u8, Budgets) Exception!Session,
+    session: *const fn ([]u8, Budgets, Provider) Exception!Session,
 };
+
+pub fn onpremOnly(provider: Provider) bool {
+    return provider == .onprem;
+}
 
 pub fn stateSize(comptime T: type) usize {
     return std.mem.alignForward(usize, @sizeOf(T), 16);
@@ -125,8 +133,8 @@ pub fn Pair(comptime args: anytype) type {
         pub const storage = args.storage;
         pub const init = args.init;
         pub const session = struct {
-            fn open(storage_bytes: []u8, budgets: Budgets) InitError!Session {
-                const state = try @call(.auto, args.init, .{ storage_bytes, budgets });
+            fn open(storage_bytes: []u8, budgets: Budgets, provider: Provider) InitError!Session {
+                const state = try @call(.auto, args.init, .{ storage_bytes, budgets, provider });
                 return .{ .state = state, .ops = &ops };
             }
         }.open;

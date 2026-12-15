@@ -81,7 +81,7 @@ fn gzipRoundTrip(allocator: std.mem.Allocator, corpus: []const u8) !usize {
     const base = @intFromPtr(raw_storage.ptr);
     const aligned = std.mem.alignForward(usize, base, @alignOf(drivers.GzipDecode));
     const storage = raw_storage[aligned - base ..][0..storage_plan];
-    var session = try drivers.gzipDecodeSession(storage, .{});
+    var session = try drivers.gzipDecodeSession(storage, .{}, deflate.default_provider);
 
     const decoded = try allocator.alloc(u8, corpus.len);
     defer allocator.free(decoded);

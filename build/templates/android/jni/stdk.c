@@ -6,11 +6,13 @@ enum {
 	kStatusInvalidCall = 1,
 };
 
-extern uint64_t stdk_session_storage(const char *component, const char *verb);
+extern uint64_t stdk_session_storage(const char *component, const char *verb,
+				     uint32_t provider);
 extern uint32_t stdk_session_bounded(const char *component, const char *verb,
 				     void *storage, uint64_t storage_len,
 				     uint64_t max_encoded, uint64_t max_decoded,
-				     uint64_t max_work, uint64_t max_entries);
+				     uint64_t max_work, uint64_t max_entries,
+				     uint32_t provider);
 extern uint32_t stdk_session_step(void *session, const uint8_t *input,
 				  uint64_t input_len, uint8_t *output,
 				  uint64_t output_len, int end_of_input,
@@ -57,10 +59,8 @@ static jint checked_len(JNIEnv *env, jbyteArray array, jint len,
 
 /* NOLINTBEGIN(bugprone-easily-swappable-parameters) */
 /* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
-JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionStorage(JNIEnv *env,
-							  jclass cls,
-							  jstring component,
-							  jstring verb)
+JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionStorage(
+	JNIEnv *env, jclass cls, jstring component, jstring verb, jint provider)
 /* NOLINTEND(bugprone-easily-swappable-parameters) */
 {
 	(void)cls;
@@ -71,8 +71,8 @@ JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionStorage(JNIEnv *env,
 		release_utf8(env, verb, verb_chars);
 		return 0;
 	}
-	jlong storage =
-		(jlong)stdk_session_storage(component_chars, verb_chars);
+	jlong storage = (jlong)stdk_session_storage(component_chars, verb_chars,
+						    (uint32_t)provider);
 	release_utf8(env, component, component_chars);
 	release_utf8(env, verb, verb_chars);
 	return storage;
@@ -82,7 +82,8 @@ JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionStorage(JNIEnv *env,
 /* NOLINTNEXTLINE(misc-use-internal-linkage,clang-diagnostic-missing-prototypes) */
 JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionCreate(
 	JNIEnv *env, jclass cls, jstring component, jstring verb,
-	jlong max_encoded, jlong max_decoded, jlong max_work, jlong max_entries)
+	jlong max_encoded, jlong max_decoded, jlong max_work, jlong max_entries,
+	jint provider)
 /* NOLINTEND(bugprone-easily-swappable-parameters) */
 {
 	(void)cls;
@@ -93,8 +94,8 @@ JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionCreate(
 		release_utf8(env, verb, verb_chars);
 		return 0;
 	}
-	uint64_t storage_len =
-		stdk_session_storage(component_chars, verb_chars);
+	uint64_t storage_len = stdk_session_storage(component_chars, verb_chars,
+						    (uint32_t)provider);
 	if (storage_len == 0) {
 		release_utf8(env, component, component_chars);
 		release_utf8(env, verb, verb_chars);
@@ -109,7 +110,7 @@ JNIEXPORT jlong JNICALL Java_dev_stdk_StdK_sessionCreate(
 	uint32_t ret = stdk_session_bounded(
 		component_chars, verb_chars, storage, storage_len,
 		(uint64_t)max_encoded, (uint64_t)max_decoded,
-		(uint64_t)max_work, (uint64_t)max_entries);
+		(uint64_t)max_work, (uint64_t)max_entries, (uint32_t)provider);
 	release_utf8(env, component, component_chars);
 	release_utf8(env, verb, verb_chars);
 	if (ret != 0) {

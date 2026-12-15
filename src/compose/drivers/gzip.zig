@@ -23,6 +23,7 @@ pub const Phase = enum { header, deflate, trailer };
 
 pub const GzipDecode = struct {
     inflater: deflate_seam.Decode,
+    provider: deflate_seam.Provider,
     history: []u8 = &.{},
     pending: [pending_cap]u8,
     pending_len: usize = 0,
@@ -67,20 +68,25 @@ pub fn gzipDecodeStorage() usize {
     return stateSize(GzipDecode) + gzip.deflate_history_size;
 }
 
-pub fn gzipDecodeInit(storage: []u8, budgets: sessions.Budgets) error{ CapacityException, UnsupportedException }!*GzipDecode {
+pub fn gzipDecodeServed(provider: deflate_seam.Provider) bool {
+    return deflate_seam.decodeServed(provider) and checksum.Crc32.served(provider);
+}
+
+pub fn gzipDecodeInit(storage: []u8, budgets: sessions.Budgets, provider: deflate_seam.Provider) error{ CapacityException, UnsupportedException }!*GzipDecode {
     const carved = try carveHistory(GzipDecode, storage, gzip.deflate_history_size);
     const state = carved.state;
     const history = carved.history;
     state.* = .{
         .inflater = undefined,
+        .provider = provider,
         .history = history,
         .pending = undefined,
         .scanner = gzip.HeaderScanner.init(),
-        .member_crc = checksum.Crc32.init({}),
+        .member_crc = checksum.Crc32.bind(provider, {}),
         .trailer = undefined,
         .budgets = budgets,
     };
-    try deflate_seam.initDecodeEmptyInPlace(&state.inflater, deflate_seam.default_provider, history);
+    try deflate_seam.initDecodeEmptyInPlace(&state.inflater, provider, history);
     return state;
 }
 
@@ -90,7 +96,7 @@ fn gzipDecodeDestroy(state: *GzipDecode) void {
 
 fn enterDeflate(state: *GzipDecode) error{ UnsupportedException, CapacityException }!void {
     deflate_seam.deinitDecode(&state.inflater);
-    try state.inflater.initSliceBoundInPlace(deflate_seam.default_provider, state.pending[0..state.pending_len], state.history);
+    try state.inflater.initSliceBoundInPlace(state.provider, state.pending[0..state.pending_len], state.history);
     state.inflater.setFramePos(state.frame_pos);
     state.phase = .deflate;
 }
@@ -117,7 +123,7 @@ pub fn gzipDecodeStep(state: *GzipDecode, input: []const u8, output: []u8, end_o
                             return framingFailed(&result, input.len, exception);
                         };
                         if (header == null) break :framing;
-                        state.member_crc = checksum.Crc32.init({});
+                        state.member_crc = checksum.Crc32.bind(state.provider, {});
                         state.member_size = 0;
                         enterDeflate(state) catch |exception| return framingFailed(&result, input.len, exception);
                     },
