@@ -9,12 +9,6 @@ pub const Exception = exception.Exception;
 pub const Options = onprem.Options;
 pub const Properties = onprem.Properties;
 
-fn scratchNeed(properties: Properties) usize {
-    const literal = @as(usize, 0x300) * properties.literalContextCount() * @sizeOf(u16);
-    const state: usize = 4096;
-    return std.mem.alignForward(usize, literal + state + properties.dictionary_size, @alignOf(u64)) + @alignOf(u64);
-}
-
 fn stdProperties(properties: Properties) std_lzma.Decode.Properties {
     return .{ .lc = @intCast(properties.lc), .lp = @intCast(properties.lp), .pb = @intCast(properties.pb) };
 }
@@ -132,13 +126,3 @@ pub fn decodedSize(input: []const u8, scratch: []u8, options: Options) Exception
 pub const decodeInPlace = decode;
 
 const Encoded = struct { buffer: []u8, len: usize };
-
-fn encodePayload(allocator: std.mem.Allocator, input: []const u8, properties: Properties, options: Options) !Encoded {
-    const encode_scratch = try allocator.alloc(u8, @max(onprem.encodeWorkspaceSize(properties), onprem.encodeWorkspaceSizeBt(properties)));
-    defer allocator.free(encode_scratch);
-    const buffer = try allocator.alloc(u8, onprem.encodedSizeBound(input.len));
-    errdefer allocator.free(buffer);
-    var sink = std.Io.Writer.fixed(buffer);
-    try onprem.encodeToWriter(input, &sink, encode_scratch, options);
-    return .{ .buffer = buffer, .len = sink.end };
-}

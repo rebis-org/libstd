@@ -37,11 +37,6 @@ pub const stream_footer_size = wire.stream_footer_size;
 pub const stream_header_size = wire.stream_header_size;
 pub const workspace_headroom = wire.workspace_headroom;
 
-fn providerServesBoth() bool {
-    const deflate_seam = @import("../../leaf/deflate/seam.zig");
-    return deflate_seam.decodeServed(checksum.default_provider);
-}
-
 pub fn decodedSize(input: []const u8) exception_prim.Exception!usize {
     if (input.len == 0) return error.DataException;
     var total: u64 = 0;

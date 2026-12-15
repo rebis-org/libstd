@@ -1,95 +1,54 @@
 const std = @import("std");
 
 const common = @import("platform/common.zig");
+const manifest = @import("platform/manifest.zig");
 
-pub const Unit = common.SingleUnit;
+fn osTag(comptime os: []const u8) std.Target.Os.Tag {
+    return std.meta.stringToEnum(std.Target.Os.Tag, os) orelse @compileError("unknown os: " ++ os);
+}
 
-pub const matrix = [_]std.Target.Query{
-    .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .aarch64_be, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .aarch64_be, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .x86, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .x86, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .gnueabi },
-    .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .gnueabihf },
-    .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabi },
-    .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
-    .{ .cpu_arch = .armeb, .os_tag = .linux, .abi = .gnueabi },
-    .{ .cpu_arch = .armeb, .os_tag = .linux, .abi = .musleabi },
-    .{ .cpu_arch = .thumb, .os_tag = .linux, .abi = .musleabi },
-    .{ .cpu_arch = .thumb, .os_tag = .linux, .abi = .musleabihf },
-    .{ .cpu_arch = .thumbeb, .os_tag = .linux, .abi = .musleabi },
-    .{ .cpu_arch = .riscv64, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .riscv64, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .riscv32, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .riscv32, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .loongarch64, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .loongarch64, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .s390x, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .s390x, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .powerpc64, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .powerpc64le, .os_tag = .linux, .abi = .gnu },
-    .{ .cpu_arch = .powerpc64le, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .mips64, .os_tag = .linux, .abi = .gnuabi64 },
-    .{ .cpu_arch = .mips64el, .os_tag = .linux, .abi = .gnuabi64 },
-    .{ .cpu_arch = .hexagon, .os_tag = .linux, .abi = .musl },
-    .{ .cpu_arch = .x86_64, .os_tag = .freebsd },
-    .{ .cpu_arch = .x86, .os_tag = .freebsd },
-    .{ .cpu_arch = .aarch64, .os_tag = .freebsd },
-    .{ .cpu_arch = .arm, .os_tag = .freebsd },
-    .{ .cpu_arch = .riscv64, .os_tag = .freebsd },
-    .{ .cpu_arch = .powerpc64, .os_tag = .freebsd },
-    .{ .cpu_arch = .powerpc64le, .os_tag = .freebsd },
-    .{ .cpu_arch = .x86_64, .os_tag = .netbsd },
-    .{ .cpu_arch = .x86, .os_tag = .netbsd },
-    .{ .cpu_arch = .aarch64, .os_tag = .netbsd },
-    .{ .cpu_arch = .arm, .os_tag = .netbsd },
-    .{ .cpu_arch = .armeb, .os_tag = .netbsd },
-    .{ .cpu_arch = .riscv64, .os_tag = .netbsd },
-    .{ .cpu_arch = .riscv32, .os_tag = .netbsd },
-    .{ .cpu_arch = .powerpc, .os_tag = .netbsd },
-    .{ .cpu_arch = .mips, .os_tag = .netbsd },
-    .{ .cpu_arch = .mipsel, .os_tag = .netbsd },
-    .{ .cpu_arch = .sparc64, .os_tag = .netbsd },
-    .{ .cpu_arch = .x86_64, .os_tag = .openbsd },
-    .{ .cpu_arch = .x86, .os_tag = .openbsd },
-    .{ .cpu_arch = .aarch64, .os_tag = .openbsd },
-    .{ .cpu_arch = .arm, .os_tag = .openbsd },
-    .{ .cpu_arch = .riscv64, .os_tag = .openbsd },
-    .{ .cpu_arch = .powerpc, .os_tag = .openbsd },
-    .{ .cpu_arch = .powerpc64, .os_tag = .openbsd },
-    .{ .cpu_arch = .mips64, .os_tag = .openbsd },
-    .{ .cpu_arch = .mips64el, .os_tag = .openbsd },
-    .{ .cpu_arch = .sparc64, .os_tag = .openbsd },
-    .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .msvc },
-    .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
-    .{ .cpu_arch = .x86, .os_tag = .windows, .abi = .msvc },
-    .{ .cpu_arch = .x86, .os_tag = .windows, .abi = .gnu },
-    .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .msvc },
-    .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
-    .{ .cpu_arch = .x86_64, .os_tag = .macos },
-    .{ .cpu_arch = .aarch64, .os_tag = .macos },
-    .{ .cpu_arch = .aarch64, .os_tag = .ios, .abi = .simulator },
-    .{ .cpu_arch = .x86_64, .os_tag = .ios, .abi = .simulator },
-    .{ .cpu_arch = .aarch64, .os_tag = .ios },
-    .{ .cpu_arch = .aarch64, .os_tag = .maccatalyst },
-    .{ .cpu_arch = .x86_64, .os_tag = .maccatalyst },
-    .{ .cpu_arch = .aarch64, .os_tag = .tvos },
-    .{ .cpu_arch = .aarch64, .os_tag = .visionos },
-    .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android },
-    .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .android },
-    .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .androideabi },
-    .{ .cpu_arch = .x86, .os_tag = .linux, .abi = .android },
-    .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .ohos },
-    .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .ohos },
-    .{ .cpu_arch = .wasm32, .os_tag = .wasi },
+fn abiTag(comptime abi: ?[]const u8) ?std.Target.Abi {
+    if (abi) |value| return std.meta.stringToEnum(std.Target.Abi, value) orelse @compileError("unknown abi: " ++ value);
+    return null;
+}
+
+pub const matrix = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var queries: [81]std.Target.Query = undefined;
+    var n: usize = 0;
+    for (manifest.form_list) |form| {
+        if (form.arches.len == 0) continue;
+        if (std.mem.eql(u8, form.os, "darwin")) continue;
+        for (form.arches) |arch| {
+            queries[n] = .{ .cpu_arch = manifest.sliceFor(arch).arch, .os_tag = osTag(form.os), .abi = abiTag(form.abi) };
+            n += 1;
+        }
+    }
+    for (manifest.android_abis) |entry| {
+        queries[n] = .{ .cpu_arch = entry.slice.arch, .os_tag = .linux, .abi = entry.abi };
+        n += 1;
+    }
+    for (manifest.ohos_abis) |entry| {
+        queries[n] = .{ .cpu_arch = entry.slice.arch, .os_tag = .linux, .abi = .ohos };
+        n += 1;
+    }
+    for (manifest.apple_slices) |slice| {
+        if (manifest.isMacos(slice)) continue;
+        for (slice.arches) |arch| {
+            queries[n] = .{ .cpu_arch = arch.arch, .os_tag = arch.os, .abi = arch.abi };
+            n += 1;
+        }
+    }
+    queries[n] = .{ .cpu_arch = .aarch64, .os_tag = .tvos };
+    n += 1;
+    queries[n] = .{ .cpu_arch = .aarch64, .os_tag = .visionos };
+    n += 1;
+    break :blk queries[0..n].*;
 };
 
-pub const units = [_]Unit{.{ .name = "targets" }};
-
+comptime {
+    if (matrix.len != 81) @compileError("targets matrix must cover 81 queries");
+}
 const Gate = enum { none, static_only, both };
 
 fn gateFor(query: std.Target.Query) Gate {

@@ -6,5 +6,5 @@
     .dependencies = .{
         .libstd = .{ .path = "../repo" },
     },
-    .paths = .{ "NOTICE", "LICENSE", "COPYING", "build.zig", "build.zig.zon", "main.zig" },
+    .paths = .{ "LICENSE", "build.zig", "build.zig.zon", "main.zig" },
 }

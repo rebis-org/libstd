@@ -11,8 +11,6 @@ const providers = @import("providers.zig");
 
 pub const Kind = enum { elf, pe, xcframework, aar, cjpm };
 
-pub const Unit = common.KindedUnit(Kind);
-
 pub fn kindFor(id: []const u8) Kind {
     comptime {
         @setEvalBranchQuota(100_000);
@@ -23,16 +21,6 @@ pub fn kindFor(id: []const u8) Kind {
     if (std.mem.eql(u8, id, "linux.ohos")) return .cjpm;
     return .elf;
 }
-
-pub const units = blk: {
-    var list: [manifest.providers.len * manifest.forms("onprem").len]Unit = undefined;
-    for (manifest.providers, 0..) |provider, index| {
-        for (manifest.forms(provider), 0..) |form, form_index| {
-            list[index * manifest.forms("onprem").len + form_index] = .{ .name = form.archive, .kind = kindFor(form.id) };
-        }
-    }
-    break :blk list;
-};
 
 fn hasHostSlice(comptime form: manifest.Distribution) bool {
     if (builtin.os.tag != .macos) return false;

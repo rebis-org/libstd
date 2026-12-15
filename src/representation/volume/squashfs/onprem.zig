@@ -35,27 +35,3 @@ pub fn encode(entries: []const Entry, output: []u8, scratch: []u8) Exception!usi
     const prepared = try write.prepare(entries, storage);
     return write.emit(&prepared, output, storage);
 }
-
-fn readInodeViews(archive: []const u8, scratch: []u8, out: []InodeView) !usize {
-    const wire = @import("wire.zig");
-    const codec = @import("codec.zig");
-    const super = try wire.Super.parse(archive);
-    const storage = try workspace.reader(scratch);
-    var raw: [wire.metadata_size]u8 = undefined;
-    const block = try codec.inflateMeta(
-        super.compression,
-        archive,
-        super.inode_table_start,
-        &raw,
-        workspace.history(storage),
-        workspace.aux(storage),
-    );
-    return read.decodeInodeViews(raw[0..block.len], super.block_size, out);
-}
-
-fn directoryByNumber(views: []const InodeView, number: u32) ?InodeView {
-    for (views) |view| {
-        if (view.number == number) return view;
-    }
-    return null;
-}

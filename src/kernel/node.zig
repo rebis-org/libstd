@@ -180,13 +180,3 @@ pub fn parseU64(node: ?*Node) u64 {
     const found = node orelse return 0;
     return found.value_low;
 }
-
-fn testParameterNode(ordinal: u32, attrs: u8, flags: u8) Node {
-    var node = Node.initWith(vocabulary.ids.parameter);
-    node.value_high = (@as(u64, ordinal) << 16) | (@as(u64, attrs) << 8) | flags;
-    return node;
-}
-
-fn testRow(id: Id) Node {
-    return Node.initWith(id);
-}

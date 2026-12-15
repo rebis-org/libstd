@@ -116,24 +116,3 @@ pub fn decodedSize(input: []const u8, scratch: []u8, options: model.Options) Exc
     _ = scratch;
     return wire.decodedSize(input, options.max_work);
 }
-
-fn appendChunk(
-    writer: *std.Io.Writer,
-    input: []const u8,
-    properties: lzma.Properties,
-    encode_scratch: []u8,
-    reset: bool,
-) !void {
-    var payload: [wire.max_packed]u8 = undefined;
-    const packed_size = try lzma.encode(input, &payload, encode_scratch, .{
-        .properties = properties,
-        .unpack_size = input.len,
-    });
-    try wire.writeChunkHeader(writer, .{
-        .kind = if (reset) .lzma_dictionary else .lzma,
-        .unpacked = @intCast(input.len),
-        .packed_size = @intCast(packed_size),
-        .properties = if (reset) model.shapeOf(properties) else null,
-    });
-    try wire.writeBytes(writer, payload[0..packed_size]);
-}

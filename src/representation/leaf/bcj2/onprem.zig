@@ -302,9 +302,6 @@ fn encodeStreams(input: []const u8, buffers: Buffers) Fault!Sizes {
     };
 }
 
-const finished_rc_one = [_]u8{ 0, 0x7F, 0xFF, 0xFC, 0x00 };
-const finished_rc_two = [_]u8{ 0, 0xBF, 0xFF, 0xFC, 0x00 };
-
 const Encoded = struct {
     main: []u8,
     call: []u8,
@@ -319,17 +316,3 @@ const Encoded = struct {
         allocator.free(self.rc);
     }
 };
-
-fn encodeAlloc(allocator: std.mem.Allocator, input: []const u8) !Encoded {
-    const bounds = encodeSizesBound(input.len);
-    const main = try allocator.alloc(u8, bounds.main);
-    errdefer allocator.free(main);
-    const call = try allocator.alloc(u8, bounds.call);
-    errdefer allocator.free(call);
-    const jump = try allocator.alloc(u8, bounds.jump);
-    errdefer allocator.free(jump);
-    const rc = try allocator.alloc(u8, bounds.rc);
-    errdefer allocator.free(rc);
-    const sizes = try encode(input, .{ .main = main, .call = call, .jump = jump, .rc = rc });
-    return .{ .main = main, .call = call, .jump = jump, .rc = rc, .sizes = sizes };
-}

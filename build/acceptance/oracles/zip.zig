@@ -890,46 +890,6 @@ const grammar_vendor_servable = options.grammar_impl == .vendor or options.gramm
 var zip_vendor_archive: [64 * 1024]u8 = undefined;
 var zip_vendor_output: [64 * 1024]u8 = undefined;
 
-fn zipVendorWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
-    var nodes: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.capabilityParam(zip_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(vendor_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    const size = std.math.cast(usize, r.response.byte_length) orelse return error.ZipVendorQueryCapacity;
-    if (size == 0 or size > archive.len) return error.ZipVendorQueryCapacity;
-    list.count = 0;
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(archive[0..size]));
-    list.push(harness.capabilityParam(zip_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(vendor_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.write, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != size) return error.ZipVendorWriteLengthMismatch;
-    return size;
-}
-
-fn zipVendorRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
-    var nodes: [4]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.archiveOrdinalParam(ordinal));
-    list.push(harness.sourceSpan(archive));
-    list.push(harness.sinkSpan(output));
-    list.push(harness.providerParam(vendor_provider));
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    return std.math.cast(usize, r.response.byte_length) orelse error.ZipVendorReadLength;
-}
-
 fn runVendorRoundTrip(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
@@ -942,13 +902,13 @@ fn runVendorRoundTrip(r: *Runner) anyerror!void {
     const deflated_entry = entryWithMethod(&deflated, "dir/b.txt", &zip_large, 8);
     var entries = [_]harness.Node{ directory, stored_entry, deflated_entry };
     harness.linkNodes(entries[0..]);
-    const size = try zipVendorWrite(r, entries[0], &zip_vendor_archive);
+    const size = try harness.archiveWriteWithProvider(r, vendor_provider, zip_caps, entries[0], &zip_vendor_archive);
     const archive = zip_vendor_archive[0..size];
-    if (try zipVendorRead(r, archive, 1, &zip_vendor_output) != zip_small.len) return error.ZipVendorStoredLength;
+    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 1, &zip_vendor_output) != zip_small.len) return error.ZipVendorStoredLength;
     if (!std.mem.eql(u8, zip_vendor_output[0..zip_small.len], &zip_small)) return error.ZipVendorStoredContent;
-    if (try zipVendorRead(r, archive, 2, &zip_vendor_output) != zip_large.len) return error.ZipVendorDeflatedLength;
+    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 2, &zip_vendor_output) != zip_large.len) return error.ZipVendorDeflatedLength;
     if (!std.mem.eql(u8, zip_vendor_output[0..zip_large.len], &zip_large)) return error.ZipVendorDeflatedContent;
-    if (try zipVendorRead(r, archive, 0, &zip_vendor_output) != 0) return error.ZipVendorDirectoryLength;
+    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 0, &zip_vendor_output) != 0) return error.ZipVendorDirectoryLength;
 }
 
 fn runVendorUnsupported(r: *Runner) anyerror!void {
@@ -956,17 +916,7 @@ fn runVendorUnsupported(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &zip_small);
     var nodes: EntryNodes = undefined;
     const lzma_entry = entryWithMethod(&nodes, "a.txt", &zip_small, 14);
-    var calls: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(&zip_vendor_output));
-    list.push(harness.capabilityParam(zip_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(vendor_provider));
-    list.push(lzma_entry);
-    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &zip_vendor_output);
+    try harness.archiveRejectWithProvider(r, vendor_provider, zip_caps, lzma_entry, &zip_vendor_output, true);
 }
 
 pub const vendor_scenarios: []const harness.Scenario = if (grammar_vendor_servable) blk: {
@@ -995,46 +945,6 @@ const grammar_system_zip_servable = grammar_system_linked and options.system_lib
 var zip_system_archive: [64 * 1024]u8 = undefined;
 var zip_system_output: [64 * 1024]u8 = undefined;
 
-fn zipSystemWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
-    var nodes: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.capabilityParam(zip_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(system_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    const size = std.math.cast(usize, r.response.byte_length) orelse return error.ZipSystemQueryCapacity;
-    if (size == 0 or size > archive.len) return error.ZipSystemQueryCapacity;
-    list.count = 0;
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(archive[0..size]));
-    list.push(harness.capabilityParam(zip_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(system_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.write, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != size) return error.ZipSystemWriteLengthMismatch;
-    return size;
-}
-
-fn zipSystemRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
-    var nodes: [4]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.archiveOrdinalParam(ordinal));
-    list.push(harness.sourceSpan(archive));
-    list.push(harness.sinkSpan(output));
-    list.push(harness.providerParam(system_provider));
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    return std.math.cast(usize, r.response.byte_length) orelse error.ZipSystemReadLength;
-}
-
 fn runSystemRoundTrip(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
@@ -1047,13 +957,13 @@ fn runSystemRoundTrip(r: *Runner) anyerror!void {
     const deflated_entry = entryWithMethod(&deflated, "dir/b.txt", &zip_large, 8);
     var entries = [_]harness.Node{ directory, stored_entry, deflated_entry };
     harness.linkNodes(entries[0..]);
-    const size = try zipSystemWrite(r, entries[0], &zip_system_archive);
+    const size = try harness.archiveWriteWithProvider(r, system_provider, zip_caps, entries[0], &zip_system_archive);
     const archive = zip_system_archive[0..size];
-    if (try zipSystemRead(r, archive, 1, &zip_system_output) != zip_small.len) return error.ZipSystemStoredLength;
+    if (try harness.archiveReadWithProvider(r, system_provider, archive, 1, &zip_system_output) != zip_small.len) return error.ZipSystemStoredLength;
     if (!std.mem.eql(u8, zip_system_output[0..zip_small.len], &zip_small)) return error.ZipSystemStoredContent;
-    if (try zipSystemRead(r, archive, 2, &zip_system_output) != zip_large.len) return error.ZipSystemDeflatedLength;
+    if (try harness.archiveReadWithProvider(r, system_provider, archive, 2, &zip_system_output) != zip_large.len) return error.ZipSystemDeflatedLength;
     if (!std.mem.eql(u8, zip_system_output[0..zip_large.len], &zip_large)) return error.ZipSystemDeflatedContent;
-    if (try zipSystemRead(r, archive, 0, &zip_system_output) != 0) return error.ZipSystemDirectoryLength;
+    if (try harness.archiveReadWithProvider(r, system_provider, archive, 0, &zip_system_output) != 0) return error.ZipSystemDirectoryLength;
 }
 
 fn runSystemRejected(r: *Runner) anyerror!void {
@@ -1061,17 +971,7 @@ fn runSystemRejected(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &zip_small);
     var nodes: EntryNodes = undefined;
     const stored_entry = entryWithMethod(&nodes, "a.txt", &zip_small, 0);
-    var calls: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(&zip_system_output));
-    list.push(harness.capabilityParam(zip_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(system_provider));
-    list.push(stored_entry);
-    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &zip_system_output);
+    try harness.archiveRejectWithProvider(r, system_provider, zip_caps, stored_entry, &zip_system_output, true);
 }
 
 pub const system_scenarios: []const harness.Scenario = if (grammar_system_linked) blk: {

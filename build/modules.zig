@@ -36,7 +36,6 @@ pub const package_check = Module{
         .{ .name = "notice", .module = "notice" },
     },
 };
-pub const foreign = Module{ .name = "foreign", .root = "build/acceptance/foreign.zig", .schema = true };
 pub const recursive = Module{ .name = "recursive", .root = "build/acceptance/recursive.zig" };
 pub const system = Module{ .name = "system", .root = "build/providers/system.zig" };
 pub const native = Module{
@@ -85,16 +84,7 @@ pub const benchmark = Module{
         .{ .name = "run", .module = "run" },
     },
 };
-pub const micro = Module{
-    .name = "micro",
-    .root = "build/acceptance/benchmark/micro.zig",
-    .imports = &.{
-        .{ .name = "bench_shim", .module = "bench_shim" },
-    },
-    .providers = true,
-};
-
-const importable = [_]Module{ seam, checksum, crypto, bench_shim, library, manifest, notice, warnings, system, native, package_check, foreign, recursive, harness, run, oracles, interface, fuzz, trap, component, benchmark, micro };
+const importable = [_]Module{ seam, checksum, crypto, bench_shim, library, manifest, notice, warnings, system, native, package_check, recursive, harness, run, oracles, interface, fuzz, trap, component, benchmark };
 
 fn moduleForName(name: []const u8) Module {
     for (importable) |module| {

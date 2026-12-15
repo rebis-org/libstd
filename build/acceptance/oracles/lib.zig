@@ -113,6 +113,12 @@ pub fn zstdCompressUsingDict(input: []const u8, dictionary: []const u8, output: 
     return len;
 }
 
+pub fn zstdDecompress(input: []const u8, output: []u8) ?usize {
+    const len = ZSTD_decompress(output.ptr, output.len, input.ptr, input.len);
+    if (ZSTD_isError(len) != 0) return null;
+    return len;
+}
+
 pub fn zstdDecompressUsingDict(data: []const u8, dictionary: []const u8, output: []u8) ?usize {
     const ctx = ZSTD_createDCtx() orelse return null;
     defer _ = ZSTD_freeDCtx(ctx);
@@ -134,20 +140,6 @@ pub fn bzip2Compress(input: []const u8, output: []u8) ?usize {
     );
     if (ret != c.BZ_OK) return null;
     return dest_len;
-}
-
-pub fn lzmaRawCompress(input: []const u8, output: []u8) ?usize {
-    var stream: c.lzma_stream = std.mem.zeroes(c.lzma_stream);
-    var options: c.lzma_options_lzma = std.mem.zeroes(c.lzma_options_lzma);
-    if (c.lzma_lzma_preset(&options, 6) != c.LZMA_OK) return null;
-    options.dict_size = 1 << 20;
-    var filters = [_]c.lzma_filter{
-        .{ .id = c.LZMA_FILTER_LZMA1, .options = &options },
-        .{ .id = c.LZMA_VLI_UNKNOWN, .options = null },
-    };
-    if (c.lzma_raw_encoder(&stream, &filters) != c.LZMA_OK) return null;
-    defer c.lzma_end(&stream);
-    return runStream(&stream, c.lzma_code, c.LZMA_FINISH, c.LZMA_STREAM_END, input, output);
 }
 
 pub fn lzmaBufferDecode(bytes: []const u8, output: []u8) ?usize {

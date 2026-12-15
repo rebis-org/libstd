@@ -143,17 +143,3 @@ fn scalar(code: []u8, span: usize, comptime direction: Direction) void {
         .decode => decodeTail(code, 0, span),
     }
 }
-
-fn referenceEncode(input: []const u8, output: []u8, span: usize) void {
-    for (output, 0..) |*byte, i| {
-        byte.* = input[i] -% if (i >= span) input[i - span] else 0;
-    }
-}
-
-fn referenceDecode(input: []const u8, output: []u8, span: usize) void {
-    for (output, 0..) |*byte, i| {
-        byte.* = input[i] +% if (i >= span) output[i - span] else 0;
-    }
-}
-
-const test_sizes = [_]usize{ 0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023, 4096, 65536 };

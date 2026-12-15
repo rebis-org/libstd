@@ -8,41 +8,13 @@ const dist = @import("dist.zig");
 const common = @import("platform/common.zig");
 const targets = @import("targets.zig");
 
-pub const Category = enum {
-    distribution,
-    acceptance,
-    checks,
-    targets,
-};
-
-pub const registry = .{
-    .acceptance = .{ .category = Category.acceptance, .units = acceptance.units, .expand = acceptance.expand },
-    .distribution = .{ .category = Category.distribution, .units = dist.units, .expand = dist.expand },
-    .checks = .{ .category = Category.checks, .units = checks.units, .expand = checks.expand },
-    .targets = .{ .category = Category.targets, .units = targets.units, .expand = targets.expand },
-};
-
-const registry_fields = @typeInfo(@TypeOf(registry)).@"struct";
-
-comptime {
-    @setEvalBranchQuota(4_000_000);
-    for (registry_fields.field_names) |name| {
-        if (!@hasField(Category, name)) @compileError("registry field is not a category: " ++ name ++ ".");
-        const layer = @field(registry, name);
-        for (layer.units, 0..) |unit, index| {
-            for (layer.units[0..index]) |other| {
-                if (std.mem.eql(u8, unit.name, other.name)) @compileError("duplicate unit name: " ++ unit.name ++ ".");
-            }
-        }
-    }
-}
-
 pub fn expand(b: *std.Build, ctx: *common.Settings) void {
     addCorpusStep(b);
     ctx.refs = reference.add(b, ctx);
-    inline for (registry_fields.field_names) |name| {
-        @field(registry, name).expand(b, ctx);
-    }
+    acceptance.expand(b, ctx);
+    dist.expand(b, ctx);
+    checks.expand(b, ctx);
+    targets.expand(b, ctx);
 }
 
 fn addCorpusStep(b: *std.Build) void {

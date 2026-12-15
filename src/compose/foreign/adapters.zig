@@ -58,11 +58,3 @@ pub const surfaces = [_]Surface{
     .{ .provider = "system", .library = "libzip", .library_id = 8, .status = .linked },
     .{ .provider = "system", .library = "openssl", .library_id = 9, .status = .linked },
 };
-
-fn surfaceFor(provider: []const u8, library_id: u32) ?*const Surface {
-    for (&surfaces) |*surface| {
-        if (!std.mem.eql(u8, surface.provider, provider)) continue;
-        if (surface.library_id == library_id) return surface;
-    }
-    return null;
-}

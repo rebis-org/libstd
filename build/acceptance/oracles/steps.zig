@@ -106,11 +106,6 @@ pub fn capacitySmallSink(comptime extra: Params, r: *Runner) !void {
     try harness.expectCapacity(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true }, r.encoded_len, 1, r.output[0..1]);
 }
 
-pub fn limitReject(comptime extra: Params, r: *Runner) !void {
-    const nodes = build(extra, r, &.{ harness.sourceSpan(r.encoded[0..r.encoded_len]), harness.sinkSpan(r.output), harness.resourceLimitParam(r.input.len - 1) });
-    try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.resource_limit, r.output);
-}
-
 pub fn writeLimitReject(comptime extra: Params, r: *Runner) !void {
     var input: [128]u8 = undefined;
     @memset(&input, 'A');

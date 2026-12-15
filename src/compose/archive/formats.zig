@@ -6,7 +6,6 @@ const bounds = @import("../../common/primitive/bounds.zig");
 const abi = @import("../../kernel/envelope.zig");
 const vocabulary = @import("../../kernel/vocabulary.zig");
 const age_seam = @import("../../representation/grammar/age/seam.zig");
-const cpio_archive = @import("../../representation/grammar/cpio/onprem.zig");
 const cpio_seam = @import("../../representation/grammar/cpio/seam.zig");
 const pkg_archive = @import("../../representation/grammar/pkg/onprem.zig");
 const rar_archive = @import("../../representation/grammar/rar/onprem.zig");

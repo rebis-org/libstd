@@ -495,7 +495,7 @@ fn cxxNames(init: std.process.Init, allocator: std.mem.Allocator, path: []const 
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         if (line[0] == '[') {
-            in_section = std.mem.eql(u8, line, switch (format) {
+            in_section = std.mem.eql(u8, line, "[common]") or std.mem.eql(u8, line, switch (format) {
                 .macho => "[macho]",
                 .elf => "[elf]",
                 .coff => "[coff]",

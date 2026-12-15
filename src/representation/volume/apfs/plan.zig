@@ -11,7 +11,6 @@ pub const block_size: u64 = 4096;
 
 const first_inode: u64 = 16;
 const none: u32 = std.math.maxInt(u32);
-const max_members = layout.max_directory_depth + 2;
 
 pub const Member = struct {
     name: []const u8,

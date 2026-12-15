@@ -181,17 +181,3 @@ pub fn Walker(comptime Chain: type, comptime member_name: []const u8) type {
         }
     };
 }
-
-const SliceChain = struct {
-    pub const InnerCursor = cpio.Inner(cpio.Slice);
-
-    pub fn open(base: *cpio.Slice, name: []const u8, scratch: []u8) Exception!InnerCursor {
-        _ = name;
-        return InnerCursor.open(base, scratch);
-    }
-
-    pub fn openWith(base: *cpio.Slice, name: []const u8, scratch: []u8, context: *const anyopaque) Exception!InnerCursor {
-        _ = context;
-        return open(base, name, scratch);
-    }
-};

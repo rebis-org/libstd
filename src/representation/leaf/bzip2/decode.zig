@@ -217,13 +217,3 @@ const randomisation_counts = [512]u32{
     780, 773, 635, 389, 707, 100, 626, 958, 165, 504, 920, 176, 193, 713, 857, 265,
     203, 50,  668, 108, 645, 990, 626, 197, 510, 357, 358, 850, 858, 364, 936, 638,
 };
-
-fn readBitsMsb(bytes: []const u8, bit_offset: usize, comptime count: usize) u64 {
-    var value: u64 = 0;
-    var index: usize = 0;
-    while (index < count) : (index += 1) {
-        const bit = bit_offset + index;
-        value = (value << 1) | ((bytes[bit / 8] >> @intCast(7 - (bit % 8))) & 1);
-    }
-    return value;
-}

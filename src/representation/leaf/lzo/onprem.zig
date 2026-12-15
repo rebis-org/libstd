@@ -509,26 +509,6 @@ pub fn encode(input: []const u8, output: []u8, scratch: []u8, options: Options) 
     return encodeWith(Emit(false), &emit, try carveDictionary(scratch), input);
 }
 
-const Fixture = struct {
-    plain: []const u8,
-    compressed: []const u8,
-};
-
-const fixtures = [_]Fixture{
-    .{
-        .plain = "hello lzo world, hello lzo world, hello lzo world!",
-        .compressed = "\x0ehello lzo world, 2@\x00\x0alo lzo world!\x11\x00\x00",
-    },
-    .{
-        .plain = "ABCDEFGHABCDEFGHABCDEFGHABCDEFGH",
-        .compressed = "\x05ABCDEFGH*\x1c\x00\x09EFGHABCDEFGH\x11\x00\x00",
-    },
-    .{
-        .plain = "\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x00\x00\x00\x00\xff\xfe\xfd\x7f\x80\x81",
-        .compressed = "\x08\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05a2\x00\x00\x00\x01aaaaaaaaa\x00\x00\x00\x00\xff\xfe\xfd\x7f\x80\x81\x11\x00\x00",
-    },
-};
-
 const Shape = enum { text, period_61, zeros, xorshift, mixed };
 
 fn fill(shape: Shape, bytes: []u8) void {
@@ -571,9 +551,3 @@ fn fill(shape: Shape, bytes: []u8) void {
         },
     }
 }
-
-const boundary_sizes = [_]usize{
-    0,     1,     2,     3,     4,      5,  17,  18,  19,  20,
-    21,    22,    23,    63,    64,     65, 255, 256, 257, 1024,
-    49151, 49152, 49153, 98304, 196608,
-};

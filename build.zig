@@ -552,8 +552,6 @@ pub fn build(b: *std.Build) void {
             common.attachForeignSurface(b, module, target, optimize, surface);
             const exe = b.addExecutable(.{ .name = b.fmt("foreign_{s}", .{variant.name}), .root_module = module });
             const run = b.addRunArtifact(exe);
-            run.addArg("--registry");
-            run.addFileArg(b.path("build/acceptance/foreign.txt"));
             run.addArg("--expect-leaf-vendor");
             run.addArg(b.fmt("{d}", .{counts.libraries}));
             run.addArg(b.fmt("{d}", .{counts.functions}));
@@ -578,8 +576,6 @@ pub fn build(b: *std.Build) void {
             common.attachForeignSurface(b, module, target, optimize, surface);
             const exe = b.addExecutable(.{ .name = "foreign_system", .root_module = module });
             const run = b.addRunArtifact(exe);
-            run.addArg("--registry");
-            run.addFileArg(b.path("build/acceptance/foreign.txt"));
             run.addArg("--expect-system");
             run.addArg(b.fmt("{d}", .{counts.libraries}));
             run.addArg(b.fmt("{d}", .{counts.functions}));

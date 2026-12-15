@@ -132,17 +132,3 @@ pub fn requiredSize(input: []const u8, scratch: []u8, options: lzma.Options) Exc
 }
 
 const Encoded = struct { bytes: []u8, len: usize };
-
-fn encodeAllocated(allocator: std.mem.Allocator, input: []const u8, scratch: []u8, options: lzma.Options) !Encoded {
-    const bytes = try allocator.alloc(u8, encodedSizeBound(input.len));
-    errdefer allocator.free(bytes);
-    const len = try encode(input, bytes, scratch, options);
-    return .{ .bytes = bytes, .len = len };
-}
-
-fn allocateScratch(allocator: std.mem.Allocator, properties: lzma.Properties) ![]u8 {
-    return allocator.alloc(u8, @max(
-        @max(lzma.encodeWorkspaceSize(properties), lzma.encodeWorkspaceSizeBt(properties)),
-        @max(lzma.decodeWorkspaceSize(properties), lzma.decodeInPlaceWorkspaceSize(properties)),
-    ));
-}

@@ -52,46 +52,28 @@ pub const TargetSlice = struct {
     macho_cputype: u32 = 0,
 };
 
-pub const elf_x86_64: u16 = @backingInt(std.elf.EM.X86_64);
-pub const elf_aarch64: u16 = @backingInt(std.elf.EM.AARCH64);
-pub const elf_riscv: u16 = @backingInt(std.elf.EM.RISCV);
-pub const elf_loongarch: u16 = @backingInt(std.elf.EM.LOONGARCH);
-pub const elf_arm: u16 = @backingInt(std.elf.EM.ARM);
-pub const elf_x86: u16 = @backingInt(std.elf.EM.@"386");
-pub const elf_s390: u16 = @backingInt(std.elf.EM.S390);
-pub const elf_ppc: u16 = @backingInt(std.elf.EM.PPC);
-pub const elf_ppc64: u16 = @backingInt(std.elf.EM.PPC64);
-pub const elf_mips: u16 = @backingInt(std.elf.EM.MIPS);
-pub const elf_sparcv9: u16 = @backingInt(std.elf.EM.SPARCV9);
-pub const elf_hexagon: u16 = @backingInt(std.elf.EM.QDSP6);
-pub const pe_x86_64: u16 = 0x8664;
-pub const pe_x86: u16 = 0x014c;
-pub const pe_aarch64: u16 = 0xaa64;
-pub const macho_x86_64: u32 = 0x01000007;
-pub const macho_aarch64: u32 = 0x0100000c;
-
 pub const slices = [_]TargetSlice{
-    .{ .arch = .x86_64, .elf_machine = elf_x86_64, .pe_machine = pe_x86_64, .macho_cputype = macho_x86_64 },
-    .{ .arch = .aarch64, .elf_machine = elf_aarch64, .pe_machine = pe_aarch64, .macho_cputype = macho_aarch64 },
-    .{ .arch = .aarch64_be, .elf_machine = elf_aarch64, .pe_machine = 0 },
-    .{ .arch = .x86, .elf_machine = elf_x86, .pe_machine = pe_x86 },
-    .{ .arch = .arm, .elf_machine = elf_arm, .pe_machine = 0 },
-    .{ .arch = .armeb, .elf_machine = elf_arm, .pe_machine = 0 },
-    .{ .arch = .thumb, .elf_machine = elf_arm, .pe_machine = 0 },
-    .{ .arch = .thumbeb, .elf_machine = elf_arm, .pe_machine = 0 },
-    .{ .arch = .riscv32, .elf_machine = elf_riscv, .pe_machine = 0 },
-    .{ .arch = .riscv64, .elf_machine = elf_riscv, .pe_machine = 0 },
-    .{ .arch = .loongarch64, .elf_machine = elf_loongarch, .pe_machine = 0 },
-    .{ .arch = .s390x, .elf_machine = elf_s390, .pe_machine = 0 },
-    .{ .arch = .powerpc, .elf_machine = elf_ppc, .pe_machine = 0 },
-    .{ .arch = .powerpc64, .elf_machine = elf_ppc64, .pe_machine = 0 },
-    .{ .arch = .powerpc64le, .elf_machine = elf_ppc64, .pe_machine = 0 },
-    .{ .arch = .mips, .elf_machine = elf_mips, .pe_machine = 0 },
-    .{ .arch = .mipsel, .elf_machine = elf_mips, .pe_machine = 0 },
-    .{ .arch = .mips64, .elf_machine = elf_mips, .pe_machine = 0 },
-    .{ .arch = .mips64el, .elf_machine = elf_mips, .pe_machine = 0 },
-    .{ .arch = .sparc64, .elf_machine = elf_sparcv9, .pe_machine = 0 },
-    .{ .arch = .hexagon, .elf_machine = elf_hexagon, .pe_machine = 0 },
+    .{ .arch = .x86_64, .elf_machine = @backingInt(std.elf.EM.X86_64), .pe_machine = 0x8664, .macho_cputype = 0x01000007 },
+    .{ .arch = .aarch64, .elf_machine = @backingInt(std.elf.EM.AARCH64), .pe_machine = 0xaa64, .macho_cputype = 0x0100000c },
+    .{ .arch = .aarch64_be, .elf_machine = @backingInt(std.elf.EM.AARCH64), .pe_machine = 0 },
+    .{ .arch = .x86, .elf_machine = @backingInt(std.elf.EM.@"386"), .pe_machine = 0x014c },
+    .{ .arch = .arm, .elf_machine = @backingInt(std.elf.EM.ARM), .pe_machine = 0 },
+    .{ .arch = .armeb, .elf_machine = @backingInt(std.elf.EM.ARM), .pe_machine = 0 },
+    .{ .arch = .thumb, .elf_machine = @backingInt(std.elf.EM.ARM), .pe_machine = 0 },
+    .{ .arch = .thumbeb, .elf_machine = @backingInt(std.elf.EM.ARM), .pe_machine = 0 },
+    .{ .arch = .riscv32, .elf_machine = @backingInt(std.elf.EM.RISCV), .pe_machine = 0 },
+    .{ .arch = .riscv64, .elf_machine = @backingInt(std.elf.EM.RISCV), .pe_machine = 0 },
+    .{ .arch = .loongarch64, .elf_machine = @backingInt(std.elf.EM.LOONGARCH), .pe_machine = 0 },
+    .{ .arch = .s390x, .elf_machine = @backingInt(std.elf.EM.S390), .pe_machine = 0 },
+    .{ .arch = .powerpc, .elf_machine = @backingInt(std.elf.EM.PPC), .pe_machine = 0 },
+    .{ .arch = .powerpc64, .elf_machine = @backingInt(std.elf.EM.PPC64), .pe_machine = 0 },
+    .{ .arch = .powerpc64le, .elf_machine = @backingInt(std.elf.EM.PPC64), .pe_machine = 0 },
+    .{ .arch = .mips, .elf_machine = @backingInt(std.elf.EM.MIPS), .pe_machine = 0 },
+    .{ .arch = .mipsel, .elf_machine = @backingInt(std.elf.EM.MIPS), .pe_machine = 0 },
+    .{ .arch = .mips64, .elf_machine = @backingInt(std.elf.EM.MIPS), .pe_machine = 0 },
+    .{ .arch = .mips64el, .elf_machine = @backingInt(std.elf.EM.MIPS), .pe_machine = 0 },
+    .{ .arch = .sparc64, .elf_machine = @backingInt(std.elf.EM.SPARCV9), .pe_machine = 0 },
+    .{ .arch = .hexagon, .elf_machine = @backingInt(std.elf.EM.QDSP6), .pe_machine = 0 },
     .{ .arch = .wasm32, .elf_machine = 0, .pe_machine = 0 },
 };
 

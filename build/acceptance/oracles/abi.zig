@@ -18,7 +18,6 @@ pub const Status = struct {
     pub const cancelled: u32 = 9;
 };
 
-pub const node_flag_optional: u32 = 1;
 pub const node_flag_callback_resource: u32 = 2;
 
 pub const Node = extern struct {

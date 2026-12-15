@@ -4,7 +4,6 @@ const entry_prim = @import("../../../common/entry.zig");
 const crypto_prim = @import("../../../common/primitive/crypto.zig");
 const exception_prim = @import("../../../common/primitive/exception.zig");
 const bech32 = @import("bech32.zig");
-const vectors = @import("vectors.zig");
 
 const b64_pad = std.base64.standard;
 const b64 = std.base64.standard_no_pad;
@@ -806,14 +805,4 @@ fn hexBytes(comptime text: []const u8) [text.len / 2]u8 {
     var out: [text.len / 2]u8 = undefined;
     _ = std.fmt.hexToBytes(&out, text) catch unreachable;
     return out;
-}
-
-fn b64Len(n: usize) usize {
-    return b64.Encoder.calcSize(n);
-}
-
-fn randomIdentity() !Identity {
-    var secret: [share_len]u8 = undefined;
-    try crypto_prim.fillRandom(&secret);
-    return .{ .secret = secret };
 }

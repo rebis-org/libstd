@@ -3,11 +3,27 @@ const std = @import("std");
 const descriptor = @import("descriptor");
 const generated = @import("foreign_descriptors");
 
-const RegistryRow = struct {
+const PinnedUnsupported = struct {
     provider: []const u8,
     library: []const u8,
-    kind: []const u8,
-    name: []const u8,
+    digest: []const u8,
+};
+
+const pinned_unsupported = [_]PinnedUnsupported{
+    .{ .provider = "system", .library = "bzip2", .digest = "b1e9367a57e94c682e709e6dc95906ccf1423e6fb5bfc38bc8e58e7a6353c1a1" },
+    .{ .provider = "system", .library = "libarchive", .digest = "e7fe833b5fcdde30cc5493dea5a9de1dc3788e55ee12b69fe91913af83fc855d" },
+    .{ .provider = "system", .library = "liblzma", .digest = "9e1c732951343890ec0cbed4e8a83f01a9f6dc54021a587103d152215b670417" },
+    .{ .provider = "system", .library = "zlib", .digest = "02491133e7b2900f080ba03c3829a8d06925b7cfd4a7518417e6a2e35db04f36" },
+    .{ .provider = "vendor", .library = "bzip2", .digest = "fd3a571a355c025a756e808371508e2984da1cfcfa0eba651c092b7a03e740a8" },
+    .{ .provider = "vendor", .library = "fast_lzma2", .digest = "7a125fd7a15c6c616de66e80ae109490ed5191c3d695151b1574ca45eb86bfac" },
+    .{ .provider = "vendor", .library = "libarchive", .digest = "eddc80cf16c1a5d9f84ab290ee3b7c1ac8ed8c3bf566fd8bab8d29396077514d" },
+    .{ .provider = "vendor", .library = "liblzma", .digest = "e023d73b1f1ee71ad8d3a8cf5d8fd9102e6d19ece955df1d19b9f7e7941ef503" },
+    .{ .provider = "vendor", .library = "libzip", .digest = "b2b37c37e957c74b8937ae27d5e679c8cc3d3a5973ee0562e47baec380843fa7" },
+    .{ .provider = "vendor", .library = "lz4", .digest = "b72bf6817556430b7176b351b71ecb5f6739b7278460d90f64aa6d203acf1cf4" },
+    .{ .provider = "vendor", .library = "openssl", .digest = "9a5339734358e49b9a44924d53d2ee17cb126ce390bbfa327f324352311743ef" },
+    .{ .provider = "vendor", .library = "sevenzip", .digest = "0fb86b6560ee7fce781bdfb18b937e4bae433f32eb040dd2c42754dab946d5d2" },
+    .{ .provider = "vendor", .library = "zlib", .digest = "02491133e7b2900f080ba03c3829a8d06925b7cfd4a7518417e6a2e35db04f36" },
+    .{ .provider = "vendor", .library = "zstd", .digest = "fe66ca95907784a11fd663fd16b8aa4ac1882043500c51e5c9b56346458913cf" },
 };
 
 const Expected = struct {
@@ -72,44 +88,12 @@ fn parseSection(allocator: std.mem.Allocator, text: []const u8, subject: []const
     }).value;
 }
 
-fn parseRegistry(allocator: std.mem.Allocator, text: []const u8) ![]RegistryRow {
-    var rows: std.ArrayList(RegistryRow) = .empty;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var line_number: usize = 0;
-    while (lines.next()) |raw| {
-        line_number += 1;
-        const line = std.mem.trimEnd(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        var fields: [4][]const u8 = undefined;
-        var count: usize = 0;
-        var iterator = std.mem.splitScalar(u8, line, '|');
-        while (iterator.next()) |field| {
-            if (count == fields.len) return fail("registry line {d} has more than four fields.", .{line_number});
-            fields[count] = field;
-            count += 1;
-        }
-        if (count != fields.len) return fail("registry line {d} does not have four fields.", .{line_number});
-        const row = RegistryRow{ .provider = fields[0], .library = fields[1], .kind = fields[2], .name = fields[3] };
-        if (row.provider.len == 0 or row.library.len == 0 or row.kind.len == 0 or row.name.len == 0) {
-            return fail("registry line {d} leaves a field empty.", .{line_number});
-        }
-        if (!isKnown(&known_providers, row.provider)) return fail("registry line {d} names an unknown provider: {s}.", .{ line_number, row.provider });
-        if (!isKnown(&known_kinds, row.kind)) return fail("registry line {d} names an unknown unsupported kind: {s}.", .{ line_number, row.kind });
-        for (rows.items) |previous| {
-            if (std.mem.eql(u8, previous.provider, row.provider) and
-                std.mem.eql(u8, previous.library, row.library) and
-                std.mem.eql(u8, previous.kind, row.kind) and
-                std.mem.eql(u8, previous.name, row.name))
-            {
-                return fail("registry line {d} repeats {s}|{s}|{s}|{s}.", .{ line_number, row.provider, row.library, row.kind, row.name });
-            }
-        }
-        try rows.append(allocator, row);
-    }
-    return rows.items;
+fn lessString(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
 }
 
-fn checkRegistry(rows: []const RegistryRow, provider: []const u8, library: []const u8, served: []const std.json.Value) !void {
+fn checkUnsupportedPin(allocator: std.mem.Allocator, provider: []const u8, library: []const u8, served: []const std.json.Value) !void {
+    var rows: std.ArrayList([]const u8) = .empty;
     for (served, 0..) |entry, index| {
         const kind = stringField(entry, "kind") orelse return fail("{s}/{s} serves an unsupported row without a kind.", .{ provider, library });
         const name = stringField(entry, "name") orelse return fail("{s}/{s} serves an unsupported row without a name.", .{ provider, library });
@@ -121,25 +105,29 @@ fn checkRegistry(rows: []const RegistryRow, provider: []const u8, library: []con
                 return fail("{s}/{s} serves {s} more than once.", .{ provider, library, name });
             }
         }
-        var registered = false;
-        for (rows) |row| {
-            if (!std.mem.eql(u8, row.provider, provider) or !std.mem.eql(u8, row.library, library)) continue;
-            if (!std.mem.eql(u8, row.kind, kind) or !std.mem.eql(u8, row.name, name)) continue;
-            registered = true;
-        }
-        if (!registered) return fail("{s}/{s} serves {s} without a registry row.", .{ provider, library, name });
+        try rows.append(allocator, try allocator.print("{s}|{s}", .{ kind, name }));
     }
-    for (rows) |row| {
-        if (!std.mem.eql(u8, row.provider, provider) or !std.mem.eql(u8, row.library, library)) continue;
-        var found = false;
-        for (served) |entry| {
-            if (std.mem.eql(u8, stringField(entry, "kind") orelse "", row.kind) and std.mem.eql(u8, stringField(entry, "name") orelse "", row.name)) found = true;
+    var pinned: ?[]const u8 = null;
+    for (pinned_unsupported) |entry| {
+        if (std.mem.eql(u8, entry.provider, provider) and std.mem.eql(u8, entry.library, library)) pinned = entry.digest;
+    }
+    if (pinned) |expected| {
+        std.mem.sort([]const u8, rows.items, {}, lessString);
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        for (rows.items) |row| {
+            hasher.update(row);
+            hasher.update("\n");
         }
-        if (!found) return fail("{s}/{s} registers {s} but does not serve it.", .{ provider, library, row.name });
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const actual = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &actual, expected)) return fail("{s}/{s} serves unsupported rows outside the pinned set.", .{ provider, library });
+    } else if (served.len != 0) {
+        return fail("{s}/{s} serves unsupported rows without a pinned digest.", .{ provider, library });
     }
 }
 
-fn checkLibrary(allocator: std.mem.Allocator, rows: []const RegistryRow, library: descriptor.Library) !void {
+fn checkLibrary(allocator: std.mem.Allocator, library: descriptor.Library) !void {
     try require(library.id != 0, "every library has an id.", .{});
     try require(library.name.len != 0 and library.provider.len != 0 and library.target.len != 0, "every library names itself, its provider, and its target.", .{});
     try require(library.revision.len != 0, "every library carries its source revision.", .{});
@@ -221,11 +209,7 @@ fn checkLibrary(allocator: std.mem.Allocator, rows: []const RegistryRow, library
     }
     for (library.unsupported) |entry| try require(entry.reason.len != 0, "library {s} carries an unsupported entry without a reason.", .{library.name});
 
-    try checkRegistry(rows, library.provider, library.name, unsupported_list);
-}
-
-fn readFile(init: std.process.Init, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(8 << 20)) catch return fail("cannot read {s}.", .{path});
+    try checkUnsupportedPin(allocator, library.provider, library.name, unsupported_list);
 }
 
 fn readExpected(iterator: *std.process.Args.Iterator) !Expected {
@@ -242,45 +226,29 @@ pub fn main(init: std.process.Init) !void {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var expect_empty = false;
     var expect_vendor: ?Expected = null;
     var expect_system: ?Expected = null;
-    var registry_path: ?[]const u8 = null;
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--expect-empty")) {
-            expect_empty = true;
-        } else if (std.mem.eql(u8, arg, "--expect-leaf-vendor")) {
+        if (std.mem.eql(u8, arg, "--expect-leaf-vendor")) {
             expect_vendor = try readExpected(&args);
         } else if (std.mem.eql(u8, arg, "--expect-system")) {
             expect_system = try readExpected(&args);
-        } else if (std.mem.eql(u8, arg, "--registry")) {
-            registry_path = args.next() orelse return fail("--registry needs a path.", .{});
         } else {
             return fail("unknown argument: {s}.", .{arg});
         }
     }
 
-    var registry: []const RegistryRow = &.{};
-    if (registry_path) |path| {
-        const text = try readFile(init, allocator, path);
-        registry = try parseRegistry(allocator, text);
-    }
-
     const table: descriptor.Table = generated.table;
-    if (expect_empty) {
-        try require(table.libraries.len == 0, "a build without a linked provider embeds no descriptor library.", .{});
-    } else {
-        try require(table.libraries.len != 0, "a build with a linked provider embeds its descriptor libraries.", .{});
-    }
+    try require(table.libraries.len != 0, "a build with a linked provider embeds its descriptor libraries.", .{});
     var vendor: Expected = .{};
     var system: Expected = .{};
     for (table.libraries, 0..) |library, index| {
         for (table.libraries[0..index]) |other| {
             if (std.mem.eql(u8, other.provider, library.provider)) try require(other.id != library.id, "library ids are unique per provider.", .{});
         }
-        try checkLibrary(allocator, registry, library);
+        try checkLibrary(allocator, library);
         if (std.mem.eql(u8, library.provider, "vendor")) {
             vendor.libraries += 1;
             vendor.functions += library.functions.len;
@@ -297,8 +265,7 @@ pub fn main(init: std.process.Init) !void {
     if (expect_system) |expected| {
         try require(system.libraries == expected.libraries and system.functions == expected.functions and system.unsupported == expected.unsupported, "the system row serves {d} libraries/{d} functions/{d} unsupported rows; the pinned row is {d}/{d}/{d}.", .{ system.libraries, system.functions, system.unsupported, expected.libraries, expected.functions, expected.unsupported });
     }
-    if (expect_empty) try require(vendor.libraries == 0 and system.libraries == 0, "an empty build serves no descriptor library.", .{});
     std.debug.print("foreign: vendor {d} libraries, {d} functions, {d} unsupported rows.\n", .{ vendor.libraries, vendor.functions, vendor.unsupported });
     std.debug.print("foreign: system {d} libraries, {d} functions, {d} unsupported rows.\n", .{ system.libraries, system.functions, system.unsupported });
-    std.debug.print("foreign: {d} descriptor libraries checked, {d} registry rows loaded.\n", .{ table.libraries.len, registry.len });
+    std.debug.print("foreign: {d} descriptor libraries checked.\n", .{table.libraries.len});
 }

@@ -57,7 +57,6 @@ pub const param_family_lzma: u16 = 6;
 pub const param_family_lz4: u16 = 12;
 pub const param_family_deflate: u16 = 8;
 pub const param_family_xz: u16 = 7;
-pub const protocol_workspace_hint: u32 = 1;
 pub const protocol_resource_limit: u32 = 2;
 pub const protocol_resource_capabilities: u32 = 3;
 pub const protocol_sizing_mode: u32 = 4;
@@ -102,7 +101,6 @@ pub const crypto_algorithm: u32 = 2;
 pub const crypto_kdf_rounds_limit: u32 = 3;
 pub const crypto_password_lifetime: u32 = 4;
 pub const archive_ordinal: u32 = 1;
-pub const archive_entry_count: u32 = 2;
 pub const archive_entry_name: u32 = 3;
 pub const archive_entry_size: u32 = 4;
 pub const archive_entry: u32 = 5;
@@ -118,16 +116,11 @@ pub const archive_entry_mode: u32 = 16;
 pub const param_family_filter: u16 = 10;
 pub const delta_distance: u32 = 1;
 pub const filter_kind: u32 = 2;
-pub const filter_start_offset: u32 = 3;
-pub const bcj2_call_stream: u32 = 4;
-pub const bcj2_jump_stream: u32 = 5;
-pub const bcj2_rc_stream: u32 = 6;
 pub const bcj2_unpacked_size: u32 = 7;
 pub const param_family_ppmd: u16 = 11;
 pub const ppmd_order: u32 = 1;
 pub const ppmd_memory: u32 = 2;
 pub const ppmd_unpack_size: u32 = 3;
-pub const zstd_seekable_frame_size: u32 = 1;
 pub const zdict_sample_size: u32 = 2;
 pub const zdict_dictionary_size: u32 = 3;
 pub const gzip_modification_time: u32 = 1;
@@ -143,9 +136,6 @@ pub const lzma_dictionary: u32 = 1;
 pub const zstd_window: u32 = 1;
 pub const zstd_dictionary: u32 = 2;
 pub const zstd_hash_bits: u32 = 3;
-pub const zstd_max_chain: u32 = 4;
-pub const zstd_nice_len: u32 = 5;
-pub const zstd_search_window: u32 = 6;
 pub const zstd_lazy: u32 = 7;
 pub const zstd_skip_interior_insert: u32 = 8;
 pub const lz4_search_depth: u32 = 5;
@@ -155,7 +145,6 @@ pub const zstd_strategy: u32 = 11;
 pub const zstd_entropy: u32 = 12;
 pub const lzma_match_finder_depth: u32 = 2;
 pub const lzma_lazy: u32 = 3;
-pub const lzma_nice_len: u32 = 4;
 pub const lzma_match_finder: u32 = 5;
 pub const deflate_good: u32 = 1;
 pub const deflate_nice: u32 = 2;
@@ -559,21 +548,12 @@ pub fn deltaDistanceParam(value: u64) Node {
     return paramScalar(param_family_filter, delta_distance, cmds, value);
 }
 
-pub fn bcj2StreamParam(comptime which: []const u8, bytes: []const u8) Node {
-    const ordinal = comptime @field(@This(), "bcj2_" ++ which ++ "_stream");
-    return paramBytes(param_family_filter, ordinal, cmds, bytes);
-}
-
 pub fn archiveLinkNameParam(bytes: []const u8) Node {
     return paramBytes(param_family_archive, archive_entry_link_name, cmd_query_write, bytes);
 }
 
 pub fn archiveUidParam(value: u64) Node {
     return paramScalar(param_family_archive, archive_entry_uid, cmd_query_write, value);
-}
-
-pub fn archiveMtimeParam(value: u64) Node {
-    return paramScalar(param_family_archive, archive_entry_mtime, cmd_query_write, value);
 }
 
 pub fn archiveOrdinalParam(value: u64) Node {
@@ -691,6 +671,60 @@ pub fn linkNodes(nodes: []Node) void {
     for (nodes[0 .. nodes.len - 1], 1..) |*current, index| {
         current.next = &nodes[index];
     }
+}
+
+pub fn archiveWriteWithProvider(r: *Runner, provider: u64, caps: u64, entries: Node, archive: []u8) !usize {
+    var calls: [8]Node = undefined;
+    var list = NodeList{ .nodes = &calls };
+    list.push(paramTargetCommand(ids.write));
+    list.push(scalarNode(ids.source));
+    list.push(capabilityParam(caps));
+    list.push(sizingModeParam(size_metadata_exact));
+    list.push(commitModeParam(commit_confirmed));
+    list.push(providerParam(provider));
+    list.push(entries);
+    _ = call(r, ids.query, list.items(), .{});
+    try requireStatus(r, abi.Status.ok);
+    const size = std.math.cast(usize, r.response.byte_length) orelse return error.ProviderQueryCapacity;
+    if (size == 0 or size > archive.len) return error.ProviderQueryCapacity;
+    list.count = 0;
+    list.push(scalarNode(ids.source));
+    list.push(sinkSpan(archive[0..size]));
+    list.push(capabilityParam(caps));
+    list.push(sizingModeParam(size_metadata_exact));
+    list.push(commitModeParam(commit_confirmed));
+    list.push(providerParam(provider));
+    list.push(entries);
+    _ = call(r, ids.write, list.items(), .{});
+    try requireStatus(r, abi.Status.ok);
+    if (r.response.byte_length != size) return error.ProviderWriteLengthMismatch;
+    return size;
+}
+
+pub fn archiveReadWithProvider(r: *Runner, provider: u64, archive: []const u8, ordinal: u64, output: []u8) !usize {
+    var calls: [4]Node = undefined;
+    var list = NodeList{ .nodes = &calls };
+    list.push(archiveOrdinalParam(ordinal));
+    list.push(sourceSpan(archive));
+    list.push(sinkSpan(output));
+    list.push(providerParam(provider));
+    _ = call(r, ids.read, list.items(), .{ .ctx = true });
+    try requireStatus(r, abi.Status.ok);
+    return std.math.cast(usize, r.response.byte_length) orelse error.ProviderReadLength;
+}
+
+pub fn archiveRejectWithProvider(r: *Runner, provider: u64, caps: u64, entry: Node, sink: []u8, comptime with_target: bool) !void {
+    var calls: [8]Node = undefined;
+    var list = NodeList{ .nodes = &calls };
+    if (with_target) list.push(paramTargetCommand(ids.write));
+    list.push(scalarNode(ids.source));
+    list.push(sinkSpan(sink));
+    list.push(capabilityParam(caps));
+    list.push(sizingModeParam(size_metadata_exact));
+    list.push(commitModeParam(commit_confirmed));
+    list.push(providerParam(provider));
+    list.push(entry);
+    try reject(r, ids.write, list.items(), .{}, abi.Status.unsupported, sink);
 }
 
 pub fn invoke(

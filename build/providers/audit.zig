@@ -85,7 +85,8 @@ fn readCxxSection(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fo
         if (trimmed.len == 0 or trimmed[0] == '#') continue;
         if (trimmed[0] == '[') {
             const close = std.mem.findScalar(u8, trimmed, ']') orelse return error.invalid_cxx_manifest;
-            want = std.mem.eql(u8, trimmed[1..close], @tagName(format));
+            const section = trimmed[1..close];
+            want = std.mem.eql(u8, section, "common") or std.mem.eql(u8, section, @tagName(format));
             in_any = true;
             continue;
         }

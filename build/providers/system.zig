@@ -225,10 +225,6 @@ pub fn familyOf(target: std.Build.ResolvedTarget) Family {
     };
 }
 
-pub fn familyName(family: Family) []const u8 {
-    return @tagName(family);
-}
-
 pub fn familyReason(family: Family) ?[]const u8 {
     return switch (family) {
         .apple, .linux_gnu => null,

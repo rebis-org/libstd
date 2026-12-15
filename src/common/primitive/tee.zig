@@ -125,20 +125,3 @@ pub fn CountingTee(comptime kinds: Kinds) type {
 }
 
 pub const Tee = CountingTee(.{ .crc32 = true, .crc64 = true });
-
-const FailingSink = struct {
-    writer: std.Io.Writer,
-
-    fn drain(writer: *std.Io.Writer, chunks: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        _ = writer;
-        _ = chunks;
-        _ = splat;
-        return error.WriteFailed;
-    }
-
-    const vtable = std.Io.Writer.VTable{
-        .drain = drain,
-        .flush = std.Io.Writer.noopFlush,
-        .rebase = std.Io.Writer.failingRebase,
-    };
-};

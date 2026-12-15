@@ -8,26 +8,12 @@ const notice = @import("platform/notice.zig");
 const providers = @import("providers.zig");
 const warnings = @import("warnings.zig");
 
-pub const Kind = enum { abi, render, package, native, recursive };
-
-pub const Unit = common.KindedUnit(Kind);
-
-pub const units = [_]Unit{
-    .{ .name = "abi", .kind = .abi },
-    .{ .name = "render", .kind = .render },
-    .{ .name = "package", .kind = .package },
-    .{ .name = "native", .kind = .native },
-    .{ .name = "recursive", .kind = .recursive },
-};
-
 pub fn expand(b: *std.Build, ctx: *common.Settings) void {
-    inline for (units) |unit| switch (unit.kind) {
-        .abi => addAbi(b, ctx),
-        .render => addRender(b, ctx),
-        .package => addPackage(b, ctx),
-        .native => addNative(b, ctx),
-        .recursive => addRecursive(b, ctx),
-    };
+    addAbi(b, ctx);
+    addRender(b, ctx);
+    addPackage(b, ctx);
+    addNative(b, ctx);
+    addRecursive(b, ctx);
 }
 
 fn addHeaderProbe(
@@ -163,8 +149,6 @@ fn addPackage(b: *std.Build, ctx: *common.Settings) void {
     b.step("package", "Check the distribution archives").dependOn(&package_run.step);
 }
 
-const native_providers = [_][]const u8{ "onprem", "offprem", "mergeable", "vendor", "system" };
-
 fn hostFormId(b: *std.Build) ?[]const u8 {
     return switch (builtin.os.tag) {
         .macos => b.fmt("macos.{s}", .{@tagName(builtin.cpu.arch)}),
@@ -235,21 +219,13 @@ fn addNative(b: *std.Build, ctx: *common.Settings) void {
     run.addArg("--jni-template");
     run.addFileArg(b.path("build/templates/android/jni/stdk.c"));
 
-    for (native_providers) |provider| {
-        run.addArg("--c-row");
-        run.addArg(provider);
-        run.addArg(host_form orelse "-");
-        const archive = if (host_form) |id| findArtifact(ctx, provider, id) else null;
-        if (archive) |path| {
-            run.addFileArg(path);
-        } else {
-            run.addArg("-");
-        }
+    for (manifest.providers) |provider| {
+        addRowArgs(run, ctx, "--c-row", provider, host_form);
     }
     addRowArgs(run, ctx, "--swift-row", "vendor", darwinFormId(b));
     const jni_form = host_form;
     var jni_provider: ?[]const u8 = null;
-    if (jni_form) |id| for (native_providers) |provider| {
+    if (jni_form) |id| for (manifest.providers) |provider| {
         if (findArtifact(ctx, provider, id) != null) {
             jni_provider = provider;
             break;

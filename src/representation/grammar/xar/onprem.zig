@@ -415,13 +415,6 @@ pub fn declaredRange(archive: []const u8, name: []const u8, scratch: []u8) Excep
     return reader.absolute(found.info);
 }
 
-fn archiveWithToc(xml: []const u8, heap: []const u8, out: []u8) Exception!usize {
-    var sink = binary.WriteCursor{ .buffer = out };
-    try envelope.writeToc(&sink, xml);
-    try sink.write(heap);
-    return sink.pos;
-}
-
 fn skipWithoutLeaf() error{SkipZigTest}!void {
     if (comptime (@import("options").leaf_impl == .system or @import("options").leaf_system)) {
         return error.SkipZigTest;

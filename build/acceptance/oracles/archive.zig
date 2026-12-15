@@ -523,32 +523,19 @@ const wimlib_path = "zig-out/benchmark/bin/wimlib-imagex";
 fn runWimForeignCodec(r: *Runner, comptime tag: []const u8, comptime codec: []const u8) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.wim);
-    const bin = wimlib_path;
-    try requireTool(bin);
-    const oracle_io = harness.oracle_io;
+    try requireTool(wimlib_path);
     const dir_path = try r.gpa.print("zig-out/oracles/wim-src-{s}-{d}", .{ tag, r.corpus_index });
     defer r.gpa.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(oracle_io, dir_path);
-    const file1 = try r.gpa.print("{s}/m1.txt", .{dir_path});
-    defer r.gpa.free(file1);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file1, .data = &arc_state.data1 });
-    const file2 = try r.gpa.print("{s}/m2.txt", .{dir_path});
-    defer r.gpa.free(file2);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file2, .data = &arc_state.data2 });
     const wim_path = try r.gpa.print("zig-out/oracles/wim-{s}-{d}.wim", .{ codec, r.corpus_index });
     defer r.gpa.free(wim_path);
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ bin, "capture", dir_path, wim_path, "--compress=" ++ codec } });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
-    const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, wim_path, r.gpa, .limited(8 << 20));
+    const foreign = try captureImage(r, dir_path, wim_path, &.{ wimlib_path, "capture", dir_path, wim_path, "--compress=" ++ codec });
     defer r.gpa.free(foreign);
     const read_expected = [_]lib.ExpectedEntry{
         .{ .name = "m1.txt", .data = &arc_state.data1 },
         .{ .name = "m2.txt", .data = &arc_state.data2 },
     };
     try arcReadForeign(r, foreign, &read_expected);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, dir_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, wim_path) catch {};
+    cleanupCapture(dir_path, wim_path);
 }
 
 fn runWimForeignLzx(r: *Runner) anyerror!void {
@@ -566,32 +553,19 @@ fn runWimForeignXpress(r: *Runner) anyerror!void {
 fn runWimForeign(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.wim);
-    const bin = wimlib_path;
-    try requireTool(bin);
-    const oracle_io = harness.oracle_io;
+    try requireTool(wimlib_path);
     const dir_path = try r.gpa.print("zig-out/oracles/wim-src-{d}", .{r.corpus_index});
     defer r.gpa.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(oracle_io, dir_path);
-    const file1 = try r.gpa.print("{s}/m1.txt", .{dir_path});
-    defer r.gpa.free(file1);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file1, .data = &arc_state.data1 });
-    const file2 = try r.gpa.print("{s}/m2.txt", .{dir_path});
-    defer r.gpa.free(file2);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file2, .data = &arc_state.data2 });
     const wim_path = try r.gpa.print("zig-out/oracles/wim-foreign-{d}.wim", .{r.corpus_index});
     defer r.gpa.free(wim_path);
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ bin, "capture", dir_path, wim_path, "--compress=none" } });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
-    const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, wim_path, r.gpa, .limited(8 << 20));
+    const foreign = try captureImage(r, dir_path, wim_path, &.{ wimlib_path, "capture", dir_path, wim_path, "--compress=none" });
     defer r.gpa.free(foreign);
     const read_expected = [_]lib.ExpectedEntry{
         .{ .name = "m1.txt", .data = &arc_state.data1 },
         .{ .name = "m2.txt", .data = &arc_state.data2 },
     };
     try arcReadForeign(r, foreign, &read_expected);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, dir_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, wim_path) catch {};
+    cleanupCapture(dir_path, wim_path);
 }
 
 const squashfs_bin_dir = "zig-out/benchmark/bin";
@@ -616,24 +590,12 @@ fn runIsoTree(r: *Runner) anyerror!void {
     try arcReadOrdinal(r, 1, &arc_state.data2);
     const bin = "/usr/bin/bsdtar";
     try requireTool(bin);
-    const oracle_io = harness.oracle_io;
     const image_path = try r.gpa.print("zig-out/oracles/iso-tree-{d}.iso", .{r.corpus_index});
     defer r.gpa.free(image_path);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = image_path, .data = arc_state.archive[0..arc_state.archive_size] });
     const out_path = try r.gpa.print("zig-out/oracles/iso-tree-out-{d}", .{r.corpus_index});
     defer r.gpa.free(out_path);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    try std.Io.Dir.cwd().createDirPath(oracle_io, out_path);
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ bin, "-xf", image_path, "-C", out_path } });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolExtractFailed;
-    const got_path2 = try r.gpa.print("{s}/sub/m2.txt", .{out_path});
-    defer r.gpa.free(got_path2);
-    const got2 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path2, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got2);
-    if (!std.mem.eql(u8, got2, &arc_state.data2)) return error.IsoExtractMismatch;
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    const checks = [_]ExpectedFile{.{ .suffix = "sub/m2.txt", .data = &arc_state.data2 }};
+    try extractAndCheck(r, image_path, out_path, &.{ bin, "-xf", image_path, "-C", out_path }, &checks, .clean_create, error.IsoExtractMismatch);
 }
 
 fn runApfs(r: *Runner) anyerror!void {
@@ -650,28 +612,15 @@ fn runApfs(r: *Runner) anyerror!void {
     const image_path = try r.gpa.print("zig-out/oracles/apfs-ours-{d}.img", .{r.corpus_index});
     defer r.gpa.free(image_path);
     std.Io.Dir.cwd().createDirPath(oracle_io, "zig-out/oracles") catch {};
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = image_path, .data = arc_state.archive[0..arc_state.archive_size] });
     const out_path = try r.gpa.print("zig-out/oracles/apfs-out-{d}", .{r.corpus_index});
     defer r.gpa.free(out_path);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    try std.Io.Dir.cwd().createDirPath(oracle_io, out_path);
     const out_arg = try r.gpa.print("-o{s}", .{out_path});
     defer r.gpa.free(out_arg);
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ bin, "x", "-y", out_arg, image_path } });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolExtractFailed;
-    const got_path1 = try r.gpa.print("{s}/m1.txt", .{out_path});
-    defer r.gpa.free(got_path1);
-    const got1 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path1, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got1);
-    const got_path2 = try r.gpa.print("{s}/m2.txt", .{out_path});
-    defer r.gpa.free(got_path2);
-    const got2 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path2, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got2);
-    if (!std.mem.eql(u8, got1, &arc_state.data1)) return error.ApfsExtractMismatch;
-    if (!std.mem.eql(u8, got2, &arc_state.data2)) return error.ApfsExtractMismatch;
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    const checks = [_]ExpectedFile{
+        .{ .suffix = "m1.txt", .data = &arc_state.data1 },
+        .{ .suffix = "m2.txt", .data = &arc_state.data2 },
+    };
+    try extractAndCheck(r, image_path, out_path, &.{ bin, "x", "-y", out_arg, image_path }, &checks, .clean_create, error.ApfsExtractMismatch);
 }
 
 const age_identity = "AGE-SECRET-KEY-1EGTZVFFV20835NWYV6270LXYVK2VKNX2MMDKWYKLMGR48UAWX40Q2P2LM0";
@@ -883,28 +832,17 @@ pub fn runDwarfs(r: *Runner) anyerror!void {
     defer r.gpa.free(image_path);
     try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = image_path, .data = arc_state.archive[0..arc_state.archive_size] });
     var child = try std.process.spawn(oracle_io, .{ .argv = &.{ ck, image_path } });
-    var term = try child.wait(oracle_io);
+    const term = try child.wait(oracle_io);
     if (term != .exited or term.exited != 0) return error.ReferenceToolCheckFailed;
     const ex = squashfs_bin_dir ++ "/dwarfsextract";
     try requireTool(ex);
     const out_path = try r.gpa.print("zig-out/oracles/dwarfs-out-{d}", .{r.corpus_index});
     defer r.gpa.free(out_path);
-    try std.Io.Dir.cwd().createDirPath(oracle_io, out_path);
-    child = try std.process.spawn(oracle_io, .{ .argv = &.{ ex, "-i", image_path, "-o", out_path } });
-    term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolExtractFailed;
-    const got_path1 = try r.gpa.print("{s}/m1.txt", .{out_path});
-    defer r.gpa.free(got_path1);
-    const got1 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path1, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got1);
-    if (!std.mem.eql(u8, got1, &arc_state.data1)) return error.DwarfsExtractMismatch;
-    const got_path2 = try r.gpa.print("{s}/m2.txt", .{out_path});
-    defer r.gpa.free(got_path2);
-    const got2 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path2, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got2);
-    if (!std.mem.eql(u8, got2, &arc_state.data2)) return error.DwarfsExtractMismatch;
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    const checks = [_]ExpectedFile{
+        .{ .suffix = "m1.txt", .data = &arc_state.data1 },
+        .{ .suffix = "m2.txt", .data = &arc_state.data2 },
+    };
+    try extractAndCheck(r, image_path, out_path, &.{ ex, "-i", image_path, "-o", out_path }, &checks, .create, error.DwarfsExtractMismatch);
 }
 
 fn runDwarfsTree(r: *Runner) anyerror!void {
@@ -932,24 +870,14 @@ fn runDwarfsTree(r: *Runner) anyerror!void {
     defer r.gpa.free(image_path);
     try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = image_path, .data = arc_state.archive[0..arc_state.archive_size] });
     var child = try std.process.spawn(oracle_io, .{ .argv = &.{ ck, image_path } });
-    var term = try child.wait(oracle_io);
+    const term = try child.wait(oracle_io);
     if (term != .exited or term.exited != 0) return error.ReferenceToolCheckFailed;
     const ex = squashfs_bin_dir ++ "/dwarfsextract";
     try requireTool(ex);
     const out_path = try r.gpa.print("zig-out/oracles/dwarfs-tree-out-{d}", .{r.corpus_index});
     defer r.gpa.free(out_path);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    try std.Io.Dir.cwd().createDirPath(oracle_io, out_path);
-    child = try std.process.spawn(oracle_io, .{ .argv = &.{ ex, "-i", image_path, "-o", out_path } });
-    term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolExtractFailed;
-    const got_path2 = try r.gpa.print("{s}/sub/m2.txt", .{out_path});
-    defer r.gpa.free(got_path2);
-    const got2 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path2, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got2);
-    if (!std.mem.eql(u8, got2, &arc_state.data2)) return error.DwarfsExtractMismatch;
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    const checks = [_]ExpectedFile{.{ .suffix = "sub/m2.txt", .data = &arc_state.data2 }};
+    try extractAndCheck(r, image_path, out_path, &.{ ex, "-i", image_path, "-o", out_path }, &checks, .clean_create, error.DwarfsExtractMismatch);
 }
 
 fn runDwarfsForeign(r: *Runner) anyerror!void {
@@ -965,63 +893,39 @@ fn runDwarfsForeignWith(r: *Runner, comptime lz4: bool) anyerror!void {
     setupArchive(r, harness.ids.dwarfs);
     const bin = squashfs_bin_dir ++ "/mkdwarfs";
     try requireTool(bin);
-    const oracle_io = harness.oracle_io;
     const dir_path = try r.gpa.print("zig-out/oracles/dwarfs-src-{d}", .{r.corpus_index});
     defer r.gpa.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(oracle_io, dir_path);
-    const file1 = try r.gpa.print("{s}/m1.txt", .{dir_path});
-    defer r.gpa.free(file1);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file1, .data = &arc_state.data1 });
-    const file2 = try r.gpa.print("{s}/m2.txt", .{dir_path});
-    defer r.gpa.free(file2);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file2, .data = &arc_state.data2 });
     const image_path = try r.gpa.print("zig-out/oracles/dwarfs-foreign-{d}.dwarfs", .{r.corpus_index});
     defer r.gpa.free(image_path);
     const argv: []const []const u8 = if (lz4)
         &.{ bin, "-i", dir_path, "-o", image_path, "--force", "--no-progress", "-C", "lz4", "--schema-compression", "lz4", "--metadata-compression", "lz4" }
     else
         &.{ bin, "-i", dir_path, "-o", image_path, "--force", "--no-progress" };
-    var child = try std.process.spawn(oracle_io, .{ .argv = argv });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
-    const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, image_path, r.gpa, .limited(8 << 20));
+    const foreign = try captureImage(r, dir_path, image_path, argv);
     defer r.gpa.free(foreign);
     const read_expected = [_]lib.ExpectedEntry{
         .{ .name = "m1.txt", .data = &arc_state.data1 },
         .{ .name = "m2.txt", .data = &arc_state.data2 },
     };
     try arcReadForeign(r, foreign, &read_expected);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, dir_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    cleanupCapture(dir_path, image_path);
 }
 
 fn runIsoForeign(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.iso);
-    const oracle_io = harness.oracle_io;
     const dir_path = try r.gpa.print("zig-out/oracles/iso-src-{d}", .{r.corpus_index});
     defer r.gpa.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(oracle_io, dir_path);
-    const file1 = try r.gpa.print("{s}/m1.txt", .{dir_path});
-    defer r.gpa.free(file1);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file1, .data = &arc_state.data1 });
-    const file2 = try r.gpa.print("{s}/m2.txt", .{dir_path});
-    defer r.gpa.free(file2);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file2, .data = &arc_state.data2 });
     const image_path = try r.gpa.print("zig-out/oracles/iso-foreign-{d}.iso", .{r.corpus_index});
     defer r.gpa.free(image_path);
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ "hdiutil", "makehybrid", "-iso", "-o", image_path, dir_path } });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
-    const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, image_path, r.gpa, .limited(8 << 20));
+    const foreign = try captureImage(r, dir_path, image_path, &.{ "hdiutil", "makehybrid", "-iso", "-o", image_path, dir_path });
     defer r.gpa.free(foreign);
     const read_expected = [_]lib.ExpectedEntry{
         .{ .name = "m1.txt", .data = &arc_state.data1 },
         .{ .name = "m2.txt", .data = &arc_state.data2 },
     };
     try arcReadForeign(r, foreign, &read_expected);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, dir_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    cleanupCapture(dir_path, image_path);
 }
 
 fn runSquashfsTree(r: *Runner) anyerror!void {
@@ -1044,23 +948,12 @@ fn runSquashfsTree(r: *Runner) anyerror!void {
     try arcReadOrdinal(r, 1, &arc_state.data2);
     const bin = squashfs_bin_dir ++ "/unsquashfs";
     try requireTool(bin);
-    const oracle_io = harness.oracle_io;
     const image_path = try r.gpa.print("zig-out/oracles/squashfs-tree-{d}.sqfs", .{r.corpus_index});
     defer r.gpa.free(image_path);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = image_path, .data = arc_state.archive[0..arc_state.archive_size] });
     const out_path = try r.gpa.print("zig-out/oracles/squashfs-tree-out-{d}", .{r.corpus_index});
     defer r.gpa.free(out_path);
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ bin, "-d", out_path, image_path } });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolExtractFailed;
-    const got_path2 = try r.gpa.print("{s}/sub/m2.txt", .{out_path});
-    defer r.gpa.free(got_path2);
-    const got2 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path2, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got2);
-    if (!std.mem.eql(u8, got2, &arc_state.data2)) return error.SquashfsExtractMismatch;
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    const checks = [_]ExpectedFile{.{ .suffix = "sub/m2.txt", .data = &arc_state.data2 }};
+    try extractAndCheck(r, image_path, out_path, &.{ bin, "-d", out_path, image_path }, &checks, .clean, error.SquashfsExtractMismatch);
 }
 
 pub fn runSquashfs(r: *Runner) anyerror!void {
@@ -1068,27 +961,15 @@ pub fn runSquashfs(r: *Runner) anyerror!void {
     try runArchive(r, harness.ids.squashfs);
     const bin = squashfs_bin_dir ++ "/unsquashfs";
     try requireTool(bin);
-    const oracle_io = harness.oracle_io;
     const image_path = try r.gpa.print("zig-out/oracles/squashfs-ours-{d}.sqfs", .{r.corpus_index});
     defer r.gpa.free(image_path);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = image_path, .data = arc_state.archive[0..arc_state.archive_size] });
     const out_path = try r.gpa.print("zig-out/oracles/squashfs-out-{d}", .{r.corpus_index});
     defer r.gpa.free(out_path);
-    var child = try std.process.spawn(oracle_io, .{ .argv = &.{ bin, "-d", out_path, image_path } });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolExtractFailed;
-    const got_path1 = try r.gpa.print("{s}/m1.txt", .{out_path});
-    defer r.gpa.free(got_path1);
-    const got1 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path1, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got1);
-    if (!std.mem.eql(u8, got1, &arc_state.data1)) return error.SquashfsExtractMismatch;
-    const got_path2 = try r.gpa.print("{s}/m2.txt", .{out_path});
-    defer r.gpa.free(got_path2);
-    const got2 = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path2, r.gpa, .limited(1 << 20));
-    defer r.gpa.free(got2);
-    if (!std.mem.eql(u8, got2, &arc_state.data2)) return error.SquashfsExtractMismatch;
-    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+    const checks = [_]ExpectedFile{
+        .{ .suffix = "m1.txt", .data = &arc_state.data1 },
+        .{ .suffix = "m2.txt", .data = &arc_state.data2 },
+    };
+    try extractAndCheck(r, image_path, out_path, &.{ bin, "-d", out_path, image_path }, &checks, .none, error.SquashfsExtractMismatch);
 }
 
 fn runSquashfsForeignComp(comptime compressor: []const u8, comptime extra_args: []const []const u8) fn (*Runner) anyerror!void {
@@ -1111,16 +992,8 @@ fn runSquashfsForeignWith(r: *Runner, compressor: []const u8, extra_args: []cons
     setupArchive(r, harness.ids.squashfs);
     const bin = squashfs_bin_dir ++ "/mksquashfs";
     try requireTool(bin);
-    const oracle_io = harness.oracle_io;
     const dir_path = try r.gpa.print("zig-out/oracles/squashfs-src-{d}", .{r.corpus_index});
     defer r.gpa.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(oracle_io, dir_path);
-    const file1 = try r.gpa.print("{s}/m1.txt", .{dir_path});
-    defer r.gpa.free(file1);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file1, .data = &arc_state.data1 });
-    const file2 = try r.gpa.print("{s}/m2.txt", .{dir_path});
-    defer r.gpa.free(file2);
-    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file2, .data = &arc_state.data2 });
     const image_path = try r.gpa.print("zig-out/oracles/squashfs-foreign-{d}.sqfs", .{r.corpus_index});
     defer r.gpa.free(image_path);
     var argv: std.ArrayList([]const u8) = .empty;
@@ -1132,10 +1005,7 @@ fn runSquashfsForeignWith(r: *Runner, compressor: []const u8, extra_args: []cons
     try argv.append(r.gpa, "-comp");
     try argv.append(r.gpa, compressor);
     for (extra_args) |arg| try argv.append(r.gpa, arg);
-    var child = try std.process.spawn(oracle_io, .{ .argv = argv.items });
-    const term = try child.wait(oracle_io);
-    if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
-    const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, image_path, r.gpa, .limited(8 << 20));
+    const foreign = try captureImage(r, dir_path, image_path, argv.items);
     defer r.gpa.free(foreign);
     if (harness.grammar_vendor_only and std.mem.eql(u8, compressor, "lzma")) {
         var poisoned: [64]u8 = undefined;
@@ -1144,8 +1014,7 @@ fn runSquashfsForeignWith(r: *Runner, compressor: []const u8, extra_args: []cons
             harness.sourceSpan(foreign),
             harness.sinkSpan(&poisoned),
         }, .{ .ctx = true }, abi.Status.unsupported, &poisoned);
-        _ = std.Io.Dir.cwd().deleteTree(oracle_io, dir_path) catch {};
-        _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
+        cleanupCapture(dir_path, image_path);
         return;
     }
     if (harness.grammar_vendor_only) {
@@ -1183,46 +1052,78 @@ fn runSquashfsForeignWith(r: *Runner, compressor: []const u8, extra_args: []cons
         .{ .name = "m2.txt", .data = &arc_state.data2 },
     };
     try arcReadForeign(r, foreign, &read_expected);
+    cleanupCapture(dir_path, image_path);
+}
+
+fn runLibarchiveForeign(comptime format: lib.ArchiveFormat, comptime profile: enum { xar, cpio }) fn (*Runner) anyerror!void {
+    return struct {
+        fn run(r: *Runner) anyerror!void {
+            if (isOffpremUnsupported()) return;
+            setupArchive(r, switch (profile) {
+                .xar => harness.ids.xar,
+                .cpio => harness.ids.cpio,
+            });
+            const expected = [_]lib.WriteEntry{
+                .{ .name = "m1.txt", .data = &arc_state.data1, .filetype = 0o100000 },
+                .{ .name = "m2.txt", .data = &arc_state.data2, .filetype = 0o100000 },
+            };
+            const foreign = lib.archiveWrite(format, &expected) orelse return error.ReferenceToolUnavailable;
+            const read_expected = [_]lib.ExpectedEntry{
+                .{ .name = "m1.txt", .data = &arc_state.data1 },
+                .{ .name = "m2.txt", .data = &arc_state.data2 },
+            };
+            try arcReadForeign(r, foreign, &read_expected);
+        }
+    }.run;
+}
+
+fn captureImage(r: *Runner, dir_path: []const u8, image_path: []const u8, argv: []const []const u8) ![]const u8 {
+    const oracle_io = harness.oracle_io;
+    try std.Io.Dir.cwd().createDirPath(oracle_io, dir_path);
+    const file1 = try r.gpa.print("{s}/m1.txt", .{dir_path});
+    defer r.gpa.free(file1);
+    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file1, .data = &arc_state.data1 });
+    const file2 = try r.gpa.print("{s}/m2.txt", .{dir_path});
+    defer r.gpa.free(file2);
+    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = file2, .data = &arc_state.data2 });
+    var child = try std.process.spawn(oracle_io, .{ .argv = argv });
+    const term = try child.wait(oracle_io);
+    if (term != .exited or term.exited != 0) return error.ReferenceToolCaptureFailed;
+    return std.Io.Dir.cwd().readFileAlloc(oracle_io, image_path, r.gpa, .limited(8 << 20));
+}
+
+fn cleanupCapture(dir_path: []const u8, image_path: []const u8) void {
+    const oracle_io = harness.oracle_io;
     _ = std.Io.Dir.cwd().deleteTree(oracle_io, dir_path) catch {};
     _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
 }
 
-fn runXarForeign(comptime format: lib.ArchiveFormat) fn (*Runner) anyerror!void {
-    return struct {
-        fn run(r: *Runner) anyerror!void {
-            if (isOffpremUnsupported()) return;
-            setupArchive(r, harness.ids.xar);
-            const expected = [_]lib.WriteEntry{
-                .{ .name = "m1.txt", .data = &arc_state.data1, .filetype = 0o100000 },
-                .{ .name = "m2.txt", .data = &arc_state.data2, .filetype = 0o100000 },
-            };
-            const foreign = lib.archiveWrite(format, &expected) orelse return error.ReferenceToolUnavailable;
-            const read_expected = [_]lib.ExpectedEntry{
-                .{ .name = "m1.txt", .data = &arc_state.data1 },
-                .{ .name = "m2.txt", .data = &arc_state.data2 },
-            };
-            try arcReadForeign(r, foreign, &read_expected);
-        }
-    }.run;
-}
+const ExpectedFile = struct { suffix: []const u8, data: []const u8 };
 
-fn runCpioForeign(comptime format: lib.ArchiveFormat) fn (*Runner) anyerror!void {
-    return struct {
-        fn run(r: *Runner) anyerror!void {
-            if (isOffpremUnsupported()) return;
-            setupArchive(r, harness.ids.cpio);
-            const expected = [_]lib.WriteEntry{
-                .{ .name = "m1.txt", .data = &arc_state.data1, .filetype = 0o100000 },
-                .{ .name = "m2.txt", .data = &arc_state.data2, .filetype = 0o100000 },
-            };
-            const foreign = lib.archiveWrite(format, &expected) orelse return error.ReferenceToolUnavailable;
-            const read_expected = [_]lib.ExpectedEntry{
-                .{ .name = "m1.txt", .data = &arc_state.data1 },
-                .{ .name = "m2.txt", .data = &arc_state.data2 },
-            };
-            try arcReadForeign(r, foreign, &read_expected);
-        }
-    }.run;
+fn extractAndCheck(r: *Runner, image_path: []const u8, out_path: []const u8, argv: []const []const u8, checks: []const ExpectedFile, prepare: enum { none, clean, create, clean_create }, mismatch: anyerror) !void {
+    const oracle_io = harness.oracle_io;
+    try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = image_path, .data = arc_state.archive[0..arc_state.archive_size] });
+    switch (prepare) {
+        .none => {},
+        .clean => _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {},
+        .create => try std.Io.Dir.cwd().createDirPath(oracle_io, out_path),
+        .clean_create => {
+            _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
+            try std.Io.Dir.cwd().createDirPath(oracle_io, out_path);
+        },
+    }
+    var child = try std.process.spawn(oracle_io, .{ .argv = argv });
+    const term = try child.wait(oracle_io);
+    if (term != .exited or term.exited != 0) return error.ReferenceToolExtractFailed;
+    for (checks) |check| {
+        const got_path = try r.gpa.print("{s}/{s}", .{ out_path, check.suffix });
+        defer r.gpa.free(got_path);
+        const got = try std.Io.Dir.cwd().readFileAlloc(oracle_io, got_path, r.gpa, .limited(1 << 20));
+        defer r.gpa.free(got);
+        if (!std.mem.eql(u8, got, check.data)) return mismatch;
+    }
+    _ = std.Io.Dir.cwd().deleteTree(oracle_io, out_path) catch {};
+    _ = std.Io.Dir.cwd().deleteFile(oracle_io, image_path) catch {};
 }
 
 fn arcReadForeign(r: *Runner, archive: []const u8, entries: []const lib.ExpectedEntry) !void {
@@ -2015,12 +1916,12 @@ pub const scenarios = harness.scenarios("archive", &.{
     .{ .label = "archive rar write encrypted", .run = runRarWriteEncrypted, .workspace_size = 48 * 1024 * 1024, .output_size = 1024, .encoded_size = 16384 },
     .{ .label = "archive tar", .run = runTar, .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
     .{ .label = "archive cpio", .run = runCpio, .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
-    .{ .label = "archive cpio foreign newc", .run = runCpioForeign(.cpio_newc), .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
-    .{ .label = "archive cpio foreign odc", .run = runCpioForeign(.cpio_odc), .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
+    .{ .label = "archive cpio foreign newc", .run = runLibarchiveForeign(.cpio_newc, .cpio), .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
+    .{ .label = "archive cpio foreign odc", .run = runLibarchiveForeign(.cpio_odc, .cpio), .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
     .{ .label = "archive inspect metadata", .run = runInspectMetadata, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
     .{ .label = "archive tar volume set", .run = runTarVolumeSet, .workspace_size = 65536, .output_size = 512, .encoded_size = 8192 },
     .{ .label = "archive xar", .run = runXar, .workspace_size = 3 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
-    .{ .label = "archive xar foreign", .run = runXarForeign(.xar), .workspace_size = 3 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
+    .{ .label = "archive xar foreign", .run = runLibarchiveForeign(.xar, .xar), .workspace_size = 3 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
     .{ .label = "archive xip", .run = runXip, .workspace_size = 48 * 1024 * 1024, .output_size = 512, .encoded_size = 4 * 1024 * 1024 },
     .{ .label = "archive xip manifest", .run = runXipManifest, .workspace_size = 48 * 1024 * 1024, .output_size = 512, .encoded_size = 4 * 1024 * 1024 },
     .{ .label = "archive wim", .run = runWim, .workspace_size = 128 * 1024, .output_size = 512, .encoded_size = 4096 },

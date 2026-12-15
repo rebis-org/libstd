@@ -66,8 +66,6 @@ const Tree = struct {
     lengths_table: ?*table.Table = null,
 };
 
-const maps_size = 64 * 256 + 4 * 256;
-
 const CmapPhase = enum { idle, rle_selector, rle_bits, tree, body, imtf, done };
 
 const Cmap = struct {

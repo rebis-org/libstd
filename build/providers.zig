@@ -155,11 +155,7 @@ pub const Provider = struct {
             return;
         }
         for (self.closure.include_roots) |root| {
-            if (root.len == 0) {
-                module.addIncludePath(self.staged);
-            } else {
-                module.addIncludePath(self.staged.path(b, root));
-            }
+            module.addIncludePath(stagedRoot(b, self.staged, root));
         }
         for (self.dependency_includes) |path| module.addIncludePath(path);
         if (self.closure.configure) |configure| module.addIncludePath(self.generated.?.path(b, configure.include));
@@ -168,6 +164,10 @@ pub const Provider = struct {
 };
 
 const prefix_name = "stdk_vendor_";
+
+fn stagedRoot(b: *std.Build, staged: std.Build.LazyPath, root: []const u8) std.Build.LazyPath {
+    return if (root.len == 0) staged else staged.path(b, root);
+}
 
 pub fn headerStem(library: Library) []const u8 {
     return schema.identity(library).header_stem;
@@ -538,7 +538,7 @@ pub fn create(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget,
 fn headerLazyPathIncludePaths(b: *std.Build, closure: Closure, staged: std.Build.LazyPath, dependencies: []const std.Build.LazyPath) []const std.Build.LazyPath {
     var paths: std.ArrayList(std.Build.LazyPath) = .empty;
     for (closure.include_roots) |root| {
-        const path = if (root.len == 0) staged else staged.path(b, root);
+        const path = stagedRoot(b, staged, root);
         paths.append(b.allocator, path) catch @panic("provider include paths are out of memory.");
     }
     paths.appendSlice(b.allocator, dependencies) catch @panic("provider include paths are out of memory.");
@@ -602,7 +602,7 @@ fn dependencyIncludes(b: *std.Build, closure: Closure, target: std.Build.Resolve
         const dependency_spec = catalog.of(library);
         const provider = create(b, dependency_spec, target, optimize, sanitize);
         for (dependency_spec.include_roots) |root| {
-            const path = if (root.len == 0) provider.staged else provider.staged.path(b, root);
+            const path = stagedRoot(b, provider.staged, root);
             paths.append(b.allocator, path) catch @panic("provider include paths are out of memory.");
         }
     }
@@ -613,14 +613,11 @@ fn headerLazyPath(b: *std.Build, header_dir: std.Build.LazyPath, library: Librar
     return header_dir.path(b, b.fmt("{s}/{s}.h", .{ headerStem(library), suffix }));
 }
 
-var stage_tool: ?*std.Build.Step.Compile = null;
-var prefix_tool: ?*std.Build.Step.Compile = null;
 var audit_tool: ?*std.Build.Step.Compile = null;
-var gen_tool: ?*std.Build.Step.Compile = null;
-var prebuilt_tool: ?*std.Build.Step.Compile = null;
 var header_registry: ?std.StringHashMap(std.Build.LazyPath) = null;
 var staged_registry: ?std.StringHashMap(std.Build.LazyPath) = null;
 var generated_registry: ?std.StringHashMap(std.Build.LazyPath) = null;
+var host_tools: ?std.StringHashMap(*std.Build.Step.Compile) = null;
 
 fn hostTool(b: *std.Build, name: []const u8, root: []const u8) *std.Build.Step.Compile {
     return b.addExecutable(.{
@@ -633,31 +630,32 @@ fn hostTool(b: *std.Build, name: []const u8, root: []const u8) *std.Build.Step.C
     });
 }
 
+fn cachedHostTool(b: *std.Build, name: []const u8, root: []const u8) *std.Build.Step.Compile {
+    if (host_tools == null) host_tools = std.StringHashMap(*std.Build.Step.Compile).init(b.allocator);
+    if (host_tools.?.get(name)) |tool| return tool;
+    const tool = hostTool(b, name, root);
+    host_tools.?.put(name, tool) catch @panic("the host tool registry is out of memory.");
+    return tool;
+}
+
 pub fn stageTool(b: *std.Build) *std.Build.Step.Compile {
-    if (stage_tool == null) stage_tool = hostTool(b, "providers_stage", "build/providers/stage.zig");
-    return stage_tool.?;
+    return cachedHostTool(b, "providers_stage", "build/providers/stage.zig");
 }
 
 pub fn prefixTool(b: *std.Build) *std.Build.Step.Compile {
-    if (prefix_tool == null) prefix_tool = hostTool(b, "providers_prefix", "build/providers/prefix.zig");
-    return prefix_tool.?;
+    return cachedHostTool(b, "providers_prefix", "build/providers/prefix.zig");
 }
 
 pub fn genTool(b: *std.Build) *std.Build.Step.Compile {
-    if (gen_tool == null) gen_tool = hostTool(b, "providers_gen", "build/providers/gen.zig");
-    return gen_tool.?;
+    return cachedHostTool(b, "providers_gen", "build/providers/gen.zig");
 }
 
 fn prebuiltTool(b: *std.Build) *std.Build.Step.Compile {
-    if (prebuilt_tool == null) prebuilt_tool = hostTool(b, "providers_openssl_prebuilt", "build/providers/prebuilt.zig");
-    return prebuilt_tool.?;
+    return cachedHostTool(b, "providers_openssl_prebuilt", "build/providers/prebuilt.zig");
 }
 
-var schema_tool: ?*std.Build.Step.Compile = null;
-
 pub fn schemaTool(b: *std.Build) *std.Build.Step.Compile {
-    if (schema_tool == null) schema_tool = hostTool(b, "providers_schema", "build/providers/schema.zig");
-    return schema_tool.?;
+    return cachedHostTool(b, "providers_schema", "build/providers/schema.zig");
 }
 
 fn foreignName(library: Library) []const u8 {
@@ -760,7 +758,7 @@ pub fn foreign(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
                 } else {
                     for (closure.include_roots) |root| {
                         run.addArg("--include");
-                        const path = if (root.len == 0) provider.staged else provider.staged.path(b, root);
+                        const path = stagedRoot(b, provider.staged, root);
                         run.addDirectoryArg2(path, .{ .make_absolute = true });
                     }
                     if (closure.configure) |configure| {
@@ -1351,7 +1349,7 @@ fn addSpecLibraryAudit(b: *std.Build, step: *std.Build.Step, host: std.Build.Res
     common.putLayerOptions(options, .onprem, .vendor, .vendor, false);
     common.putSystemLayers(options, .{}, false, false, false);
     const options_module = options.createModule();
-    const host_libraries = common.addHostLibrariesWithOptions(b, host, ctx.optimize, false, options_module, ctx.sanitize_c, demand);
+    const host_libraries = common.addHostLibrariesFull(b, host, ctx.optimize, false, options_module, ctx.sanitize_c, demand, null);
     const contains = b.addRunArtifact(auditTool(b));
     contains.addArg("contains");
     contains.addFileArg2(host_libraries.static_library.getEmittedBin(), .{});
@@ -1374,7 +1372,7 @@ pub fn expandSystem(b: *std.Build, ctx: *const common.Settings) void {
     const host = b.graph.host;
     const requested = host.result.zigTriple(b.allocator) catch return;
     if (!std.mem.eql(u8, requested, ctx.demand.system_triple)) return;
-    const system_forms = common.addHostLibrariesWithOptions(b, host, ctx.optimize, false, ctx.options, ctx.sanitize_c, ctx.demand);
+    const system_forms = common.addHostLibrariesFull(b, host, ctx.optimize, false, ctx.options, ctx.sanitize_c, ctx.demand, null);
     step.dependOn(&system_forms.static_library.step);
     step.dependOn(&system_forms.dynamic_library.step);
 }

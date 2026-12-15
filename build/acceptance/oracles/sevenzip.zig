@@ -610,46 +610,6 @@ var sz_vendor_archive: [64 * 1024]u8 = undefined;
 var sz_vendor_output: [1024]u8 = undefined;
 var sz_vendor_payload: [512]u8 = undefined;
 
-fn szVendorWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
-    var calls: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.capabilityParam(sz_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(vendor_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    const size = std.math.cast(usize, r.response.byte_length) orelse return error.SzVendorQueryCapacity;
-    if (size == 0 or size > archive.len) return error.SzVendorQueryCapacity;
-    list.count = 0;
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(archive[0..size]));
-    list.push(harness.capabilityParam(sz_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(vendor_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.write, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != size) return error.SzVendorWriteLengthMismatch;
-    return size;
-}
-
-fn szVendorRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
-    var calls: [4]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.archiveOrdinalParam(ordinal));
-    list.push(harness.sourceSpan(archive));
-    list.push(harness.sinkSpan(output));
-    list.push(harness.providerParam(vendor_provider));
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    return std.math.cast(usize, r.response.byte_length) orelse error.SzVendorReadLength;
-}
-
 fn runVendorRoundTrip(r: *Runner) anyerror!void {
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_small);
@@ -662,12 +622,12 @@ fn runVendorRoundTrip(r: *Runner) anyerror!void {
     const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
     var entries = [_]harness.Node{ file, second, directory };
     harness.linkNodes(entries[0..]);
-    const size = try szVendorWrite(r, entries[0], &sz_vendor_archive);
+    const size = try harness.archiveWriteWithProvider(r, vendor_provider, sz_caps, entries[0], &sz_vendor_archive);
     const archive = sz_vendor_archive[0..size];
-    if (try szVendorRead(r, archive, 0, &sz_vendor_output) != 0) return error.SzVendorDirectoryLength;
-    if (try szVendorRead(r, archive, 1, &sz_vendor_output) != sz_small.len) return error.SzVendorFirstLength;
+    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 0, &sz_vendor_output) != 0) return error.SzVendorDirectoryLength;
+    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 1, &sz_vendor_output) != sz_small.len) return error.SzVendorFirstLength;
     if (!std.mem.eql(u8, sz_vendor_output[0..sz_small.len], &sz_small)) return error.SzVendorFirstContent;
-    if (try szVendorRead(r, archive, 2, &sz_vendor_output) != sz_solid_data.len) return error.SzVendorSecondLength;
+    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 2, &sz_vendor_output) != sz_solid_data.len) return error.SzVendorSecondLength;
     if (!std.mem.eql(u8, sz_vendor_output[0..sz_solid_data.len], &sz_solid_data)) return error.SzVendorSecondContent;
 }
 
@@ -676,16 +636,7 @@ fn runVendorUnsupported(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &sz_vendor_payload);
     var nodes: EntryNodes = undefined;
     const entry = entryWithMethod(&nodes, "a.bin", &sz_vendor_payload, 1);
-    var calls: [7]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(&sz_vendor_output));
-    list.push(harness.capabilityParam(sz_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(vendor_provider));
-    list.push(entry);
-    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &sz_vendor_output);
+    try harness.archiveRejectWithProvider(r, vendor_provider, sz_caps, entry, &sz_vendor_output, false);
 }
 
 pub const vendor_scenarios: []const harness.Scenario = if (grammar_vendor_servable) blk: {
@@ -717,46 +668,6 @@ const grammar_system_sevenzip_servable = grammar_system_linked and options.syste
 var sz_system_archive: [64 * 1024]u8 = undefined;
 var sz_system_output: [1024]u8 = undefined;
 
-fn szSystemWrite(r: *Runner, entries: harness.Node, archive: []u8) !usize {
-    var calls: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.capabilityParam(sz_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(system_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    const size = std.math.cast(usize, r.response.byte_length) orelse return error.SzSystemQueryCapacity;
-    if (size == 0 or size > archive.len) return error.SzSystemQueryCapacity;
-    list.count = 0;
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(archive[0..size]));
-    list.push(harness.capabilityParam(sz_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(system_provider));
-    list.push(entries);
-    _ = harness.call(r, harness.ids.write, list.items(), .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != size) return error.SzSystemWriteLengthMismatch;
-    return size;
-}
-
-fn szSystemRead(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) !usize {
-    var calls: [4]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.archiveOrdinalParam(ordinal));
-    list.push(harness.sourceSpan(archive));
-    list.push(harness.sinkSpan(output));
-    list.push(harness.providerParam(system_provider));
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    return std.math.cast(usize, r.response.byte_length) orelse error.SzSystemReadLength;
-}
-
 fn runSystemRoundTrip(r: *Runner) anyerror!void {
     setup7z(r);
     corpus.fillTiled(r.corpus_index, &sz_small);
@@ -769,13 +680,13 @@ fn runSystemRoundTrip(r: *Runner) anyerror!void {
     const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
     var entries = [_]harness.Node{ file, second, directory };
     harness.linkNodes(entries[0..]);
-    const size = try szSystemWrite(r, entries[0], &sz_system_archive);
+    const size = try harness.archiveWriteWithProvider(r, system_provider, sz_caps, entries[0], &sz_system_archive);
     const archive = sz_system_archive[0..size];
-    if (try szSystemRead(r, archive, 0, &sz_system_output) != sz_small.len) return error.SzSystemFirstLength;
+    if (try harness.archiveReadWithProvider(r, system_provider, archive, 0, &sz_system_output) != sz_small.len) return error.SzSystemFirstLength;
     if (!std.mem.eql(u8, sz_system_output[0..sz_small.len], &sz_small)) return error.SzSystemFirstContent;
-    if (try szSystemRead(r, archive, 1, &sz_system_output) != sz_solid_data.len) return error.SzSystemSecondLength;
+    if (try harness.archiveReadWithProvider(r, system_provider, archive, 1, &sz_system_output) != sz_solid_data.len) return error.SzSystemSecondLength;
     if (!std.mem.eql(u8, sz_system_output[0..sz_solid_data.len], &sz_solid_data)) return error.SzSystemSecondContent;
-    if (try szSystemRead(r, archive, 2, &sz_system_output) != 0) return error.SzSystemDirectoryLength;
+    if (try harness.archiveReadWithProvider(r, system_provider, archive, 2, &sz_system_output) != 0) return error.SzSystemDirectoryLength;
 }
 
 fn runSystemRejected(r: *Runner) anyerror!void {
@@ -783,17 +694,7 @@ fn runSystemRejected(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &sz_small);
     var nodes: PlainNodes = undefined;
     const file = entryPlain(&nodes, "a.txt", &sz_small);
-    var calls: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &calls };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(&sz_system_output));
-    list.push(harness.capabilityParam(sz_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(harness.providerParam(system_provider));
-    list.push(file);
-    try harness.reject(r, harness.ids.write, list.items(), .{}, abi.Status.unsupported, &sz_system_output);
+    try harness.archiveRejectWithProvider(r, system_provider, sz_caps, file, &sz_system_output, true);
 }
 
 pub const system_scenarios: []const harness.Scenario = if (grammar_system_linked) blk: {

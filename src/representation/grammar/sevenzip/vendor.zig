@@ -241,13 +241,3 @@ pub fn encode(entries: []const Entry, header: HeaderOptions, output: []u8) Excep
     @memcpy(output[0..required], staging[0..required]);
     return required;
 }
-
-fn findOrdinal(archive: []const u8, workspace: *Workspace, limits: Limits, needle: []const u8, load: *const Options) !u64 {
-    const count = try inspectCount(archive, workspace, limits, load);
-    var ordinal: u64 = 0;
-    while (ordinal < count) : (ordinal += 1) {
-        const info = try inspectOrdinal(archive, workspace, limits, ordinal, load);
-        if (std.mem.eql(u8, info.name, needle)) return ordinal;
-    }
-    return error.TestUnexpectedResult;
-}

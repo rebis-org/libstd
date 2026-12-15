@@ -46,7 +46,3 @@ pub const encode = write.encode;
 pub const encodeGnu = write.encodeGnu;
 pub const volumeEncodeGnu = write.volumeEncodeGnu;
 pub const volumeSizeGnu = write.volumeSizeGnu;
-
-fn fillPayload(payload: []u8) void {
-    for (payload, 0..) |*byte, index| byte.* = @truncate(index + 1);
-}

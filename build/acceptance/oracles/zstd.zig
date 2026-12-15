@@ -14,40 +14,14 @@ fn baseParams(out: *[steps.max_extra]harness.Node) usize {
     return 2;
 }
 
-fn zstdParams(_: *Runner, out: *[steps.max_extra]harness.Node) usize {
-    const count = baseParams(out);
-    out[count] = harness.paramScalar(harness.param_family_zstd, harness.zstd_double_hash, harness.cmds, 1);
-    return count + 1;
-}
-
-fn zstdRowParams(_: *Runner, out: *[steps.max_extra]harness.Node) usize {
-    const count = baseParams(out);
-    out[count] = harness.paramScalar(harness.param_family_zstd, harness.zstd_row_match, harness.cmds, 1);
-    return count + 1;
-}
-
-fn zstdGreedyParams(_: *Runner, out: *[steps.max_extra]harness.Node) usize {
-    const count = baseParams(out);
-    out[count] = harness.paramScalar(harness.param_family_zstd, harness.zstd_strategy, harness.cmds, 1);
-    return count + 1;
-}
-
-fn zstdLazy2Params(_: *Runner, out: *[steps.max_extra]harness.Node) usize {
-    const count = baseParams(out);
-    out[count] = harness.paramScalar(harness.param_family_zstd, harness.zstd_strategy, harness.cmds, 2);
-    return count + 1;
-}
-
-fn zstdEntropyParams(_: *Runner, out: *[steps.max_extra]harness.Node) usize {
-    const count = baseParams(out);
-    out[count] = harness.paramScalar(harness.param_family_zstd, harness.zstd_entropy, harness.cmds, 1);
-    return count + 1;
-}
-
-fn zstdDpParams(_: *Runner, out: *[steps.max_extra]harness.Node) usize {
-    const count = baseParams(out);
-    out[count] = harness.paramScalar(harness.param_family_zstd, harness.zstd_strategy, harness.cmds, 3);
-    return count + 1;
+fn withScalar(comptime ordinal: u32, comptime value: u64) steps.Params {
+    return struct {
+        fn params(_: *Runner, out: *[steps.max_extra]harness.Node) usize {
+            const count = baseParams(out);
+            out[count] = harness.paramScalar(harness.param_family_zstd, ordinal, harness.cmds, value);
+            return count + 1;
+        }
+    }.params;
 }
 
 fn setupProfile(r: *Runner) void {
@@ -111,8 +85,8 @@ fn foreignEncode(r: *Runner) anyerror!void {
     if (ref_size == 0 or ref_size >= r.encoded.len) return error.ZstdOracleOutputSize;
     r.encoded_len = ref_size;
     r.input = &input;
-    try steps.queryRead(&zstdParams, r);
-    try steps.readSpan(&zstdParams, r);
+    try steps.queryRead(withScalar(harness.zstd_double_hash, 1), r);
+    try steps.readSpan(withScalar(harness.zstd_double_hash, 1), r);
 }
 
 fn foreignValidate(comptime params: steps.Params) fn (*Runner) anyerror!void {
@@ -140,26 +114,26 @@ fn runRowEngages(r: *Runner) anyerror!void {
         b.* = @truncate(state % 8);
     }
     r.input = &row_input;
-    try steps.writeSpan(&zstdRowParams, r);
+    try steps.writeSpan(withScalar(harness.zstd_row_match, 1), r);
     const row_len = r.encoded_len;
     @memcpy(row_reference[0..row_len], r.encoded[0..row_len]);
-    try steps.writeSpan(&zstdParams, r);
+    try steps.writeSpan(withScalar(harness.zstd_double_hash, 1), r);
     if (r.encoded_len == row_len and std.mem.eql(u8, r.encoded[0..r.encoded_len], row_reference[0..row_len])) return error.RowMatchNotEngaged;
     if (!lib.zstdValid(row_reference[0..row_len])) return error.ZstdReferenceRejectedOutput;
     r.encoded_len = row_len;
     @memcpy(r.encoded[0..row_len], row_reference[0..row_len]);
-    try steps.readSpan(&zstdRowParams, r);
+    try steps.readSpan(withScalar(harness.zstd_row_match, 1), r);
 }
 
 fn runCorrupt(r: *Runner) anyerror!void {
     setupProfile(r);
-    try steps.writeSpan(&zstdParams, r);
-    try steps.corruptReject(&zstdParams, r);
+    try steps.writeSpan(withScalar(harness.zstd_double_hash, 1), r);
+    try steps.corruptReject(withScalar(harness.zstd_double_hash, 1), r);
 }
 
 fn runInvalidWindow(r: *Runner) !void {
     const input = "invalid window";
-    const nodes = steps.build(&zstdParams, r, &.{
+    const nodes = steps.build(withScalar(harness.zstd_double_hash, 1), r, &.{
         harness.paramScalar(harness.param_family_zstd, harness.zstd_window, harness.cmds, 3),
         harness.sourceSpan(input),
         harness.sinkSpan(r.encoded),
@@ -174,8 +148,8 @@ const Variant = struct {
     foreign_encode: bool,
 };
 const variants = [_]Variant{
-    .{ .label = "zstd", .params = &zstdParams, .foreign_encode = true },
-    .{ .label = "zstd row", .params = &zstdRowParams, .foreign_encode = false },
+    .{ .label = "zstd", .params = withScalar(harness.zstd_double_hash, 1), .foreign_encode = true },
+    .{ .label = "zstd row", .params = withScalar(harness.zstd_row_match, 1), .foreign_encode = false },
 };
 
 pub const scenarios = harness.scenarios("zstd", blk: {
@@ -198,8 +172,8 @@ pub const scenarios = harness.scenarios("zstd", blk: {
     .{ .name = "zstd corrupt", .run = runCorrupt, .workspace_size = 256 * 1024 * 1024, .output_size = 256, .encoded_size = 256 },
     .{ .name = "zstd invalid window", .run = runInvalidWindow, .workspace_size = 256 * 1024 * 1024, .output_size = 256, .encoded_size = 256 },
     .{ .name = "zstd row engages", .run = runRowEngages, .workspace_size = 256 * 1024 * 1024, .output_size = 64 * 1024, .encoded_size = 64 * 1024 + 4096 },
-    .{ .name = "zstd greedy interop", .run = strategyInterop(zstdGreedyParams), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
-    .{ .name = "zstd lazy2 interop", .run = strategyInterop(zstdLazy2Params), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
-    .{ .name = "zstd dp interop", .run = strategyInterop(zstdDpParams), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
-    .{ .name = "zstd entropy early-outs interop", .run = strategyInterop(zstdEntropyParams), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
+    .{ .name = "zstd greedy interop", .run = strategyInterop(withScalar(harness.zstd_strategy, 1)), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
+    .{ .name = "zstd lazy2 interop", .run = strategyInterop(withScalar(harness.zstd_strategy, 2)), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
+    .{ .name = "zstd dp interop", .run = strategyInterop(withScalar(harness.zstd_strategy, 3)), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
+    .{ .name = "zstd entropy early-outs interop", .run = strategyInterop(withScalar(harness.zstd_entropy, 1)), .workspace_size = 256 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536, .suite = "zstd" },
 });

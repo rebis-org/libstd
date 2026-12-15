@@ -168,13 +168,3 @@ pub const variant_i = struct {
         if (options.restore_method != restore_restart and options.restore_method != restore_cut_off) return error.UnsupportedException;
     }
 };
-
-fn fillPseudoRandom(bytes: []u8) void {
-    var state: u64 = 0x9E3779B97F4A7C15;
-    for (bytes) |*byte| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        byte.* = @truncate(state >> 24);
-    }
-}

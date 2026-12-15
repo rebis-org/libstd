@@ -8,21 +8,10 @@ const modules = @import("modules.zig");
 const common = @import("platform/common.zig");
 const providers = @import("providers.zig");
 
-pub const Kind = enum { oracles, benchmark };
-
-pub const Unit = common.KindedUnit(Kind);
-
-pub const units = [_]Unit{
-    .{ .name = "oracles", .kind = .oracles },
-    .{ .name = "benchmark", .kind = .benchmark },
-};
-
 pub fn expand(b: *std.Build, ctx: *common.Settings) void {
-    const refs = ctx.refs orelse @panic("the references must expand before the acceptance units.");
-    inline for (units) |unit| switch (unit.kind) {
-        .oracles => addOracles(b, ctx, refs),
-        .benchmark => addBenchmark(b, ctx, refs),
-    };
+    const refs = ctx.refs orelse @panic("the references must expand before the acceptance steps.");
+    addOracles(b, ctx, refs);
+    addBenchmark(b, ctx, refs);
     addOraclesUbsan(b, ctx, refs);
 }
 
@@ -158,7 +147,7 @@ fn baselineOracle(
     var run_ctx = ctx.*;
     run_ctx.sanitize_c = sanitize_c;
     if (sanitize_c != null) {
-        run_ctx.host = common.addHostLibrariesWithOptions(b, ctx.target, ctx.optimize, ctx.portable, ctx.options, sanitize_c, ctx.demand);
+        run_ctx.host = common.addHostLibrariesFull(b, ctx.target, ctx.optimize, ctx.portable, ctx.options, sanitize_c, ctx.demand, null);
     }
 
     const modules_pair = modules.componentsWithInterface(b, &run_ctx, ctx.target, ctx.target, ctx.optimize);
@@ -246,19 +235,11 @@ fn addBenchmarkApp(
     step_description: []const u8,
     target: std.Build.ResolvedTarget,
     components_module: *std.Build.Module,
-    bypass_module: ?*std.Build.Module,
     sdk_usr_lib: ?[]const u8,
     catalog: std.Build.LazyPath,
 ) AcceptanceApp {
-    var extra: [2]std.Build.Module.Import = undefined;
-    var extra_count: usize = 0;
-    extra[extra_count] = .{ .name = "components", .module = components_module };
-    extra_count += 1;
-    if (bypass_module) |bypass| {
-        extra[extra_count] = .{ .name = "bypass", .module = bypass };
-        extra_count += 1;
-    }
-    const app = addAcceptanceApp(b, ctx, exe_name, modules.benchmark, target, ctx.optimize, extra[0..extra_count], host, step_name, step_description, true, true);
+    const extra = [_]std.Build.Module.Import{.{ .name = "components", .module = components_module }};
+    const app = addAcceptanceApp(b, ctx, exe_name, modules.benchmark, target, ctx.optimize, &extra, host, step_name, step_description, true, true);
     linkBenchmarkExe(b, app.exe, app.run, refs, target, ctx.optimize, catalog, sdk_usr_lib);
     return app;
 }
@@ -272,7 +253,7 @@ fn addBenchmark(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void
             @panic("the benchmark build needs the macOS SDK. Run xcode-select to select an Xcode install.")
     else
         null;
-    _ = addBenchmarkApp(b, ctx, refs, "benchmark", ctx.host, "benchmark", "Run the Silesia codec benchmark against reference implementations and write the report", ref_target, bench_components_module, null, macos_sdk_usr_lib, ctx.generated.catalog);
+    _ = addBenchmarkApp(b, ctx, refs, "benchmark", ctx.host, "benchmark", "Run the Silesia codec benchmark against reference implementations and write the report", ref_target, bench_components_module, macos_sdk_usr_lib, ctx.generated.catalog);
 }
 
 fn macosSdkUsrLib(b: *std.Build, ctx: *common.Settings) ?[]const u8 {

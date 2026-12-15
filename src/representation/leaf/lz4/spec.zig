@@ -25,7 +25,6 @@ pub const bd_reserved_mask: u8 = 0x8F;
 pub const uncompressed_block: u32 = 0x80000000;
 
 pub const header_size_max: usize = 4 + 1 + 1 + 8 + 1;
-const checksum_length: usize = 4;
 
 pub const Options = struct {
     block_size: u32 = block_size_default,

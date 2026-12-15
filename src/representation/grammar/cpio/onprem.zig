@@ -777,43 +777,6 @@ fn putU32(buffer: []u8, pos: *usize, value: u32, endian: std.lang.Endian) void {
     pos.* += 4;
 }
 
-fn binaryArchive(buffer: []u8, endian: std.lang.Endian) []const u8 {
-    var pos: usize = 0;
-    putU16(buffer, &pos, 0o070707, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU16(buffer, &pos, 9, endian);
-    putU16(buffer, &pos, 0o100644, endian);
-    putU16(buffer, &pos, 5, endian);
-    putU16(buffer, &pos, 6, endian);
-    putU16(buffer, &pos, 1, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU32(buffer, &pos, 77, endian);
-    putU16(buffer, &pos, 2, endian);
-    putU32(buffer, &pos, 4, endian);
-    @memcpy(buffer[pos..][0..2], "f\x00");
-    pos += 2;
-    @memcpy(buffer[pos..][0..4], "data");
-    pos += 4;
-    putU16(buffer, &pos, 0o070707, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU16(buffer, &pos, 1, endian);
-    putU16(buffer, &pos, 0, endian);
-    putU32(buffer, &pos, 0, endian);
-    putU16(buffer, &pos, 11, endian);
-    putU32(buffer, &pos, 0, endian);
-    @memcpy(buffer[pos..][0..11], "TRAILER!!!\x00");
-    pos += 11;
-    if (pos % 2 != 0) {
-        buffer[pos] = 0;
-        pos += 1;
-    }
-    return buffer[0..pos];
-}
-
 const TestSource = struct {
     bytes: []const u8,
     pos: usize = 0,

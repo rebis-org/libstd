@@ -4,6 +4,7 @@ const abi = @import("abi.zig");
 const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 const lib = @import("lib.zig");
+const steps = @import("steps.zig");
 
 const Runner = harness.Runner;
 
@@ -33,74 +34,58 @@ fn dict(r: *Runner) harness.Node {
     return harness.lzmaDictionaryParam(r.lzma_dictionary);
 }
 
+fn dictParams(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+    out[0] = dict(r);
+    return 1;
+}
+
+fn checkParams(comptime check: u64) steps.Params {
+    return struct {
+        fn params(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+            out[0] = dict(r);
+            out[1] = harness.xzCheckParam(check);
+            return 2;
+        }
+    }.params;
+}
+
+fn filterParams(comptime filter: u64) steps.Params {
+    return struct {
+        fn params(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+            out[0] = dict(r);
+            out[1] = harness.xzFiltersParam(filter);
+            return 2;
+        }
+    }.params;
+}
+
 fn readOk(r: *Runner, source: []const u8, output: []u8) !void {
     try harness.spanProduce(r, harness.ids.read, &.{ dict(r), harness.sourceSpan(source), harness.sinkSpan(output) });
 }
 
 fn runChecks(r: *Runner) !void {
-    var stream1: [4096]u8 = undefined;
     var output: [256]u8 = undefined;
-    const checks = [_]u64{ 0, 1, 4 };
-    for (checks) |check| {
-        _ = harness.call(r, harness.ids.query, &.{
-            harness.lzmaDictionaryParam(r.lzma_dictionary),
-            harness.xzCheckParam(check),
-            harness.paramTargetCommand(harness.ids.write),
-            harness.sourceSpan(xz_corpus[0..32]),
-            harness.capabilityParam(r.caps_query),
-            harness.sizingModeParam(r.sizing),
-            harness.commitModeParam(r.commit_write),
-        }, .{});
-        try harness.requireStatus(r, abi.Status.ok);
-        if (r.response.byte_length == 0 or r.response.byte_length > stream1.len) return error.CheckQueryCapacity;
-        r.required = @intCast(r.response.byte_length);
-        try harness.spanProduce(r, harness.ids.write, &.{
-            dict(r),
-            harness.xzCheckParam(check),
-            harness.sourceSpan(xz_corpus[0..32]),
-            harness.sinkSpan(&stream1),
-        });
-        const compressed_size: usize = @intCast(r.response.byte_length);
-        if (compressed_size != r.required) return error.CheckWriteLengthMismatch;
-        _ = harness.call(r, harness.ids.query, &.{
-            harness.lzmaDictionaryParam(r.lzma_dictionary),
-            harness.paramTargetCommand(harness.ids.read),
-            harness.sourceSpan(stream1[0..compressed_size]),
-            harness.capabilityParam(r.caps_query),
-            harness.sizingModeParam(r.sizing),
-            harness.commitModeParam(r.commit_read),
-        }, .{});
-        try harness.requireStatus(r, abi.Status.ok);
-        if (r.response.byte_length != 32) return error.CheckReadCapacity;
+    r.input = xz_corpus[0..32];
+    r.output = &output;
+    r.encoded = &xz_encoded;
+    inline for ([_]u64{ 0, 1, 4 }) |check| {
+        try steps.queryWrite(checkParams(check), r);
+        try steps.writeSpan(checkParams(check), r);
+        if (r.encoded_len != r.required) return error.CheckWriteLengthMismatch;
+        try steps.queryRead(&dictParams, r);
         @memset(&output, 0xa5);
-        try readOk(r, stream1[0..compressed_size], output[0..@intCast(r.response.byte_length)]);
-        if (r.response.byte_length != 32 or !std.mem.eql(u8, output[0..32], xz_corpus[0..32])) {
-            return error.CheckRoundtripContentMismatch;
-        }
-        r.encoded = &xz_encoded;
-        @memcpy(xz_encoded[0..compressed_size], stream1[0..compressed_size]);
-        r.encoded_len = compressed_size;
+        try steps.readSpan(&dictParams, r);
     }
 }
 
 fn runCallback(r: *Runner) !void {
-    var stream1: [4096]u8 = undefined;
     var output: [256]u8 = undefined;
-    var source_ctx = harness.SourceCursor{ .data = xz_corpus[0..32] };
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(&stream1),
-    }, .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
-    try harness.requireStatus(r, abi.Status.ok);
-    r.encoded_len = @intCast(r.response.byte_length);
+    r.input = xz_corpus[0..32];
     r.encoded = &xz_encoded;
-    @memcpy(xz_encoded[0..r.encoded_len], stream1[0..r.encoded_len]);
+    r.output = &output;
+    try steps.writeCallbackSource(&dictParams, r);
     @memset(&output, 0xa5);
-    try readOk(r, stream1[0..r.encoded_len], &output);
-    if (r.response.byte_length != 32 or !std.mem.eql(u8, output[0..32], xz_corpus[0..32])) {
-        return error.CallbackRoundtripMismatch;
-    }
+    try steps.readSpan(&dictParams, r);
 }
 
 fn runCombined(r: *Runner) !void {
@@ -110,35 +95,26 @@ fn runCombined(r: *Runner) !void {
     var output: [4096]u8 = undefined;
     const stream1_size = r.encoded_len;
     @memcpy(stream1[0..stream1_size], r.encoded[0..stream1_size]);
-    _ = harness.call(r, harness.ids.query, &.{
-        dict(r),
-        harness.xzCheckParam(4),
+    try steps.plan(checkParams(4), r, &.{
         harness.paramTargetCommand(harness.ids.write),
         harness.sourceSpan(&xz_payload_a),
         harness.capabilityParam(r.caps_query),
         harness.sizingModeParam(r.sizing),
         harness.commitModeParam(r.commit_write),
-    }, .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    try harness.spanProduce(r, harness.ids.write, &.{
-        dict(r),
-        harness.xzCheckParam(4),
-        harness.sourceSpan(&xz_payload_a),
-        harness.sinkSpan(&stream2),
     });
+    const write_nodes = steps.build(checkParams(4), r, &.{ harness.sourceSpan(&xz_payload_a), harness.sinkSpan(&stream2) });
+    try harness.spanProduce(r, harness.ids.write, write_nodes.items[0..write_nodes.len]);
     const stream2_size: usize = @intCast(r.response.byte_length);
     @memcpy(combined[0..stream1_size], stream1[0..stream1_size]);
     @memcpy(combined[stream1_size .. stream1_size + stream2_size], stream2[0..stream2_size]);
     const combined_size = stream1_size + stream2_size;
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
+    try steps.plan(&dictParams, r, &.{
         harness.paramTargetCommand(harness.ids.read),
         harness.sourceSpan(combined[0..combined_size]),
         harness.capabilityParam(r.caps_query),
         harness.sizingModeParam(r.sizing),
         harness.commitModeParam(r.commit_read),
-    }, .{});
-    try harness.requireStatus(r, abi.Status.ok);
+    });
     if (r.response.byte_length != 32 + xz_payload_a.len) return error.CombinedQueryLength;
     @memset(&output, 0xa5);
     try readOk(r, combined[0..combined_size], &output);
@@ -175,39 +151,36 @@ fn runEdgeCases(r: *Runner) !void {
     var two_filters: [4096]u8 = undefined;
     const invalid_magic = [_]u8{ 0x00, 0x37, 0x7a, 0x58, 0x5a, 0x00 };
     @memcpy(stream1[0..r.encoded_len], r.encoded[0..r.encoded_len]);
-    try harness.rejectAny(r, harness.ids.read, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(stream1[0 .. r.encoded_len - 1]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, &output);
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(stream1[0 .. r.encoded_len - 1]), harness.sinkSpan(&output) });
+        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
+    }
     @memcpy(corrupted[0..r.encoded_len], stream1[0..r.encoded_len]);
     corrupted[r.encoded_len - 3] ^= 0xff;
-    try harness.rejectAny(r, harness.ids.read, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(corrupted[0..r.encoded_len]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, &output);
-    try harness.rejectAny(r, harness.ids.read, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(&invalid_magic),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, &output);
-    try harness.expect(r, harness.ids.query, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.xzCheckParam(2),
-        harness.paramTargetCommand(harness.ids.write),
-        harness.sourceSpan(xz_corpus[0..32]),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_write),
-    }, .{}, abi.Status.unsupported);
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(corrupted[0..r.encoded_len]), harness.sinkSpan(&output) });
+        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
+    }
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(&invalid_magic), harness.sinkSpan(&output) });
+        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
+    }
+    {
+        const nodes = steps.build(checkParams(2), r, &.{
+            harness.paramTargetCommand(harness.ids.write),
+            harness.sourceSpan(xz_corpus[0..32]),
+            harness.capabilityParam(r.caps_query),
+            harness.sizingModeParam(r.sizing),
+            harness.commitModeParam(r.commit_write),
+        });
+        try harness.expect(r, harness.ids.query, nodes.items[0..nodes.len], .{}, abi.Status.unsupported);
+    }
     @memcpy(reserved_flags[0..r.encoded_len], stream1[0..r.encoded_len]);
     reserved_flags[13] |= 0x04;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(reserved_flags[0..r.encoded_len]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, abi.Status.invalid_data, &output);
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(reserved_flags[0..r.encoded_len]), harness.sinkSpan(&output) });
+        try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_data, &output);
+    }
     @memset(&two_filters, 0);
     @memcpy(two_filters[0..12], stream1[0..12]);
     two_filters[12] = 0x03;
@@ -222,11 +195,10 @@ fn runEdgeCases(r: *Runner) !void {
     const header_crc = harness.crc32Ieee(two_filters[12..24]);
     std.mem.writeInt(u32, two_filters[24..28], header_crc, .little);
     @memcpy(two_filters[28 .. 28 + (r.encoded_len - 24)], stream1[24..r.encoded_len]);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(two_filters[0 .. r.encoded_len + 4]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, abi.Status.unsupported, &output);
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(two_filters[0 .. r.encoded_len + 4]), harness.sinkSpan(&output) });
+        try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.unsupported, &output);
+    }
 }
 
 pub fn runRoundtrip(r: *Runner) anyerror!void {
@@ -427,22 +399,13 @@ pub fn runOptional(r: *Runner) anyerror!void {
 fn runEncodeFilters(r: *Runner) !void {
     var encoded: [16384]u8 = undefined;
     var output: [1024]u8 = undefined;
-    const filters = [_]u64{ 1, 2 };
-    for (filters) |filter| {
-        try harness.spanProduce(r, harness.ids.write, &.{
-            dict(r),
-            harness.xzFiltersParam(filter),
-            harness.sourceSpan(xz_corpus[0..100]),
-            harness.sinkSpan(&encoded),
-        });
-        if (r.response.byte_length == 0 or r.response.byte_length > encoded.len) return error.FilteredEncodeSize;
-        r.encoded = &encoded;
-        r.encoded_len = @intCast(r.response.byte_length);
+    r.input = xz_corpus[0..100];
+    r.encoded = &encoded;
+    r.output = &output;
+    inline for ([_]u64{ 1, 2 }) |filter| {
+        try steps.writeSpan(filterParams(filter), r);
         @memset(&output, 0xa5);
-        try readOk(r, encoded[0..r.encoded_len], &output);
-        if (r.response.byte_length != 100 or !std.mem.eql(u8, output[0..100], &xz_corpus)) {
-            return error.FilteredEncodeRoundtrip;
-        }
+        try steps.readSpan(&dictParams, r);
         var foreign_output: [1024]u8 = undefined;
         const decoded = lib.lzmaBufferDecode(encoded[0..r.encoded_len], &foreign_output);
         if (decoded == null) return error.XzToolRejectedFilteredEncode;
@@ -453,19 +416,12 @@ fn runEncodeFilters(r: *Runner) !void {
 fn runEncodeSha256(r: *Runner) !void {
     var encoded: [16384]u8 = undefined;
     var output: [1024]u8 = undefined;
-    try harness.spanProduce(r, harness.ids.write, &.{
-        dict(r),
-        harness.xzCheckParam(0x0A),
-        harness.sourceSpan(xz_corpus[0..100]),
-        harness.sinkSpan(&encoded),
-    });
+    r.input = xz_corpus[0..100];
     r.encoded = &encoded;
-    r.encoded_len = @intCast(r.response.byte_length);
+    r.output = &output;
+    try steps.writeSpan(checkParams(0x0A), r);
     @memset(&output, 0xa5);
-    try readOk(r, encoded[0..r.encoded_len], &output);
-    if (r.response.byte_length != 100 or !std.mem.eql(u8, output[0..100], &xz_corpus)) {
-        return error.Sha256EncodeRoundtrip;
-    }
+    try steps.readSpan(&dictParams, r);
     var foreign_output: [1024]u8 = undefined;
     const decoded = lib.lzmaBufferDecode(encoded[0..r.encoded_len], &foreign_output);
     if (decoded == null) return error.XzToolRejectedSha256Encode;
@@ -473,12 +429,8 @@ fn runEncodeSha256(r: *Runner) !void {
 
 fn runEncodeInvalidFilter(r: *Runner) !void {
     var encoded: [16384]u8 = undefined;
-    try harness.expect(r, harness.ids.write, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.xzFiltersParam(99),
-        harness.sourceSpan(xz_corpus[0..100]),
-        harness.sinkSpan(&encoded),
-    }, .{ .ctx = true }, abi.Status.invalid_call);
+    const nodes = steps.build(filterParams(99), r, &.{ harness.sourceSpan(xz_corpus[0..100]), harness.sinkSpan(&encoded) });
+    try harness.expect(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_call);
 }
 
 fn runEncodeMultistream(r: *Runner) !void {
@@ -492,18 +444,12 @@ fn runEncodeMultistream(r: *Runner) !void {
     defer allocator.free(big_output);
     const pattern = "multi stream xz payload %d\n";
     for (big_payload, 0..) |*byte, i| byte.* = pattern[i % pattern.len];
-    try harness.spanProduce(r, harness.ids.write, &.{
-        dict(r),
-        harness.sourceSpan(big_payload),
-        harness.sinkSpan(big_encoded),
-    });
+    r.input = big_payload;
     r.encoded = big_encoded;
-    r.encoded_len = @intCast(r.response.byte_length);
+    r.output = big_output;
+    try steps.writeSpan(&dictParams, r);
     @memset(big_output, 0xa5);
-    try readOk(r, big_encoded[0..r.encoded_len], big_output);
-    if (r.response.byte_length != big_payload.len or !std.mem.eql(u8, big_output, big_payload)) {
-        return error.MultistreamRoundtrip;
-    }
+    try steps.readSpan(&dictParams, r);
     const foreign_output = try allocator.alloc(u8, 6 * 1024 * 1024);
     defer allocator.free(foreign_output);
     const decoded = lib.lzmaBufferDecode(big_encoded[0..r.encoded_len], foreign_output);

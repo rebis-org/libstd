@@ -507,102 +507,53 @@ fn lzmaAloneEncodeSized(r: *Runner, input: []const u8, out: []u8) !usize {
     return @intCast(r.response.byte_length);
 }
 
-fn runLzmaFileDeclaredEqual(r: *Runner) !void {
-    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
-    const input = "equal-size declared-size lzma-alone path";
-    var encoded: [512]u8 = undefined;
-    var output: [input.len]u8 = undefined;
-    setupLzma(r, harness.ids.lzma_file, 4096);
-    const encoded_len = try lzmaAloneEncodeSized(r, input, &encoded);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_read),
-    }, .{});
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != input.len) return error.EqualQueryLength;
-    try harness.spanCall(r, harness.ids.read, encoded[0..encoded_len], &output);
-    if (r.response.byte_length != input.len or !std.mem.eql(u8, &output, input)) {
-        return error.EqualReadMismatch;
-    }
-}
-
-fn runLzmaFileDeclaredEqualMarker(r: *Runner) !void {
-    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
-    const input = "declared size with redundant end marker payload";
-    var encoded: [512]u8 = undefined;
-    var output: [input.len]u8 = undefined;
-    setupLzma(r, harness.ids.lzma_file, 4096);
-    const encoded_len = try lzmaAloneEncode(r, input, input.len, &encoded);
-    @memset(&output, 0xa5);
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.sinkSpan(&output),
-    });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != input.len) return error.EqualByteLengthMismatch;
-    if (!std.mem.eql(u8, &output, input)) return error.EqualReadMismatch;
-}
-
-fn runLzmaFileDeclaredGreater(r: *Runner) !void {
-    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
-    const input = "declared greater than actual decoded count pattern";
-    const actual = input.len;
-    const declared = actual + 100;
-    var encoded: [512]u8 = undefined;
-    var output: [declared]u8 = undefined;
-    setupLzma(r, harness.ids.lzma_file, 4096);
-    const encoded_len = try lzmaAloneEncode(r, input, declared, &encoded);
-    @memset(&output, 0xa5);
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.sinkSpan(&output),
-    });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.invalid_data);
-    if (!std.mem.eql(u8, output[0..actual], input)) return error.GreaterPrefixMismatch;
-    if (!harness.allBytesEqual(output[actual..declared], 0xa5)) return error.GreaterTailChanged;
-}
-
-fn runLzmaFileDeclaredSinkLarger(r: *Runner) !void {
-    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
-    const input = "declared count is published with a larger sink";
-    const declared = input.len;
-    var encoded: [512]u8 = undefined;
-    var output: [declared + 64]u8 = undefined;
-    setupLzma(r, harness.ids.lzma_file, 4096);
-    const encoded_len = try lzmaAloneEncodeSized(r, input, &encoded);
-    @memset(&output, 0xa5);
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.sinkSpan(&output),
-    });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != declared) return error.DeclaredByteLengthMismatch;
-    if (!std.mem.eql(u8, output[0..declared], input)) return error.EqualReadMismatch;
-    if (!harness.allBytesEqual(output[declared..], 0xa5)) return error.GreaterTailChanged;
-}
-
-fn runLzmaFileDeclaredLess(r: *Runner) !void {
-    if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
-    const input = "declared less than actual decoded count pattern";
-    const declared = input.len - 1;
-    var encoded: [512]u8 = undefined;
-    var output: [declared]u8 = undefined;
-    setupLzma(r, harness.ids.lzma_file, 4096);
-    const encoded_len = try lzmaAloneEncode(r, input, declared, &encoded);
-    @memset(&output, 0xa5);
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.sinkSpan(&output),
-    });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.invalid_data);
-    if (!std.mem.eql(u8, &output, input[0..declared])) return error.LessPrefixMismatch;
+fn declaredCase(comptime input: []const u8, comptime declared_delta: i32, comptime sized: bool, comptime sink_extra: usize, comptime query_first: bool, comptime expect_invalid: bool) fn (*Runner) anyerror!void {
+    return struct {
+        fn run(r: *Runner) anyerror!void {
+            if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
+            const declared: usize = @intCast(@as(i32, @intCast(input.len)) + declared_delta);
+            var encoded: [512]u8 = undefined;
+            var output: [declared + sink_extra]u8 = undefined;
+            setupLzma(r, harness.ids.lzma_file, 4096);
+            const encoded_len = if (sized) try lzmaAloneEncodeSized(r, input, &encoded) else try lzmaAloneEncode(r, input, declared, &encoded);
+            if (query_first) {
+                _ = harness.call(r, harness.ids.query, &.{
+                    harness.paramTargetCommand(harness.ids.read),
+                    harness.sourceSpan(encoded[0..encoded_len]),
+                    harness.capabilityParam(r.caps_query),
+                    harness.sizingModeParam(r.sizing),
+                    harness.commitModeParam(r.commit_read),
+                }, .{});
+                try harness.requireStatus(r, abi.Status.ok);
+                if (r.response.byte_length != input.len) return error.DeclaredQueryLength;
+                try harness.spanCall(r, harness.ids.read, encoded[0..encoded_len], &output);
+                if (r.response.byte_length != input.len or !std.mem.eql(u8, &output, input)) {
+                    return error.DeclaredReadMismatch;
+                }
+                return;
+            }
+            @memset(&output, 0xa5);
+            const nodes = steps.build(&lzmaParams, r, &.{
+                harness.sourceSpan(encoded[0..encoded_len]),
+                harness.sinkSpan(&output),
+            });
+            _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
+            if (expect_invalid) {
+                try harness.requireStatus(r, abi.Status.invalid_data);
+                if (declared_delta > 0) {
+                    if (!std.mem.eql(u8, output[0..input.len], input)) return error.DeclaredPrefixMismatch;
+                    if (!harness.allBytesEqual(output[input.len..declared], 0xa5)) return error.DeclaredTailChanged;
+                } else {
+                    if (!std.mem.eql(u8, &output, input[0..declared])) return error.DeclaredPrefixMismatch;
+                }
+                return;
+            }
+            try harness.requireStatus(r, abi.Status.ok);
+            if (r.response.byte_length != declared) return error.DeclaredByteLengthMismatch;
+            if (!std.mem.eql(u8, output[0..declared], input[0..declared])) return error.DeclaredReadMismatch;
+            if (sink_extra > 0 and !harness.allBytesEqual(output[declared..], 0xa5)) return error.DeclaredTailChanged;
+        }
+    }.run;
 }
 
 const CountingSource = struct {
@@ -981,11 +932,11 @@ pub const scenarios = harness.scenarios(
         .{ .label = "lzma large dictionary", .run = runLzmaLarge, .workspace_size = 680 * 1024 * 1024, .output_size = 1 << 20, .encoded_size = (1 << 20) + 65536 },
     }),
     &.{
-        .{ .name = "lzma file declared equal", .run = runLzmaFileDeclaredEqual, .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
-        .{ .name = "lzma file declared equal marker", .run = runLzmaFileDeclaredEqualMarker, .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
-        .{ .name = "lzma file declared greater", .run = runLzmaFileDeclaredGreater, .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
-        .{ .name = "lzma file declared sink larger", .run = runLzmaFileDeclaredSinkLarger, .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
-        .{ .name = "lzma file declared less", .run = runLzmaFileDeclaredLess, .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
+        .{ .name = "lzma file declared equal", .run = declaredCase("equal-size declared-size lzma-alone path", 0, true, 0, true, false), .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
+        .{ .name = "lzma file declared equal marker", .run = declaredCase("declared size with redundant end marker payload", 0, false, 0, false, false), .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
+        .{ .name = "lzma file declared greater", .run = declaredCase("declared greater than actual decoded count pattern", 100, false, 0, false, true), .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
+        .{ .name = "lzma file declared sink larger", .run = declaredCase("declared count is published with a larger sink", 0, true, 64, false, false), .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
+        .{ .name = "lzma file declared less", .run = declaredCase("declared less than actual decoded count pattern", -1, false, 0, false, true), .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
         .{ .name = "lzma file source once", .run = runLzmaFileSourceOnce, .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
         .{ .name = "lzma file marker mode", .run = runLzmaFileMarkerMode, .workspace_size = 1310720, .output_size = 256, .encoded_size = 512 },
         .{ .name = "lzma2 empty", .run = runLzma2Empty, .workspace_size = 3670016, .output_size = 16, .encoded_size = 64 },

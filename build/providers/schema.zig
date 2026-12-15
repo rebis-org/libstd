@@ -838,22 +838,42 @@ fn enumDecl(allocator: std.mem.Allocator, node: std.json.Value, children: []cons
     return .{ .tag = tag, .alias = alias, .members = members.items, .anonymous = tag.len == 0 and alias.len == 0, .origin = origin };
 }
 
-fn lessFunction(_: void, a: FunctionDecl, b: FunctionDecl) bool {
-    return std.mem.order(u8, a.name, b.name) == .lt;
+fn functionName(function: FunctionDecl) []const u8 {
+    return function.name;
 }
 
-fn lessLayout(_: void, a: d.Layout, b: d.Layout) bool {
-    return std.mem.order(u8, a.name, b.name) == .lt;
+fn layoutName(layout: d.Layout) []const u8 {
+    return layout.name;
 }
 
-fn lessEnum(_: void, a: EnumDecl, b: EnumDecl) bool {
-    const a_name = if (a.alias.len != 0) a.alias else a.tag;
-    const b_name = if (b.alias.len != 0) b.alias else b.tag;
-    return std.mem.order(u8, a_name, b_name) == .lt;
+fn enumName(enumeration: EnumDecl) []const u8 {
+    return if (enumeration.alias.len != 0) enumeration.alias else enumeration.tag;
 }
 
-fn lessConstant(_: void, a: d.Constant, b: d.Constant) bool {
-    return std.mem.order(u8, a.name, b.name) == .lt;
+fn constantName(constant: d.Constant) []const u8 {
+    return constant.name;
+}
+
+fn dedupByName(comptime T: type, comptime nameOf: fn (T) []const u8, items: []T, kind: d.Kind, allocator: std.mem.Allocator, dropped: *std.ArrayList(d.Unsupported)) ![]T {
+    std.mem.sort(T, items, {}, struct {
+        fn less(_: void, a: T, b: T) bool {
+            return std.mem.order(u8, nameOf(a), nameOf(b)) == .lt;
+        }
+    }.less);
+    var kept: usize = 0;
+    var index: usize = 0;
+    while (index < items.len) {
+        const name = nameOf(items[index]);
+        var end = index + 1;
+        while (end < items.len and std.mem.eql(u8, name, nameOf(items[end]))) end += 1;
+        for (items[index + 1 .. end]) |duplicate| {
+            try dropped.append(allocator, .{ .kind = kind, .name = nameOf(duplicate), .reason = "the declaration duplicates an earlier definition." });
+        }
+        items[kept] = items[index];
+        kept += 1;
+        index = end;
+    }
+    return items[0..kept];
 }
 
 fn lessUnsupported(_: void, a: d.Unsupported, b: d.Unsupported) bool {
@@ -930,17 +950,9 @@ fn buildDocument(
         try unsupported.append(allocator, .{ .kind = item.kind, .name = item.name, .reason = item.reason });
     }
 
-    std.mem.sort(FunctionDecl, functions.items, {}, lessFunction);
+    const kept_functions = try dedupByName(FunctionDecl, functionName, functions.items, .function, allocator, &dropped);
     var rows: std.ArrayList(d.Function) = .empty;
-    var index: usize = 0;
-    while (index < functions.items.len) {
-        const function = functions.items[index];
-        var end = index + 1;
-        while (end < functions.items.len and std.mem.eql(u8, function.name, functions.items[end].name)) end += 1;
-        for (functions.items[index + 1 .. end]) |duplicate| {
-            try dropped.append(allocator, .{ .kind = .function, .name = duplicate.name, .reason = "the declaration duplicates an earlier definition." });
-        }
-        index = end;
+    for (kept_functions) |function| {
         const availability = try functionAvailability(allocator, function, args, imports);
         try rows.append(allocator, .{
             .id = @intCast(rows.items.len + 1),
@@ -959,17 +971,9 @@ fn buildDocument(
 
     var layouts: std.ArrayList(d.Layout) = .empty;
     try layouts.appendSlice(allocator, layouts_in);
-    std.mem.sort(d.Layout, layouts.items, {}, lessLayout);
+    const kept_layouts = try dedupByName(d.Layout, layoutName, layouts.items, .layout, allocator, &dropped);
     var layout_rows: std.ArrayList(d.Layout) = .empty;
-    index = 0;
-    while (index < layouts.items.len) {
-        const layout = layouts.items[index];
-        var end = index + 1;
-        while (end < layouts.items.len and std.mem.eql(u8, layout.name, layouts.items[end].name)) end += 1;
-        for (layouts.items[index + 1 .. end]) |duplicate| {
-            try dropped.append(allocator, .{ .kind = .layout, .name = duplicate.name, .reason = "the declaration duplicates an earlier definition." });
-        }
-        index = end;
+    for (kept_layouts) |layout| {
         var row = layout;
         row.id = @intCast(layout_rows.items.len + 1);
         try layout_rows.append(allocator, row);
@@ -991,24 +995,10 @@ fn buildDocument(
         }
         try enums.append(allocator, enumeration);
     }
-    std.mem.sort(EnumDecl, enums.items, {}, lessEnum);
+    const kept_enums = try dedupByName(EnumDecl, enumName, enums.items, .enumeration, allocator, &dropped);
     var enum_rows: std.ArrayList(d.Enumeration) = .empty;
-    index = 0;
-    while (index < enums.items.len) {
-        const enumeration = enums.items[index];
-        const name = if (enumeration.alias.len != 0) enumeration.alias else enumeration.tag;
-        var end = index + 1;
-        while (end < enums.items.len) {
-            const candidate = enums.items[end];
-            const candidate_name = if (candidate.alias.len != 0) candidate.alias else candidate.tag;
-            if (!std.mem.eql(u8, name, candidate_name)) break;
-            end += 1;
-        }
-        for (enums.items[index + 1 .. end]) |_| {
-            try dropped.append(allocator, .{ .kind = .enumeration, .name = name, .reason = "the declaration duplicates an earlier definition." });
-        }
-        index = end;
-        try enum_rows.append(allocator, .{ .id = @intCast(enum_rows.items.len + 1), .name = name, .members = try memberRows(allocator, enumeration.members) });
+    for (kept_enums) |enumeration| {
+        try enum_rows.append(allocator, .{ .id = @intCast(enum_rows.items.len + 1), .name = enumName(enumeration), .members = try memberRows(allocator, enumeration.members) });
     }
 
     var constants: std.ArrayList(d.Constant) = .empty;
@@ -1028,17 +1018,9 @@ fn buildDocument(
         }
     }
     for (failures) |failure| try unsupported.append(allocator, .{ .kind = .constant, .name = failure.name, .reason = failure.reason });
-    std.mem.sort(d.Constant, constants.items, {}, lessConstant);
+    const kept_constants = try dedupByName(d.Constant, constantName, constants.items, .constant, allocator, &dropped);
     var constant_rows: std.ArrayList(d.Constant) = .empty;
-    index = 0;
-    while (index < constants.items.len) {
-        const constant = constants.items[index];
-        var end = index + 1;
-        while (end < constants.items.len and std.mem.eql(u8, constant.name, constants.items[end].name)) end += 1;
-        for (constants.items[index + 1 .. end]) |duplicate| {
-            try dropped.append(allocator, .{ .kind = .constant, .name = duplicate.name, .reason = "the declaration duplicates an earlier definition." });
-        }
-        index = end;
+    for (kept_constants) |constant| {
         var row = constant;
         row.id = @intCast(constant_rows.items.len + 1);
         try constant_rows.append(allocator, row);

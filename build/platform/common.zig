@@ -67,17 +67,6 @@ pub const capabilities = .{ "sha256", "sha1", "hmac", "pbkdf2", "adler32", "xxh3
 
 pub const KernelIsa = enum { detected, extended };
 
-pub fn KindedUnit(comptime Kind: type) type {
-    return struct {
-        name: []const u8,
-        kind: Kind,
-    };
-}
-
-pub const SingleUnit = struct {
-    name: []const u8,
-};
-
 pub fn putCapability(options: *std.Build.Step.Options, comptime capability: []const u8, selected: Implementation, portable_flag: bool) void {
     options.addOption(Implementation, capability ++ "_impl", selected);
     options.addOption(bool, capability ++ "_portable", portable_flag);
@@ -160,13 +149,16 @@ fn foreignModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     return pair;
 }
 
-pub fn attachForeignSurface(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, surface: Foreign) void {
-    const pair = buildForeignModules(b, target, optimize, surface);
+fn attachPair(module: *std.Build.Module, pair: ForeignModules) void {
     module.addImport("foreign_descriptors", pair.generated);
     module.addImport("descriptor", pair.descriptor);
     module.addImport("tlv", pair.tlv);
     module.addImport("adapter", pair.adapter);
     module.addImport("foreign_adapters", pair.adapters);
+}
+
+pub fn attachForeignSurface(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, surface: Foreign) void {
+    attachPair(module, buildForeignModules(b, target, optimize, surface));
 }
 
 fn buildForeignModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, foreign: ?Foreign) ForeignModules {
@@ -237,12 +229,7 @@ pub fn targetForeign(b: *std.Build, ctx: *const Settings, target: std.Build.Reso
 }
 
 pub fn attachForeign(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ctx: *const Settings) void {
-    const pair = foreignModules(b, target, optimize, ctx);
-    module.addImport("foreign_descriptors", pair.generated);
-    module.addImport("descriptor", pair.descriptor);
-    module.addImport("tlv", pair.tlv);
-    module.addImport("adapter", pair.adapter);
-    module.addImport("foreign_adapters", pair.adapters);
+    attachPair(module, foreignModules(b, target, optimize, ctx));
 }
 
 pub const Settings = struct {
@@ -385,28 +372,6 @@ pub fn addGenerated(b: *std.Build) Generated {
         .module_map = files.add("module.modulemap", render.module_map),
         .framework_module_map = files.add("module.framework.modulemap", render.framework_module_map),
     };
-}
-
-pub fn addHostLibraries(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
-    portable: bool,
-    options: *std.Build.Module,
-) HostLibraries {
-    return addHostLibrariesWithOptions(b, target, optimize, portable, options, null, .{});
-}
-
-pub fn addHostLibrariesWithOptions(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
-    portable: bool,
-    options: *std.Build.Module,
-    sanitize_c: ?std.zig.SanitizeC,
-    demand: providers.Demand,
-) HostLibraries {
-    return addHostLibrariesFull(b, target, optimize, portable, options, sanitize_c, demand, null);
 }
 
 pub fn addHostLibrariesFull(
