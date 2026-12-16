@@ -475,6 +475,11 @@ const LocateCtx = struct {
     ordinal: usize = 0,
     target_entry: ?Entry = null,
     group: GroupTracker = .{},
+
+    pub fn complete(self: *const LocateCtx) bool {
+        if (self.target_entry) |entry| return entry.method != 0;
+        return false;
+    }
 };
 
 fn locateVisit(ctx: *LocateCtx, entry: Entry) Exception!void {

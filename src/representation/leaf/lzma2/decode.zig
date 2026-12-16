@@ -56,7 +56,7 @@ fn decodeCore(
             const payload = staging[0..@as(usize, chunk.unpacked)];
             try wire.readExact(reader, payload);
             if (comptime !in_place) try wire.writeBytes(destination, payload);
-            for (payload) |byte| try decoder.feedByte(byte);
+            try decoder.feedBytes(payload);
         } else {
             if (chunk.properties) |shape| {
                 decoder.setProperties(.{

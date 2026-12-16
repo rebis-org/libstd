@@ -4,7 +4,7 @@ pub const Forward = struct {
     buf: []u8,
     pos: usize,
     acc: u64 = 0,
-    acc_bits: u5 = 0,
+    acc_bits: u6 = 0,
 
     pub fn init(buf: []u8) Forward {
         return .{ .buf = buf, .pos = 0 };
@@ -14,6 +14,13 @@ pub const Forward = struct {
         if (count == 0) return;
         self.acc = (self.acc << count) | (value & ((@as(u64, 1) << count) - 1));
         self.acc_bits += count;
+        while (self.acc_bits >= 32 and self.pos + 4 <= self.buf.len) {
+            const top: u32 = @truncate(self.acc >> @intCast(self.acc_bits - 32));
+            std.mem.writeInt(u32, self.buf[self.pos..][0..4], top, .big);
+            self.pos += 4;
+            self.acc_bits -= 32;
+            self.acc &= (@as(u64, 1) << self.acc_bits) - 1;
+        }
         while (self.acc_bits >= 8) {
             if (self.pos >= self.buf.len) return error.OutOfSpace;
             self.acc_bits -= 8;
@@ -47,19 +54,36 @@ pub const Forward = struct {
             const shift: u3 = @intCast(8 - rest);
             const low_mask: u8 = lowMask(@intCast(8 - rest));
             var carry: u8 = 0;
-            for (0..data) |i| {
-                const cur = self.buf[i];
-                self.buf[i] = carry | (cur >> shift);
+            const low_repeat: u64 = ((@as(u64, 1) << @intCast(rest)) - 1) * 0x0101_0101_0101_0101;
+            const high_repeat: u64 = ~low_repeat;
+            var i: usize = 0;
+            while (i + 8 <= data) : (i += 8) {
+                const w = std.mem.readInt(u64, self.buf[i..][0..8], .little);
+                const shifted = ((w >> shift) & low_repeat) | ((w << @intCast(8 + rest)) & high_repeat) | @as(u64, carry);
+                std.mem.writeInt(u64, self.buf[i..][0..8], shifted, .little);
+                carry = @intCast(((w >> 56) & low_mask) << @intCast(rest));
+            }
+            for (i..data) |j| {
+                const cur = self.buf[j];
+                self.buf[j] = carry | (cur >> shift);
                 carry = (cur & low_mask) << @intCast(rest);
             }
             self.buf[0] |= @as(u8, 1) << @intCast(rest);
         }
         var lo: usize = 0;
-        var hi: usize = data - 1;
-        while (lo < hi) : ({
-            lo += 1;
-            hi -= 1;
-        }) std.mem.swap(u8, &self.buf[lo], &self.buf[hi]);
+        var hi: usize = data;
+        while (lo < hi and hi - lo >= 8) {
+            hi -= 8;
+            const w_lo = std.mem.readInt(u64, self.buf[lo..][0..8], .little);
+            const w_hi = std.mem.readInt(u64, self.buf[hi..][0..8], .little);
+            std.mem.writeInt(u64, self.buf[lo..][0..8], @byteSwap(w_hi), .little);
+            std.mem.writeInt(u64, self.buf[hi..][0..8], @byteSwap(w_lo), .little);
+            lo += 8;
+        }
+        var tail: usize = 0;
+        while (lo < hi and tail < (hi - lo) / 2) : (tail += 1) {
+            std.mem.swap(u8, &self.buf[lo + tail], &self.buf[hi - 1 - tail]);
+        }
         return self.buf[0..out_len];
     }
 };

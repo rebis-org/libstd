@@ -50,9 +50,10 @@ pub const Archive = struct {
         if (multi and target_size > limits.decoded_bytes) return error.ResourceException;
         const target = if (multi) try workspace.take(u8, target_size) else output;
         const pack_size = std.math.cast(usize, folder.pack_size) orelse return error.ResourceException;
-        const packed_data = try workspace.take(u8, pack_size);
-        try readAt(self.data, folder.pack_offset, packed_data);
-        const decrypted = try seal.decrypt(folder.encrypted, folder.cipher, packed_data, workspace, options);
+        const pack_start = std.math.cast(usize, folder.pack_offset) orelse return error.DataException;
+        const pack_end = try bounds.addUsize(pack_start, pack_size);
+        if (pack_end > self.data.len) return error.DataException;
+        const decrypted = try seal.decrypt(folder.encrypted, folder.cipher, self.data[pack_start..pack_end], workspace, options);
         if (folder.bcj2) {
             const written = try decodeBcj2Folder(folder, decrypted, target, workspace, limits, options.provider);
             if (written != target.len) return error.DataException;
@@ -149,8 +150,10 @@ fn decodeEncodedHeader(archive_data: []const u8, cursor: *binary.ReadCursor, wor
     if (unpack_size > limits.metadata_records) return error.ResourceException;
     const pack_size = std.math.cast(usize, folder.pack_size) orelse return error.ResourceException;
     if (pack_size > limits.encoded_bytes) return error.ResourceException;
-    const packed_data = try workspace.take(u8, pack_size);
-    try readAt(archive_data, folder.pack_offset, packed_data);
+    const pack_start = std.math.cast(usize, folder.pack_offset) orelse return error.DataException;
+    const pack_end = try bounds.addUsize(pack_start, pack_size);
+    if (pack_end > archive_data.len) return error.DataException;
+    const packed_data = archive_data[pack_start..pack_end];
     if (streams.pack_crcs.len == 1) {
         if (streams.pack_crcs[0]) |expected| {
             if (checksum.crc32With(options.provider, packed_data) != expected) return error.IntegrityException;
@@ -161,15 +164,18 @@ fn decodeEncodedHeader(archive_data: []const u8, cursor: *binary.ReadCursor, wor
         if (folder.encrypted and options.failure_cause.* == .none) options.failure_cause.* = .wrong_password;
         return err;
     };
-    if (folder.folder_crc) |expected| {
-        if (checksum.crc32With(options.provider, output) != expected) {
-            if (folder.encrypted) options.failure_cause.* = .wrong_password;
-            return error.IntegrityException;
+    const folder_crc_expected = folder.folder_crc;
+    const substream_crc_expected: ?u32 = if (folder.substream_crcs.len == 1) folder.substream_crcs[0] else null;
+    if (folder_crc_expected != null or substream_crc_expected != null) {
+        const actual_crc = checksum.crc32With(options.provider, output);
+        if (folder_crc_expected) |expected| {
+            if (actual_crc != expected) {
+                if (folder.encrypted) options.failure_cause.* = .wrong_password;
+                return error.IntegrityException;
+            }
         }
-    }
-    if (folder.substream_crcs.len == 1) {
-        if (folder.substream_crcs[0]) |expected| {
-            if (checksum.crc32With(options.provider, output) != expected) {
+        if (substream_crc_expected) |expected| {
+            if (actual_crc != expected) {
                 if (folder.encrypted) options.failure_cause.* = .wrong_password;
                 return error.IntegrityException;
             }

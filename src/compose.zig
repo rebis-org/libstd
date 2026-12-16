@@ -62,7 +62,7 @@ fn allocStateStorage(allocator: std.mem.Allocator) ![]u8 {
 
 fn decodeKernel(allocator: std.mem.Allocator, compressed: []const u8, budgets: sessions.Budgets, expect_budget_failure: bool) !?DecodeOutcome {
     const storage = try allocStateStorage(allocator);
-    var session = try drivers.gzipDecodeSession(storage, budgets, .onprem);
+    var session = try drivers.gzipDecodeSession(storage, budgets, gzip.default_provider);
     var output: std.ArrayList(u8) = .empty;
     var steps: usize = 0;
     var pos: usize = 0;
@@ -91,7 +91,7 @@ fn decodeKernel(allocator: std.mem.Allocator, compressed: []const u8, budgets: s
 
 fn decodeBypass(allocator: std.mem.Allocator, compressed: []const u8) !DecodeOutcome {
     const storage = try allocStateStorage(allocator);
-    const state = try drivers.gzipDecodeInit(storage, .{}, .onprem);
+    const state = try drivers.gzipDecodeInit(storage, .{}, gzip.default_provider);
     var output: std.ArrayList(u8) = .empty;
     var steps: usize = 0;
     var pos: usize = 0;
@@ -156,7 +156,7 @@ pub fn main(init: std.process.Init) !void {
     check(budget_limited == null, "The decoded budget trips mid-stream");
 
     const storage = try allocStateStorage(allocator);
-    var session = try drivers.gzipDecodeSession(storage, .{}, .onprem);
+    var session = try drivers.gzipDecodeSession(storage, .{}, gzip.default_provider);
     session.destroy();
     session.destroy();
     const after_destroy = session.step(compressed, &.{}, false);
@@ -191,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
 
     {
         const pipe_storage = try allocStateStorage(allocator);
-        var pipe_session = try drivers.gzipDecodeSession(pipe_storage, .{}, .onprem);
+        var pipe_session = try drivers.gzipDecodeSession(pipe_storage, .{}, gzip.default_provider);
         var upper: std.ArrayList(u8) = .empty;
         var pos: usize = 0;
         while (true) {
@@ -213,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
     }
     {
         const cancel_storage = try allocStateStorage(allocator);
-        var cancel_session = try drivers.gzipDecodeSession(cancel_storage, .{}, .onprem);
+        var cancel_session = try drivers.gzipDecodeSession(cancel_storage, .{}, gzip.default_provider);
         var prefix: std.ArrayList(u8) = .empty;
         var pos: usize = 0;
         var steps: usize = 0;
@@ -234,8 +234,8 @@ pub fn main(init: std.process.Init) !void {
     {
         const reent_a = try allocStateStorage(allocator);
         const reent_b = try allocStateStorage(allocator);
-        var session_a = try drivers.gzipDecodeSession(reent_a, .{}, .onprem);
-        const state_b = try drivers.gzipDecodeInit(reent_b, .{}, .onprem);
+        var session_a = try drivers.gzipDecodeSession(reent_a, .{}, gzip.default_provider);
+        const state_b = try drivers.gzipDecodeInit(reent_b, .{}, gzip.default_provider);
         var out_a: std.ArrayList(u8) = .empty;
         var out_b: std.ArrayList(u8) = .empty;
         var pos_a: usize = 0;

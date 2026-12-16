@@ -7,29 +7,75 @@ const spec = @import("spec.zig");
 const DecodeError = errors.DecodeError;
 
 pub const Table = struct {
+    pub const root_bits: u6 = 8;
+    pub const root_size: usize = 1 << root_bits;
+
     count: [16]u32 = @splat(0),
     symbols: []u16 = &.{},
     single: u16 = std.math.maxInt(u16),
+    root: [root_size]u32 = @splat(0),
 
-    pub fn decode(self: *const Table, reader: *bits.Slice) DecodeError!u16 {
-        if (self.single != std.math.maxInt(u16)) return self.single;
+    pub fn buildRoot(self: *Table) void {
+        self.root = @splat(0);
+        if (self.single != std.math.maxInt(u16)) return;
+        var code: u32 = 0;
+        var index: u32 = 0;
+        for (1..16) |len| {
+            const n = self.count[len];
+            if (len <= root_bits) {
+                const base_shift: u5 = @intCast(16 - len);
+                const step: u32 = @as(u32, 1) << @intCast(len);
+                for (0..n) |k| {
+                    const symbol_code: u32 = code + @as(u32, @intCast(k));
+                    const reversed: u32 = @bitReverse(@as(u16, @intCast(symbol_code)));
+                    const base: u32 = reversed >> base_shift;
+                    const entry: u32 = @as(u32, self.symbols[index + k]) | (@as(u32, @intCast(len)) << 16) | (1 << 24);
+                    var slot = base;
+                    while (slot < root_size) : (slot += step) self.root[slot] = entry;
+                }
+            }
+            code = (code + n) << 1;
+            index += n;
+        }
+    }
+
+    pub fn peekDecode(self: *const Table, reader: anytype) DecodeError!?u16 {
+        const root_peek = reader.peekUpTo(root_bits);
+        const root_entry = self.root[@intCast(root_peek.bits & (root_size - 1))];
+        if (root_entry & (1 << 24) != 0) {
+            const root_len: u6 = @intCast((root_entry >> 16) & 0x3f);
+            if (root_len <= root_peek.n) {
+                reader.drop(root_len);
+                return @truncate(root_entry);
+            }
+        }
+        const peeked = reader.peekUpTo(15);
+        const peeked_bits: u64 = peeked.bits;
         var code: u32 = 0;
         var first: u32 = 0;
         var index: u32 = 0;
         var len: u32 = 1;
-        while (len <= 15) : (len += 1) {
-            code |= try reader.readBit();
+        while (len <= 15 and len <= peeked.n) : (len += 1) {
+            const shift: u5 = @intCast(len - 1);
+            code = (code << 1) | @as(u32, @intCast((peeked_bits >> shift) & 1));
             const n = self.count[len];
             if (code -% first < n) {
                 const slot = index + (code - first);
                 if (slot >= self.symbols.len) return error.DataException;
+                reader.drop(@intCast(len));
                 return self.symbols[slot];
             }
             index += n;
             first = (first + n) << 1;
-            code <<= 1;
         }
-        return error.DataException;
+        if (peeked.n == 15) return error.DataException;
+        return null;
+    }
+
+    pub fn decode(self: *const Table, reader: *bits.Slice) DecodeError!u16 {
+        if (self.single != std.math.maxInt(u16)) return self.single;
+        const symbol = try self.peekDecode(reader);
+        return symbol orelse return error.DataException;
     }
 };
 

@@ -32,6 +32,5 @@ pub fn archiveSize(entries: []const Entry, scratch: []u8) Exception!u64 {
 
 pub fn encode(entries: []const Entry, output: []u8, scratch: []u8) Exception!usize {
     const storage = try workspace.writer(scratch);
-    const prepared = try write.prepare(entries, storage);
-    return write.emit(&prepared, output, storage);
+    return write.encode(entries, output, storage);
 }

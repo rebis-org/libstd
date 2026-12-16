@@ -230,7 +230,7 @@ const Xz = struct {
             if (chunk.kind == .copy_reset) self.decoder[0].resetDictionary();
             const payload = self.reader.take(chunk.payloadSize()) catch return error.DataException;
             @memcpy(self.serve[0..unpacked], payload);
-            for (payload) |byte| try self.decoder[0].feedByte(byte);
+            try self.decoder[0].feedBytes(payload);
         } else {
             if (chunk.properties) |shape| {
                 self.decoder[0].setProperties(.{

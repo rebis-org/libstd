@@ -125,7 +125,9 @@ fn encodeCore(input: []const u8, writer: *std.Io.Writer, scratch: []u8, options:
 }
 
 fn isChunkCompressible(chunk: []const u8, estimate_scratch: []u8, properties: lzma.Properties, options: model.Options) bool {
-    const estimate = lzma.estimatedSize(chunk, estimate_scratch, .{
+    if (chunk.len == 0) return false;
+    const limit = @min(wire.max_packed, chunk.len - 1);
+    const estimate = lzma.estimatedSizeCapped(chunk, estimate_scratch, .{
         .properties = properties,
         .unpack_size = chunk.len,
         .marker_required = false,
@@ -134,8 +136,8 @@ fn isChunkCompressible(chunk: []const u8, estimate_scratch: []u8, properties: lz
         .lazy = false,
         .nice_len = 32,
         .match_finder = .hash_chain,
-    }) catch return false;
-    return estimate <= wire.max_packed and estimate < chunk.len;
+    }, limit) catch return false;
+    return estimate <= limit;
 }
 
 fn writeCopyChunk(writer: *std.Io.Writer, chunk: []const u8, reset_dictionary: bool) Exception!void {

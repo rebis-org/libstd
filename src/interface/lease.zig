@@ -22,6 +22,7 @@ pub const Registry = struct {
     next_token: u64 = 1,
 
     pub fn init(storage: []Slot) Registry {
+        @memset(std.mem.sliceAsBytes(storage), 0);
         return .{ .slots = storage };
     }
 

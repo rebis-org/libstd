@@ -174,6 +174,9 @@ pub const Parser = struct {
     }
 
     fn walk(self: *Parser, reader: anytype, tree: *const table.Table) Status!u16 {
+        if (!self.walk_state.active and tree.single == std.math.maxInt(u16)) {
+            if (try tree.peekDecode(reader)) |symbol| return symbol;
+        }
         if (!self.walk_state.active) {
             if (tree.single != std.math.maxInt(u16)) return tree.single;
             self.walk_state = .{ .active = true };
@@ -576,6 +579,7 @@ pub const Parser = struct {
                     offset[length] += 1;
                 }
             }
+            code.buildRoot();
         }
         tree.lengths_table = tree.result.?;
         tree.sym_count = 0;
@@ -635,6 +639,7 @@ pub const Parser = struct {
             }
         }
         for (0..tree.nsym) |index| target.symbols[index] = saved[order[index]];
+        target.buildRoot();
         tree.phase = .done;
     }
 
@@ -710,6 +715,7 @@ pub const Parser = struct {
             }
         }
         target.count = counts;
+        target.buildRoot();
         tree.phase = .done;
     }
 };

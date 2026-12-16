@@ -13,37 +13,46 @@ const meta_block_cap = 1 << 20;
 const BitWriter = struct {
     out: []u8,
     pos: usize = 0,
-    mask: u8 = 0,
+    acc: u64 = 0,
+    nbits: u6 = 0,
+    counted: usize = 0,
     count_only: bool = false,
 
     fn writeBit(self: *BitWriter, bit: u32) EncodeError!void {
-        if (self.mask == 0) {
-            if (!self.count_only) {
-                if (self.pos >= self.out.len) return error.CapacityException;
-                self.out[self.pos] = 0;
-            }
-            self.mask = 1;
-        }
-        if (bit != 0 and !self.count_only) self.out[self.pos] |= self.mask;
-        self.mask <<= 1;
-        if (self.mask == 0) self.pos += 1;
+        try self.writeBits(bit, 1);
     }
 
-    fn writeBits(self: *BitWriter, value: u32, n: u5) EncodeError!void {
-        var i: u5 = 0;
-        while (i < n) : (i += 1) {
-            try self.writeBit((value >> i) & 1);
+    fn writeBits(self: *BitWriter, value: u32, n: u6) EncodeError!void {
+        if (self.count_only) {
+            self.counted += n;
+            return;
         }
+        const masked: u64 = if (n >= 32) value else value & ((@as(u64, 1) << n) - 1);
+        self.acc |= masked << self.nbits;
+        self.nbits += n;
+        while (self.nbits >= 8) {
+            if (self.pos >= self.out.len) return error.CapacityException;
+            self.out[self.pos] = @truncate(self.acc);
+            self.pos += 1;
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+        if (self.nbits != 0 and self.pos >= self.out.len) return error.CapacityException;
     }
 
     fn alignToByte(self: *BitWriter) void {
-        if (self.mask != 0) {
-            self.mask = 0;
+        if (self.count_only) return;
+        if (self.nbits != 0) {
+            std.debug.assert(self.pos < self.out.len);
+            self.out[self.pos] = @truncate(self.acc);
             self.pos += 1;
+            self.acc = 0;
+            self.nbits = 0;
         }
     }
 
     fn finish(self: *BitWriter) usize {
+        if (self.count_only) return (self.counted + 7) / 8;
         self.alignToByte();
         return self.pos;
     }
@@ -205,10 +214,9 @@ fn canonicalCodes(lens: []const u8, codes: []u16) void {
 }
 
 fn writeSymbol(writer: *BitWriter, code: u16, len: u8) EncodeError!void {
-    var i: u8 = 0;
-    while (i < len) : (i += 1) {
-        try writer.writeBit((code >> @intCast(len - 1 - i)) & 1);
-    }
+    if (len == 0) return;
+    const reversed: u32 = @bitReverse(code) >> @intCast(16 - len);
+    try writer.writeBits(reversed, @intCast(len));
 }
 
 fn writePrefixCode(writer: *BitWriter, lens: []u8, alphabet: usize) EncodeError!bool {

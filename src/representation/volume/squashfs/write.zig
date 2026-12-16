@@ -239,7 +239,7 @@ fn appendInode(meta: anytype, node: *const Node, plan: *const Plan) Exception!vo
             for (0..take) |step| {
                 wire.putU32(&chunk, step * 4, plan.block_heads[node.block_base + index + step]);
             }
-            try meta.append(chunk[0 .. take * 4]);
+            try meta.append(chunk[0 .. @as(usize, take) * 4]);
             index += take;
         }
     } else {
@@ -255,14 +255,15 @@ fn appendInode(meta: anytype, node: *const Node, plan: *const Plan) Exception!vo
     }
 }
 
-fn traverse(comptime store: bool, plan: anytype, storage: *workspace.WriterStorage, sink: anytype) Exception!void {
-    const Sink = @TypeOf(sink.*);
+const TraverseMode = enum { measure, emit };
+
+fn traverse(comptime mode: TraverseMode, plan: anytype, storage: *workspace.WriterStorage, sink: anytype) Exception!void {
     var data_pos: u64 = wire.super_size;
     for (plan.order) |ni| {
         const node = &plan.nodes[ni];
         if (node.kind != .file) continue;
-        if (comptime store) {
-            if (data_pos != node.data_offset) return error.InternalException;
+        if (comptime mode == .emit) {
+            if (node.data_offset != data_pos) return error.InternalException;
         } else {
             node.data_offset = data_pos;
         }
@@ -272,59 +273,19 @@ fn traverse(comptime store: bool, plan: anytype, storage: *workspace.WriterStora
             const take = @min(@as(usize, wire.block_size_default), node.data.len - index);
             const raw = node.data[index..][0..take];
             const block = try blockFrame(storage, raw);
-            if (comptime store) {
+            if (comptime mode == .emit) {
                 if (block.head != plan.block_heads[node.block_base + block_index]) return error.InternalException;
-                try sink.write(block.bytes);
             } else {
                 plan.block_heads[node.block_base + block_index] = block.head;
             }
+            try sink.write(block.bytes);
             data_pos = try bounds.addU64(data_pos, block.disk);
             index += take;
         }
     }
-    if (comptime store) {
-        if (data_pos != plan.inode_table_start) return error.InternalException;
-    } else {
-        plan.data_total = data_pos - wire.super_size;
-    }
+    plan.data_total = data_pos - wire.super_size;
 
-    if (comptime store) {
-        var inode_meta = MetaWriter(Sink).init(
-            storage.inode_buf[0..],
-            storage.stage[0..wire.metadata_size],
-            storage.zstd_ws[0..],
-            sink,
-        );
-        for (plan.write_order) |ni| {
-            const node = &plan.nodes[ni];
-            const place = try inode_meta.place();
-            if (place.rel != node.inode_rel or place.off != node.inode_off) return error.InternalException;
-            try appendInode(&inode_meta, node, plan);
-        }
-        try inode_meta.finish();
-        if (inode_meta.disk != plan.inode_disk) return error.InternalException;
-        if (@as(u64, sink.pos) != plan.dir_table_start) return error.InternalException;
-
-        var dir_meta = MetaWriter(Sink).init(
-            storage.dir_buf[0..],
-            storage.stage[0..wire.metadata_size],
-            storage.zstd_ws[0..],
-            sink,
-        );
-        for (plan.write_order) |ni| {
-            const node = &plan.nodes[ni];
-            if (node.kind != .dir) continue;
-            if (node.child_count != 0) {
-                const place = try dir_meta.place();
-                if (place.rel != node.dir_start or place.off != node.dir_offset) return error.InternalException;
-            }
-            const written = try appendDir(&dir_meta, node, plan);
-            if (written != node.dir_size) return error.InternalException;
-        }
-        try dir_meta.finish();
-        if (dir_meta.disk != plan.dir_disk) return error.InternalException;
-        if (@as(u64, sink.pos) != plan.id_start) return error.InternalException;
-    } else {
+    {
         var null_sink = NullSink{};
         var inode_meta = MetaWriter(NullSink).init(
             storage.inode_buf[0..],
@@ -370,6 +331,42 @@ fn traverse(comptime store: bool, plan: anytype, storage: *workspace.WriterStora
         const high = std.math.mul(u64, plan.nodes[0].inode_rel, 1 << 16) catch return error.UnsupportedException;
         plan.root_ref = high | plan.nodes[0].inode_off;
     }
+    if (comptime mode == .measure) return;
+    const Sink = @TypeOf(sink.*);
+    var inode_meta = MetaWriter(Sink).init(
+        storage.inode_buf[0..],
+        storage.stage[0..wire.metadata_size],
+        storage.zstd_ws[0..],
+        sink,
+    );
+    for (plan.write_order) |ni| {
+        const node = &plan.nodes[ni];
+        const place = try inode_meta.place();
+        if (place.rel != node.inode_rel or place.off != node.inode_off) return error.InternalException;
+        try appendInode(&inode_meta, node, plan);
+    }
+    try inode_meta.finish();
+    if (inode_meta.disk != plan.inode_disk) return error.InternalException;
+    if (@as(u64, sink.pos) != plan.dir_table_start) return error.InternalException;
+    var dir_meta = MetaWriter(Sink).init(
+        storage.dir_buf[0..],
+        storage.stage[0..wire.metadata_size],
+        storage.zstd_ws[0..],
+        sink,
+    );
+    for (plan.write_order) |ni| {
+        const node = &plan.nodes[ni];
+        if (node.kind != .dir) continue;
+        if (node.child_count != 0) {
+            const place = try dir_meta.place();
+            if (place.rel != node.dir_start or place.off != node.dir_offset) return error.InternalException;
+        }
+        const written = try appendDir(&dir_meta, node, plan);
+        if (written != node.dir_size) return error.InternalException;
+    }
+    try dir_meta.finish();
+    if (dir_meta.disk != plan.dir_disk) return error.InternalException;
+    if (@as(u64, sink.pos) != plan.id_start) return error.InternalException;
 }
 
 fn build(entries: []const Entry, alloc: std.mem.Allocator) Exception!Plan {
@@ -430,7 +427,7 @@ pub fn prepare(entries: []const Entry, storage: *workspace.WriterStorage) Except
     const alloc = fba.allocator();
     var built = try build(entries, alloc);
     var null_sink = NullSink{};
-    try traverse(false, &built, storage, &null_sink);
+    try traverse(.measure, &built, storage, &null_sink);
     return built;
 }
 
@@ -448,10 +445,14 @@ fn writeIdTable(sink: anytype, built: *const Plan) Exception!void {
     try sink.write(&index);
 }
 
-pub fn emit(built: *const Plan, output: []u8, storage: *workspace.WriterStorage) Exception!usize {
+pub fn encode(entries: []const Entry, output: []u8, storage: *workspace.WriterStorage) Exception!usize {
+    var fba = std.heap.FixedBufferAllocator.init(storage.plan[0..]);
+    const alloc = fba.allocator();
+    var built = try build(entries, alloc);
+    var null_sink = NullSink{};
+    try traverse(.measure, &built, storage, &null_sink);
     const total = std.math.cast(usize, built.total) orelse return error.CapacityException;
     if (output.len < total) return error.CapacityException;
-    var sink = Store{ .bytes = output };
     const super = wire.Super{
         .inode_count = @intCast(built.nodes.len),
         .block_size = wire.block_size_default,
@@ -466,9 +467,10 @@ pub fn emit(built: *const Plan, output: []u8, storage: *workspace.WriterStorage)
         .lookup_table_start = wire.invalid64,
     };
     super.write(output[0..wire.super_size]);
+    var sink = Store{ .bytes = output };
     sink.pos = @intCast(wire.super_size);
-    try traverse(true, built, storage, &sink);
-    try writeIdTable(&sink, built);
+    try traverse(.emit, &built, storage, &sink);
+    try writeIdTable(&sink, &built);
     if (sink.pos != total) return error.InternalException;
     return total;
 }

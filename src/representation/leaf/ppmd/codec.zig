@@ -46,6 +46,10 @@ pub const variant_h = struct {
         return writer.end;
     }
 
+    pub fn encodedSizeBound(input_len: usize) usize {
+        return (input_len *| ((order_max + 2) * 4 + 8)) +| 16384;
+    }
+
     pub fn decodedSize(input: []const u8, scratch: []u8, options: Options) Exception!usize {
         _ = input;
         _ = scratch;

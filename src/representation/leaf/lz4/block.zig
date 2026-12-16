@@ -236,7 +236,11 @@ fn emitSequence(input: []const u8, output: []u8, op_start: usize, anchor: usize,
     } else {
         output[token_pos] = @as(u8, @intCast(lit_len)) << 4;
     }
-    @memcpy(output[op .. op + lit_len], input[anchor..ip]);
+    if (lit_len <= 64) {
+        kernels.copyShort16(output[op .. op + lit_len], input[anchor..ip]);
+    } else {
+        @memcpy(output[op .. op + lit_len], input[anchor..ip]);
+    }
     op += lit_len;
     std.mem.writeInt(u16, output[op..][0..2], @intCast(ip - match_index), .little);
     op += 2;
@@ -261,7 +265,11 @@ fn emitLastLiterals(literals: []const u8, output: []u8, op_start: usize) usize {
         output[op] = @as(u8, @intCast(lit_len)) << 4;
         op += 1;
     }
-    @memcpy(output[op .. op + lit_len], literals);
+    if (lit_len <= 64) {
+        kernels.copyShort16(output[op .. op + lit_len], literals);
+    } else {
+        @memcpy(output[op .. op + lit_len], literals);
+    }
     return op + lit_len;
 }
 
@@ -279,6 +287,8 @@ pub fn decompressBlock(input: []const u8, output: []u8, prefix: []const u8) erro
         if (output.len - op < lit_len) return error.OutputTooSmall;
         if (lit_len <= 16 and input.len - ip >= 16 and output.len - op >= 16) {
             output[op..][0..16].* = input[ip..][0..16].*;
+        } else if (lit_len <= 64) {
+            kernels.copyShort16(output[op .. op + lit_len], input[ip .. ip + lit_len]);
         } else {
             @memcpy(output[op .. op + lit_len], input[ip .. ip + lit_len]);
         }

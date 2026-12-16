@@ -212,6 +212,40 @@ inline fn matchedLiteralPrice(probs: []const Prob, literal: u8, match_byte: u8) 
     return price;
 }
 
+inline fn fillTreePrices(comptime num_bits: u5, probs: []const Prob, out: []u32) void {
+    var node_price: [512]u32 = undefined;
+    node_price[1] = 0;
+    const internal: usize = @as(usize, 1) << num_bits;
+    for (1..internal) |node| {
+        node_price[2 * node] = node_price[node] + bitPrice(probs[node], 0);
+        node_price[2 * node + 1] = node_price[node] + bitPrice(probs[node], 1);
+    }
+    for (0..internal) |symbol| out[symbol] = node_price[internal + symbol];
+}
+
+fn fillLengthPrices(model_: model.LengthModel, position_state: u32, out: []u32) void {
+    var low_prices: [8]u32 = undefined;
+    fillTreePrices(3, model_.low[position_state * (1 << 3) ..][0..(1 << 3)], &low_prices);
+    var mid_prices: [8]u32 = undefined;
+    fillTreePrices(3, model_.mid[position_state * (1 << 3) ..][0..(1 << 3)], &mid_prices);
+    var high_prices: [256]u32 = undefined;
+    fillTreePrices(8, model_.high[0..256], &high_prices);
+    const choice0_zero = bitPrice(model_.choice[0], 0);
+    const choice0_one = bitPrice(model_.choice[0], 1);
+    const choice1_zero = bitPrice(model_.choice[1], 0);
+    const choice1_one = bitPrice(model_.choice[1], 1);
+    var raw: u32 = 0;
+    while (raw <= model.max_match_len - model.match_min_len) : (raw += 1) {
+        const length = raw + model.match_min_len;
+        out[length] = if (raw < 8)
+            choice0_zero + low_prices[raw]
+        else if (raw < 16)
+            choice0_one + choice1_zero + mid_prices[raw - 8]
+        else
+            choice0_one + choice1_one + high_prices[raw - 16];
+    }
+}
+
 fn lengthPrice(model_: model.LengthModel, position_state: u32, raw_length: u32) u32 {
     if (raw_length < 8) {
         return bitPrice(model_.choice[0], 0) + bitTreePrice(3, model_.low[position_state * (1 << 3) ..][0..(1 << 3)], raw_length);
@@ -351,6 +385,10 @@ pub const Encoder = struct {
     }
 
     pub fn estimateInput(self: *Encoder, input: []const u8) Exception!u64 {
+        return self.estimateInputCapped(input, std.math.maxInt(u64));
+    }
+
+    pub fn estimateInputCapped(self: *Encoder, input: []const u8, price_limit: u64) Exception!u64 {
         self.input = input;
         self.input_base = self.total_pos;
         var price_counter = PriceCounter{};
@@ -396,6 +434,7 @@ pub const Encoder = struct {
             else
                 .{ .distance = distance_literal, .length = 1 };
             position = try self.emit(&price_counter, position, decision, true);
+            if (price_counter.price > price_limit) break;
         }
         self.input = &.{};
         return price_counter.price;
@@ -543,19 +582,12 @@ pub const Encoder = struct {
         const length_model = self.probabilities.length(false);
         const repeat_length_model = self.probabilities.length(true);
         for (0..position_states) |position_state| {
-            var raw: u32 = 0;
-            while (raw <= model.max_match_len - model.match_min_len) : (raw += 1) {
-                const length = raw + model.match_min_len;
-                prices.length_prices[position_state][length] = lengthPrice(length_model, @intCast(position_state), raw);
-                prices.repeat_length_prices[position_state][length] = lengthPrice(repeat_length_model, @intCast(position_state), raw);
-            }
+            fillLengthPrices(length_model, @intCast(position_state), &prices.length_prices[position_state]);
+            fillLengthPrices(repeat_length_model, @intCast(position_state), &prices.repeat_length_prices[position_state]);
         }
         for (0..model.num_len_to_pos_states) |length_state| {
             const slot_probs = self.probabilities.table("pos_slot_decoders")[length_state * (1 << 6) ..][0..(1 << 6)];
-            var slot: u32 = 0;
-            while (slot < 64) : (slot += 1) {
-                prices.slot[length_state][slot] = bitTreePrice(6, slot_probs, slot);
-            }
+            fillTreePrices(6, slot_probs, &prices.slot[length_state]);
             var distance: u32 = 0;
             while (distance < model.num_full_distances) : (distance += 1) {
                 if (distance < 4) {
@@ -569,15 +601,18 @@ pub const Encoder = struct {
                     bitTreeReversePrice(direct_count, self.probabilities.table("pos_decoders")[base_distance - pos_slot ..], distance - base_distance);
             }
         }
-        var align_index: u32 = 0;
-        while (align_index < model.align_size) : (align_index += 1) {
-            prices.align_prices[align_index] = bitTreeReversePrice(model.num_align_bits, self.probabilities.table("align_decoder"), align_index);
+        {
+            var align_tmp: [model.align_size]u32 = undefined;
+            fillTreePrices(model.num_align_bits, self.probabilities.table("align_decoder")[0..model.align_size], &align_tmp);
+            for (0..model.align_size) |align_index| {
+                const reversed: u32 = @bitReverse(@as(u16, @intCast(align_index))) >> @intCast(16 - model.num_align_bits);
+                prices.align_prices[align_index] = align_tmp[reversed];
+            }
         }
         const contexts = self.properties.literalContextCount();
         for (0..contexts) |context| {
             const probs = self.probabilities.table("literal")[context * model.literal_probs_count ..][0..model.literal_probs_count];
-            var symbol: u32 = 0;
-            while (symbol < 256) : (symbol += 1) self.literal_prices[context * 256 + symbol] = literalPrice(probs, @intCast(symbol));
+            fillTreePrices(8, probs[0..256], self.literal_prices[context * 256 ..][0..256]);
         }
     }
 
@@ -1036,6 +1071,10 @@ pub fn requiredSize(input: []const u8, scratch: []u8, options: Options) Exceptio
 }
 
 pub fn estimatedSize(input: []const u8, scratch: []u8, options: Options) Exception!usize {
+    return estimatedSizeCapped(input, scratch, options, std.math.maxInt(usize));
+}
+
+pub fn estimatedSizeCapped(input: []const u8, scratch: []u8, options: Options, byte_limit: usize) Exception!usize {
     try options.properties.validate();
     var properties = options.properties;
     if (input.len < properties.dictionary_size) {
@@ -1049,7 +1088,11 @@ pub fn estimatedSize(input: []const u8, scratch: []u8, options: Options) Excepti
     probe_options.properties = properties;
     var drain = std.Io.Writer.fixed(&.{});
     var encoder = try Encoder.init(properties, &drain, scratch, probe_options);
-    const price = try encoder.estimateInput(input);
+    const payload_limit: u64 = if (byte_limit >= 6)
+        @min(@as(u64, @intCast(byte_limit - 6)), std.math.maxInt(u64) >> 13)
+    else
+        0;
+    const price = try encoder.estimateInputCapped(input, payload_limit << 13);
     const payload = std.math.cast(usize, (price + (1 << 13) - 1) >> 13) orelse return error.ResourceException;
     return payload + 6;
 }

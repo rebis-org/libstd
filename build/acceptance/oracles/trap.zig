@@ -49,7 +49,7 @@ fn scenarioUnknownLease() void {
 }
 
 fn scenarioStaleBlock() void {
-    var storage: [32]u8 = undefined;
+    var storage: [32]u8 = @splat(0);
     var tracked = block.Block.init(&storage) catch unreachable;
     const view = tracked.acquire();
     tracked.free();
@@ -57,7 +57,7 @@ fn scenarioStaleBlock() void {
 }
 
 fn scenarioDoublePoison() void {
-    var storage: [32]u8 = undefined;
+    var storage: [32]u8 = @splat(0);
     var tracked = block.Block.init(&storage) catch unreachable;
     const first = tracked.acquire();
     tracked.free();
@@ -119,7 +119,7 @@ fn scenarioCleanLease() void {
 }
 
 fn scenarioCleanBlock() void {
-    var storage: [32]u8 = undefined;
+    var storage: [32]u8 = @splat(0);
     var tracked = block.Block.init(&storage) catch unreachable;
     const view = tracked.acquire();
     tracked.free();

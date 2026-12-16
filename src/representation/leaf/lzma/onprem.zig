@@ -19,6 +19,7 @@ pub const encode = encode_impl.encode;
 pub const encodeToWriter = encode_impl.encodeToWriter;
 pub const encodedSizeBound = encode_impl.encodedSizeBound;
 pub const estimatedSize = encode_impl.estimatedSize;
+pub const estimatedSizeCapped = encode_impl.estimatedSizeCapped;
 pub const requiredSize = encode_impl.requiredSize;
 pub const encodeWorkspaceSize = encode_impl.workspaceSize;
 pub const encodeWorkspaceSizeBt = encode_impl.workspaceSizeBt;

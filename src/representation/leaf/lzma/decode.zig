@@ -102,7 +102,6 @@ pub fn DecoderOf(comptime slice_input: bool) type {
         pub fn resetDictionary(self: *Self) void {
             self.total_pos = 0;
             if (self.clear_dictionary) {
-                @memset(self.dictionary, 0);
                 self.dictionary_pos = 0;
                 self.dictionary_full = false;
             } else {
@@ -116,6 +115,34 @@ pub fn DecoderOf(comptime slice_input: bool) type {
 
         pub fn feedByte(self: *Self, byte: u8) Exception!void {
             try self.appendByte(byte);
+        }
+
+        pub fn feedBytes(self: *Self, bytes: []const u8) Exception!void {
+            if (!self.clear_dictionary) {
+                const room = self.dictionary.len - self.dictionary_pos;
+                const take = @min(room, bytes.len);
+                @memcpy(self.dictionary[self.dictionary_pos..][0..take], bytes[0..take]);
+                self.dictionary_pos += @intCast(take);
+                self.total_pos +%= @truncate(take);
+                self.decoded += take;
+                if (take < bytes.len) return error.CapacityException;
+                return;
+            }
+            var pos: usize = self.dictionary_pos;
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                const take = @min(bytes.len - offset, self.dictionary.len - pos);
+                @memcpy(self.dictionary[pos..][0..take], bytes[offset..][0..take]);
+                pos += take;
+                offset += take;
+                if (pos == self.dictionary.len) {
+                    pos = 0;
+                    self.dictionary_full = true;
+                }
+            }
+            self.dictionary_pos = @intCast(pos);
+            self.total_pos +%= @truncate(bytes.len);
+            self.decoded += bytes.len;
         }
 
         pub fn decodeToOutput(self: *Self, output: ?[]u8, unpack_size: ?u64, marker_required: bool, allow_eopm: bool) Exception!void {

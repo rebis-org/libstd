@@ -714,6 +714,25 @@ fn serveLzma2(running: *Run) Exception!void {
     return lzmaFamilyHook(lzma2, running);
 }
 
+fn tryStagingDecode(comptime Codec: type, comptime in_place: bool, running: *Run, sink_resource: anytype, input: []const u8, scratch: []u8, codec_options: Codec.Options, staging_len: usize, swallow_capacity: bool) Exception!bool {
+    const staging = try running.workspace().take(u8, staging_len);
+    const produced = blk: {
+        const result = if (in_place)
+            codecDecodeDirectInPlace(Codec, running.provider(), input, staging, scratch, codec_options)
+        else
+            codecDecodeDirect(Codec, running.provider(), input, staging, scratch, codec_options);
+        break :blk result catch |err| {
+            if (swallow_capacity and err == error.CapacityException) return false;
+            return err;
+        };
+    };
+    if (produced > running.limits().decoded_bytes) return error.ResourceException;
+    try resource.requireSinkCapacity(sink_resource, running.call(), produced);
+    try resource.commitBytesToSink(sink_resource, running.call(), staging[0..produced]);
+    running.response().byte_length = produced;
+    return true;
+}
+
 fn bufferCodecHook(comptime Codec: type, running: *Run, decode_workspace: usize, encode_workspace: usize, codec_options: Codec.Options) Exception!void {
     const provider = running.provider();
     const call = running.call();
@@ -735,31 +754,21 @@ fn bufferCodecHook(comptime Codec: type, running: *Run, decode_workspace: usize,
                 if (try codecFrameContentSize(Codec, provider, input)) |declared| {
                     const size = std.math.cast(usize, declared) orelse return error.ResourceException;
                     if (size <= limits.decoded_bytes and (std.math.add(usize, input.len, size) catch return error.ResourceException) <= limits.codec_work and size <= workspace.remaining()) {
-                        const staging = try workspace.take(u8, size);
-                        if (codecDecodeDirectInPlace(Codec, provider, input, staging, scratch, codec_options)) |produced| {
-                            if (produced > limits.decoded_bytes) return error.ResourceException;
-                            try resource.requireSinkCapacity(sink_resource, call, produced);
-                            try resource.commitBytesToSink(sink_resource, call, staging[0..produced]);
-                            response.byte_length = produced;
-                            direct_route = true;
-                        } else |err| switch (err) {
-                            error.CapacityException => {},
-                            else => return err,
-                        }
+                        direct_route = try tryStagingDecode(Codec, true, running, sink_resource, input, scratch, codec_options, size, true);
                     }
                 }
             }
             if (!direct_route and sink_resource.kind == .direct_write and resource.sinkCapacity(sink_resource) <= limits.decoded_bytes and try codecKnownOutputSize(Codec, codec_options) == null and (Codec == lzma or Codec == bzip2)) {
                 const capacity = resource.sinkCapacity(sink_resource);
                 if ((std.math.add(usize, input.len, capacity) catch return error.ResourceException) <= limits.codec_work and capacity <= workspace.remaining()) {
-                    const staging = try workspace.take(u8, capacity);
-                    if (codecDecodeDirect(Codec, provider, input, staging, scratch, codec_options)) |produced| {
-                        if (produced > limits.decoded_bytes) return error.ResourceException;
-                        try resource.requireSinkCapacity(sink_resource, call, produced);
-                        try resource.commitBytesToSink(sink_resource, call, staging[0..produced]);
-                        response.byte_length = produced;
-                        direct_route = true;
-                    } else |err| return err;
+                    direct_route = try tryStagingDecode(Codec, false, running, sink_resource, input, scratch, codec_options, capacity, false);
+                }
+            }
+            if (!direct_route and Codec == brotli and sink_resource.kind == .direct_write and try codecKnownOutputSize(Codec, codec_options) == null) {
+                const capacity = resource.sinkCapacity(sink_resource);
+                const staging_len = @min(@min(capacity, limits.decoded_bytes), workspace.remaining());
+                if (staging_len > 0 and (std.math.add(usize, input.len, staging_len) catch return error.ResourceException) <= limits.codec_work) {
+                    direct_route = try tryStagingDecode(Codec, false, running, sink_resource, input, scratch, codec_options, staging_len, true);
                 }
             }
             if (!direct_route) {

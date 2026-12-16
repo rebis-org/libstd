@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const kernels = @import("../../../common/kernels.zig");
 const exception_prim = @import("../../../common/primitive/exception.zig");
 const bits = @import("bits.zig");
 const huffman = @import("huffman.zig");
@@ -201,10 +202,7 @@ pub fn xpressDecode(input: []const u8, output: []u8) Exception!void {
         const off: usize = @intCast(offset);
         if (off > op or off == 0) return error.DataException;
         if (length > output.len - op) return error.DataException;
-        var i: usize = 0;
-        while (i < length) : (i += 1) {
-            output[op + i] = output[op - off + i];
-        }
+        kernels.copyMatch(output, op, @intCast(off), @intCast(length));
         op += length;
     }
 }
