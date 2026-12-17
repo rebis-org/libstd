@@ -20,7 +20,8 @@ pub fn addReference(
     });
     var files = std.ArrayList([]const u8).empty;
     var lines = std.mem.splitScalar(u8, sources_file, '\n');
-    while (lines.next()) |line| {
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
         files.append(b.allocator, line) catch @panic("oom");
     }
@@ -35,11 +36,17 @@ pub fn addReference(
     });
     module.addIncludePath(b.path("vendor/7zip/CPP"));
     module.addIncludePath(b.path("build/acceptance/benchmark/ref"));
+    if (target.result.os.tag == .windows) module.linkSystemLibrary("oleaut32", .{ .use_pkg_config = .no });
     const lib = b.addLibrary(.{
         .name = "sevenzip",
         .root_module = module,
         .linkage = .dynamic,
     });
+    const apply_patch = b.addSystemCommand(&.{
+        "sh",                                                                                                        "-c",
+        "git -C vendor/7zip checkout -- C/Sha512.c && git -C vendor/7zip apply ../../patch/7zip/Sha512.stdio.patch",
+    });
+    lib.step.dependOn(&apply_patch.step);
     b.installArtifact(lib);
     exe.root_module.linkLibrary(lib);
     return lib;

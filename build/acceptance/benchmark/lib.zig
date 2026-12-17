@@ -19,8 +19,6 @@ extern fn lzma_stream_buffer_decode(memlimit: ?*u64, flags: u32, allocator: ?*an
 extern fn FL2_compress(destination: [*]u8, destination_capacity: usize, source: [*]const u8, source_size: usize, compressionLevel: c_int) usize;
 extern fn FL2_decompress(destination: [*]u8, destination_capacity: usize, source: [*]const u8, source_size: usize) usize;
 extern fn FL2_isError(code: usize) c_uint;
-// The zlib uLong length parameters are 8 bytes on LP64 targets.
-// A narrower type would write past the caller's slot.
 extern fn compress2(destination: [*]u8, dest_len: *usize, source: [*]const u8, source_len: usize, level: c_int) c_int;
 extern fn uncompress(destination: [*]u8, dest_len: *usize, source: [*]const u8, source_len: usize) c_int;
 extern fn LZ4F_compressFrameBound(src_size: usize, preferences: ?*const anyopaque) usize;
@@ -232,8 +230,8 @@ fn timedDecode(env: *env_mod.Env, decode_fn: *const fn (env: *env_mod.Env, ref: 
 
 pub fn measure(env: *env_mod.Env, ref: Reference, input: []const u8, encoded: []u8, decoded: []u8) metric.Metric {
     var m = metric.Metric{};
-    const spec = specOf(ref.kind);
-    if (spec.encode) |encode_fn| {
+    const vendor = specOf(ref.kind);
+    if (vendor.encode) |encode_fn| {
         const t0 = env.nowNs();
         const enc = encode_fn(env, ref, input, encoded) catch {
             m.encode_ns = env.nowNs() - t0;
@@ -243,7 +241,7 @@ pub fn measure(env: *env_mod.Env, ref: Reference, input: []const u8, encoded: []
         m.encoded = enc.len;
         if (enc.len == 0 or enc.len > encoded.len) return m;
     }
-    if (spec.decode) |decode_fn| {
+    if (vendor.decode) |decode_fn| {
         timedDecode(env, decode_fn, ref, encoded[0..m.encoded], input, decoded, &m);
     }
     return m;

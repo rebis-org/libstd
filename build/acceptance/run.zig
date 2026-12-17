@@ -69,12 +69,3 @@ pub fn silent(init: std.process.Init, argv: []const []const u8) !void {
     const stdout = try output(init, argv);
     std.heap.page_allocator.free(stdout);
 }
-
-pub fn exitCode(init: std.process.Init, argv: []const []const u8) u8 {
-    var result = spawn(init, argv, null) catch return 1;
-    defer result.deinit();
-    return switch (result.term) {
-        .exited => |code| code,
-        else => 1,
-    };
-}

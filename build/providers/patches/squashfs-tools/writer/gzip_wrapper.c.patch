@@ -1,0 +1,117 @@
+diff --git i/squashfs-tools/gzip_wrapper.c w/squashfs-tools/gzip_wrapper.c
+index 3d5ec06..6e48214 100644
+--- i/squashfs-tools/gzip_wrapper.c
++++ w/squashfs-tools/gzip_wrapper.c
+@@ -29,7 +29,9 @@
+ #include "squashfs_fs.h"
+ #include "gzip_wrapper.h"
+ #include "compressor.h"
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ #include "print_pager.h"
++#endif
+ #include "alloc.h"
+ 
+ static struct strategy strategy[] = {
+@@ -64,6 +66,7 @@ static int window_size = GZIP_DEFAULT_WINDOW_SIZE;
+  * The gzip_dump_options() function is called later to get the options in
+  * a format suitable for writing to the filesystem.
+  */
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ static int gzip_options(char *argv[], int argc)
+ {
+ 	if(strcmp(argv[0], "-Xcompression-level") == 0) {
+@@ -337,8 +340,21 @@ failed:
+  * This function returns 0 on success, and
+  *			-1 on error
+  */
++#endif
++
+ static int gzip_init(void **strm, int block_size, int datablock)
+ {
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++	int i, res;
++	struct gzip_stream *stream;
++
++	(void) datablock;
++	stream = malloc(sizeof(*stream) + sizeof(struct gzip_strategy));
++	if (stream == NULL)
++		return -1;
++	stream->strategies = 1;
++	stream->strategy[0].strategy = Z_DEFAULT_STRATEGY;
++#else
+ 	int i, j, res;
+ 	struct gzip_stream *stream;
+ 
+@@ -376,11 +392,40 @@ static int gzip_init(void **strm, int block_size, int datablock)
+ 		return 0;
+ 	}
+ 
++	for(i = 1; i < stream->strategies; i++)
++		free(stream->strategy[i].buffer);
++	free(stream);
++	return -1;
++
++#endif
++
++	stream->stream.zalloc = Z_NULL;
++	stream->stream.zfree = Z_NULL;
++	stream->stream.opaque = 0;
++
++	res = deflateInit2(&stream->stream, compression_level, Z_DEFLATED,
++		window_size, 8, stream->strategy[0].strategy);
++	if(res == Z_OK) {
++		*strm = stream;
++		return 0;
++	}
++
+ 	for(i = 1; i < stream->strategies; i++)
+ 		free(stream->strategy[i].buffer);
+ 	free(stream);
+ 	return -1;
+ }
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++void gzip_teardown(void *state)
++{
++	struct gzip_stream *stream = state;
++
++	if (stream == NULL)
++		return;
++	deflateEnd(&stream->stream);
++	free(stream);
++}
++#endif
+ 
+ 
+ static int gzip_compress(void *strm, void *d, void *s, int size, int block_size,
+@@ -458,6 +505,7 @@ static int gzip_uncompress(void *d, void *s, int size, int outsize, int *error)
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ static void gzip_usage(FILE *stream, int cols)
+ {
+ 	autowrap_print(stream, "\t  -Xcompression-level <compression-level>\n",
+@@ -487,6 +535,18 @@ static int option_args(char *option)
+ }
+ 
+ 
++#endif
++
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++struct compressor gzip_comp_ops = {
++	.init = gzip_init,
++	.compress = gzip_compress,
++	.uncompress = gzip_uncompress,
++	.id = ZLIB_COMPRESSION,
++	.name = "gzip",
++	.supported = 1
++};
++#else
+ struct compressor gzip_comp_ops = {
+ 	.init = gzip_init,
+ 	.compress = gzip_compress,
+@@ -502,3 +562,4 @@ struct compressor gzip_comp_ops = {
+ 	.name = "gzip",
+ 	.supported = 1
+ };
++#endif

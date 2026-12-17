@@ -1,21 +1,21 @@
-const Provider = @import("seam").Provider;
+const seam = @import("seam");
 
 const crypto = @import("../../common/primitive/crypto.zig");
 const abi = @import("../../kernel/envelope.zig");
-const resource = @import("../../kernel/resource.zig");
+const kernel_resource = @import("../../kernel/resource.zig");
 const vocabulary = @import("../../kernel/vocabulary.zig");
-const common = @import("../common.zig");
-const core_run = @import("../run.zig");
+const invocation = @import("../invocation.zig");
+const execution = @import("../plan.zig");
 const request = @import("request.zig");
 
+const Provider = seam.Provider;
 const Node = abi.Node;
-const Limits = resource.Limits;
-const Resource = resource.Resource;
+const Limits = kernel_resource.Limits;
+const Resource = kernel_resource.Resource;
 const Exception = vocabulary.Exception;
 
-// The call an archive format sees: the shared core, plus the credentials it verifies and the cause it records.
 pub const Run = struct {
-    core: core_run.Core,
+    core: invocation.Core,
     credentials: ?request.Credentials = null,
     cause: crypto.FailureCause = .none,
 
@@ -23,7 +23,7 @@ pub const Run = struct {
         return self.core.requestNode();
     }
 
-    pub fn plan(self: Run) *const common.ExecutionPlan {
+    pub fn plan(self: Run) *const execution.ExecutionPlan {
         return self.core.plan();
     }
 
@@ -48,11 +48,12 @@ pub const Run = struct {
     }
 };
 
+pub const Extent = struct { total: u64, count: usize };
+
 fn entryCount(run: Run) usize {
     return request.count(run.requestNode(), "entry");
 }
 
-// Wire order is the ordinal order the codec addresses.
 pub fn collect(comptime E: type, comptime fill: anytype, run: *Run) Exception![]const E {
     const list = try run.core.workspace.take(E, entryCount(run.*));
     var index: usize = 0;

@@ -1,7 +1,9 @@
 const std = @import("std");
 
+const providers = @import("../providers.zig");
 const common = @import("common.zig");
 const manifest = @import("manifest.zig");
+const notice = @import("notice.zig");
 
 pub fn addArchive(
     b: *std.Build,
@@ -18,16 +20,14 @@ pub fn addArchive(
     const xcframework = b.addSystemCommand(&.{ "xcodebuild", "-create-xcframework" });
     const slices = comptime if (arch) |a| manifest.archSlices(a) else &manifest.apple_slices;
     for (slices) |slice| {
-        // App Store validation requires MinimumOSVersion on every embedded
-        // framework. It follows the slice's own deployment floor.
         const plist_file = plist.add(b.fmt("Info-{s}.plist", .{slice.id}), b.fmt(framework_plist, .{ manifest.framework_binary, ctx.version.major, ctx.version.minor, ctx.version.patch, ctx.version.major, ctx.version.minor, ctx.version.patch, slice.minimum }));
         xcframework.addArg("-framework");
         xcframework.addDirectoryArg(wrapFramework(b, buildSlice(b, ctx, slice), headers.getDirectory(), plist_file, manifest.isMacos(slice)));
     }
     xcframework.addArg("-output");
     const framework = xcframework.addOutputDirectoryArg("stdk.xcframework");
-    // WriteFile staging resolves symlinks away, and the macOS framework root
-    // is symlinks, so stage and zip in one shell step.
+    const notices = b.addWriteFiles();
+    notice.stageInto(b, notices, ctx.dist_closures, "");
     const archive = b.addSystemCommand(&.{
         "sh", "-c",
         \\set -eu
@@ -35,7 +35,8 @@ pub fn addArchive(
         \\mkdir -p "$1"
         \\cp -R "$2" "$1/stdk.xcframework"
         \\cp "$3" "$1/stdk.xcframework/stdk.catalog.json"
-        \\out="$(cd "$(dirname "$4")" && pwd)/$(basename "$4")"
+        \\if [ -n "$(ls -A "$4")" ]; then cp -R "$4"/. "$1/stdk.xcframework/"; fi
+        \\out="$(cd "$(dirname "$5")" && pwd)/$(basename "$5")"
         \\cd "$1"
         \\zip -qry "$out" stdk.xcframework
         ,
@@ -44,14 +45,13 @@ pub fn addArchive(
     _ = archive.addOutputDirectoryArg("stage");
     archive.addDirectoryArg(framework);
     archive.addFileArg2(ctx.generated.catalog, .{});
+    archive.addDirectoryArg(notices.getDirectory());
     return archive.addOutputFileArg(output_name);
 }
 
 fn buildSlice(b: *std.Build, ctx: *const common.Settings, slice: manifest.AppleSlice) std.Build.LazyPath {
     if (slice.arches.len > 4) @panic("an Apple slice carries at most four architectures.");
     const base = slice.library[0 .. slice.library.len - ".dylib".len];
-    // Final leaf name, not a per-arch path: every slice shares one
-    // bundle-relative LC_ID_DYLIB for @rpath resolution.
     const install_name = manifest.framework_install_name;
     if (slice.arches.len == 1) return buildArch(b, ctx, base, install_name, slice.arches[0]);
     var libraries: [4]std.Build.LazyPath = undefined;
@@ -60,17 +60,24 @@ fn buildSlice(b: *std.Build, ctx: *const common.Settings, slice: manifest.AppleS
 }
 
 fn buildArch(b: *std.Build, ctx: *const common.Settings, name: []const u8, install_name: []const u8, arch: manifest.AppleArch) std.Build.LazyPath {
-    const target = b.resolveTargetQuery(targetQuery(arch));
+    const target = sliceTarget(b, arch);
+    var slice_ctx = ctx.*;
+    slice_ctx.foreign = common.targetForeign(b, ctx, target);
     if (arch.zig) {
-        const lib = common.addLibrary(b, target, .fast, .dynamic, ctx);
+        const lib = common.addLibrary(b, target, .fast, .dynamic, &slice_ctx);
         lib.install_name = install_name;
         return lib.getEmittedBin();
     }
     const object = b.addObject(.{
         .name = b.fmt("std-{s}", .{name}),
-        .root_module = common.rootModule(b, target, .fast, ctx),
+        .root_module = common.rootModule(b, target, .fast, &slice_ctx),
     });
     const link_dylib = b.addSystemCommand(&.{ "xcrun", "--sdk", arch.sdk, "clang", "-target", arch.triple, "-dynamiclib" });
+    if (providers.demandsCxx(slice_ctx.demand)) link_dylib.addArgs(&.{ "-lc++", "-lc++abi" });
+    var system_iterator = slice_ctx.demand.system.iterator();
+    while (system_iterator.next()) |integration| {
+        link_dylib.addArg(b.fmt("-l{s}", .{providers.system.descriptor(integration).library}));
+    }
     link_dylib.addFileArg2(object.getEmittedBin(), .{});
     link_dylib.addArgs(&.{ "-install_name", install_name, "-o" });
     return link_dylib.addOutputFileArg(b.fmt("{s}.dylib", .{name}));
@@ -90,6 +97,10 @@ fn targetQuery(arch: manifest.AppleArch) std.Target.Query {
     return query;
 }
 
+pub fn sliceTarget(b: *std.Build, arch: manifest.AppleArch) std.Build.ResolvedTarget {
+    return b.resolveTargetQuery(targetQuery(arch));
+}
+
 fn archName(arch: std.Target.Cpu.Arch) []const u8 {
     return switch (arch) {
         .aarch64 => "arm64",
@@ -98,8 +109,6 @@ fn archName(arch: std.Target.Cpu.Arch) []const u8 {
     };
 }
 
-// Codesign seals the tree it signs.
-// Assembles and signs in one step because steps cannot mutate inputs in place.
 fn wrapFramework(b: *std.Build, library: std.Build.LazyPath, headers: std.Build.LazyPath, plist: std.Build.LazyPath, versioned: bool) std.Build.LazyPath {
     const command = b.addSystemCommand(&.{
         "sh", "-c",

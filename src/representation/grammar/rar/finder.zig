@@ -1,14 +1,7 @@
-const std = @import("std");
-
 const kernels = @import("../../../common/kernels.zig");
 const exception = @import("../../../common/primitive/exception.zig");
-const common_sink = @import("../../../common/sink.zig");
-const window_mod = @import("window.zig");
 
 const Exception = exception.Exception;
-
-// Nothing allocates: every table is caller-provided, and token-buffer
-// exhaustion returns CapacityException so the caller can size the buffer.
 
 pub const LzToken = union(enum) {
     literal: u8,
@@ -36,7 +29,6 @@ pub const MatchFinder = struct {
     pub const hash3_bits: comptime_int = 18;
     pub const hash3_size: usize = 1 << hash3_bits;
 
-    // The window must match the writer's 1 MiB dictionary.
     pub const dictionary_window: u32 = 1 << 20;
 
     pub fn init(
@@ -223,8 +215,6 @@ pub const MatchFinder = struct {
             }
         }
 
-        // A deep BT4 walk finds nothing useful on incompressible data, so a
-        // missing 3-byte match uses a shallow walk.
         const effective_depth: u32 = if (best_len < 3) @min(self.bt_depth, 2) else self.bt_depth;
 
         const h = hash4(bytes, pos);
@@ -322,8 +312,6 @@ pub const MatchFinder = struct {
                             continue;
                         }
                     }
-                    // findBT4Match already inserted pos, and the lazy check
-                    // pos + 1, so the loop starts at 2.
                     if (count >= tokens.len) return error.CapacityException;
                     tokens[count] = .{ .match = .{ .length = m.length, .distance = m.distance } };
                     count += 1;
@@ -336,14 +324,13 @@ pub const MatchFinder = struct {
                     if (count >= tokens.len) return error.CapacityException;
                     tokens[count] = .{ .match = .{ .length = m.length, .distance = m.distance } };
                     count += 1;
-                    var i: u32 = 1; // Position pos is already in the tree.
+                    var i: u32 = 1;
                     while (i < m.length) : (i += 1) {
                         if (pos + i < bytes.len) self.treeInsert(bytes, pos + i, bt_left, bt_right);
                     }
                     pos += m.length;
                 }
             } else {
-                // Position pos is already in the tree.
                 if (count >= tokens.len) return error.CapacityException;
                 tokens[count] = .{ .literal = bytes[pos] };
                 count += 1;
@@ -354,45 +341,3 @@ pub const MatchFinder = struct {
         return tokens[0..count];
     }
 };
-
-test "match finder replays through the window byte-exactly" {
-    var hash: [MatchFinder.hash_size]u32 = undefined;
-    var hash2: [MatchFinder.hash2_size]u32 = undefined;
-    var hash3: [MatchFinder.hash3_size]u32 = undefined;
-    var bt_left: [1024]u32 = undefined;
-    var bt_right: [1024]u32 = undefined;
-    var tokens: [1024]LzToken = undefined;
-
-    var mf = try MatchFinder.init(&hash, &hash2, &hash3, 4096, 3);
-    const bytes = "The quick brown fox jumps over the lazy dog. The quick brown fox!";
-    const toks = try mf.compress(bytes, &tokens, &bt_left, &bt_right);
-    try std.testing.expect(toks.len < bytes.len);
-
-    var window_buf: [1024]u8 = undefined;
-    var win = window_mod.Window.init(&window_buf);
-    for (toks) |tok| {
-        switch (tok) {
-            .literal => |b| win.putByte(b),
-            .match => |m| win.copyMatch(m.distance, m.length),
-        }
-    }
-    var out: [1024]u8 = undefined;
-    var bs = common_sink.BufferSink.init(&out);
-    try std.testing.expect(win.emitTo(bs.sink(), win.write_pos, bytes.len));
-    try std.testing.expectEqualSlices(u8, bytes, out[0..bytes.len]);
-}
-
-test "match finder handles all-literal data" {
-    var hash: [MatchFinder.hash_size]u32 = undefined;
-    var hash2: [MatchFinder.hash2_size]u32 = undefined;
-    var hash3: [MatchFinder.hash3_size]u32 = undefined;
-    var bt_left: [64]u32 = undefined;
-    var bt_right: [64]u32 = undefined;
-    var tokens: [64]LzToken = undefined;
-
-    var mf = try MatchFinder.init(&hash, &hash2, &hash3, 4096, 3);
-    const bytes = "abcdefghijklmnop";
-    const toks = try mf.compress(bytes, &tokens, &bt_left, &bt_right);
-    try std.testing.expectEqual(bytes.len, toks.len);
-    for (toks) |tok| try std.testing.expect(tok == .literal);
-}

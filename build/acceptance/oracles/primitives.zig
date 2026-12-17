@@ -2,11 +2,16 @@ const std = @import("std");
 
 const checksum = @import("checksum");
 const crypto = @import("crypto");
+const options = @import("options");
 
 const harness = @import("harness.zig");
 
 fn require(ok: bool) !void {
     if (!ok) return error.CheckFailed;
+}
+
+fn requireError(result: anytype, expected: anyerror) !void {
+    if (result) |_| return error.ExpectedFailure else |err| try require(err == expected);
 }
 
 fn hexEncode(digest: anytype) [digest.len * 2]u8 {
@@ -49,7 +54,7 @@ fn hmacSha1Hex(message: []const u8, key: []const u8) [40]u8 {
 
 fn pbkdf2Sha1(password: []const u8, salt: []const u8, rounds: u32) [20]u8 {
     var output: [20]u8 = undefined;
-    crypto.pbkdf2HmacSha1(crypto.default_provider, &output, password, salt, rounds) catch unreachable; // Rounds >= 1 at every call site.
+    crypto.pbkdf2HmacSha1(crypto.default_provider, &output, password, salt, rounds) catch unreachable;
     return output;
 }
 
@@ -61,7 +66,7 @@ fn hmacSha256Hex(message: []const u8, key: []const u8) [64]u8 {
 
 fn pbkdf2Sha256(password: []const u8, salt: []const u8, rounds: u32) [32]u8 {
     var output: [32]u8 = undefined;
-    crypto.pbkdf2HmacSha256(crypto.default_provider, &output, password, salt, rounds) catch unreachable; // Rounds >= 1 at every call site.
+    crypto.pbkdf2HmacSha256(crypto.default_provider, &output, password, salt, rounds) catch unreachable;
     return output;
 }
 
@@ -133,6 +138,204 @@ fn runSha256() !void {
     }
 }
 
+fn runStateBoundary(_: *harness.Runner) anyerror!void {
+    const buffer = sanityBuffer();
+    const whole = buffer[0..97];
+    const cut: usize = 41;
+    inline for (.{ crypto.Sha1, crypto.Sha256 }) |H| {
+        var state = H.init(.{});
+        state.update(whole[0..cut]);
+        const prefix = state.finalResult();
+        const prefix_again = state.finalResult();
+        try require(std.mem.eql(u8, &prefix, &prefix_again));
+        state.update(whole[cut..]);
+        const complete = state.finalResult();
+        var fresh = H.init(.{});
+        fresh.update(whole);
+        const expected = fresh.finalResult();
+        try require(std.mem.eql(u8, &complete, &expected));
+        var final_state = H.init(.{});
+        final_state.update(whole[0..cut]);
+        var first_out: [H.digest_length]u8 = undefined;
+        final_state.final(&first_out);
+        try require(std.mem.eql(u8, &first_out, &prefix));
+        final_state.update(whole[cut..]);
+        const after_final = final_state.finalResult();
+        try require(std.mem.eql(u8, &after_final, &expected));
+    }
+    const mac_key: [20]u8 = @splat(0x0b);
+    inline for (.{ crypto.HmacSha1, crypto.HmacSha256 }) |M| {
+        var state = M.bind(crypto.default_provider, &mac_key);
+        state.update(whole[0..cut]);
+        const prefix = state.finalResult();
+        const prefix_again = state.finalResult();
+        try require(std.mem.eql(u8, &prefix, &prefix_again));
+        state.update(whole[cut..]);
+        const complete = state.finalResult();
+        var fresh = M.bind(crypto.default_provider, &mac_key);
+        fresh.update(whole);
+        const expected = fresh.finalResult();
+        try require(std.mem.eql(u8, &complete, &expected));
+        var final_state = M.bind(crypto.default_provider, &mac_key);
+        final_state.update(whole[0..cut]);
+        var first_out: [M.mac_length]u8 = undefined;
+        final_state.final(&first_out);
+        final_state.update(whole[cut..]);
+        var second_out: [M.mac_length]u8 = undefined;
+        final_state.final(&second_out);
+        try require(std.mem.eql(u8, &second_out, &expected));
+    }
+    inline for (1..9) |lanes| {
+        const Mb = crypto.Sha256Mb(lanes);
+        var mb = Mb.init();
+        var messages: [lanes][64]u8 = undefined;
+        var lengths: [lanes]usize = undefined;
+        var cuts: [lanes]usize = undefined;
+        var expected: [lanes][32]u8 = undefined;
+        for (0..lanes) |lane| {
+            lengths[lane] = 16 + lane * 6;
+            for (0..lengths[lane]) |index| {
+                messages[lane][index] = buffer[(index * 7 + lane * 19) % buffer.len];
+            }
+            cuts[lane] = lengths[lane] / 2;
+            var hasher = crypto.Sha256.init(.{});
+            hasher.update(messages[lane][0..lengths[lane]]);
+            expected[lane] = hasher.finalResult();
+        }
+        for (0..lanes) |lane| mb.update(lane, messages[lane][0..cuts[lane]]);
+        for (0..lanes) |lane| mb.update(lane, messages[lane][cuts[lane]..lengths[lane]]);
+        for (0..lanes) |lane| {
+            const got = mb.finalResult(lane);
+            try require(std.mem.eql(u8, &got, &expected[lane]));
+            const again = mb.finalResult(lane);
+            try require(std.mem.eql(u8, &again, &expected[lane]));
+            var out: [Mb.digest_length]u8 = undefined;
+            mb.final(lane, &out);
+            try require(std.mem.eql(u8, &out, &expected[lane]));
+        }
+    }
+    if (options.sha256_impl == .mergeable and !options.system_openssl) {
+        try requireError(crypto.Sha256Mb(2).bind(.system), error.UnsupportedException);
+    }
+    if (options.pbkdf2_impl == .mergeable and options.hmac_impl != .system and options.hmac_impl != .mergeable) {
+        var dk: [32]u8 = undefined;
+        try requireError(crypto.pbkdf2HmacSha1(.system, dk[0..20], "password", "salt", 1), error.UnsupportedException);
+        try requireError(crypto.pbkdf2HmacSha256(.system, &dk, "password", "salt", 1), error.UnsupportedException);
+    }
+    const salt_bytes = [_]u8{ 0x01, 0x02 };
+    inline for (.{ 0, 15, 20, 33 }) |bad_length| {
+        var rejected: [2 * 32 + 2]u8 = undefined;
+        try requireError(crypto.winzipDeriveKey(crypto.default_provider, "secret", &salt_bytes, bad_length, &rejected), error.CallException);
+    }
+    inline for (.{ 16, 24, 32 }) |key_length| {
+        const derived_length = 2 * key_length + crypto.winzip_verify_length;
+        var derived: [2 * 32 + 2]u8 = @splat(0);
+        try crypto.winzipDeriveKey(crypto.default_provider, "secret", &salt_bytes, key_length, &derived);
+        var direct: [2 * 32 + 2]u8 = @splat(0);
+        try crypto.pbkdf2HmacSha1(crypto.default_provider, direct[0..derived_length], "secret", &salt_bytes, crypto.winzip_pbkdf2_rounds);
+        try require(std.mem.eql(u8, derived[0..derived_length], direct[0..derived_length]));
+        try requireError(crypto.winzipDeriveKey(crypto.default_provider, "secret", &salt_bytes, key_length, derived[0 .. derived_length - 1]), error.CallException);
+    }
+    if (options.primitives_impl != .mergeable) return;
+    if (options.sha1_impl == .mergeable) {
+        var on = crypto.Sha1.bind(.onprem, .{});
+        on.update(whole);
+        var off = crypto.Sha1.bind(.offprem, .{});
+        off.update(whole);
+        const on_digest = on.finalResult();
+        const off_digest = off.finalResult();
+        try require(std.mem.eql(u8, &on_digest, &off_digest));
+    }
+    if (options.sha256_impl == .mergeable) {
+        var on = crypto.Sha256.bind(.onprem, .{});
+        on.update(whole);
+        var off = crypto.Sha256.bind(.offprem, .{});
+        off.update(whole);
+        const on_digest = on.finalResult();
+        const off_digest = off.finalResult();
+        try require(std.mem.eql(u8, &on_digest, &off_digest));
+        inline for (.{ 1, 4, 8 }) |lanes| {
+            const Mb = crypto.Sha256Mb(lanes);
+            var mb_on = try Mb.bind(.onprem);
+            var mb_off = try Mb.bind(.offprem);
+            for (0..lanes) |lane| {
+                mb_on.update(lane, whole);
+                mb_off.update(lane, whole);
+            }
+            for (0..lanes) |lane| {
+                const lane_on = mb_on.finalResult(lane);
+                const lane_off = mb_off.finalResult(lane);
+                try require(std.mem.eql(u8, &lane_on, &lane_off));
+            }
+        }
+        var kdf_on: [crypto.seven_zip_key_length]u8 = undefined;
+        var kdf_off: [crypto.seven_zip_key_length]u8 = undefined;
+        try crypto.sevenZipKdf(.onprem, "password123", &salt_bytes, 4, &kdf_on);
+        try crypto.sevenZipKdf(.offprem, "password123", &salt_bytes, 4, &kdf_off);
+        try require(std.mem.eql(u8, &kdf_on, &kdf_off));
+    }
+    if (options.hmac_impl == .mergeable) {
+        const key = buffer[0..33];
+        var mac1_on = crypto.HmacSha1.bind(.onprem, key);
+        mac1_on.update(whole);
+        var mac1_off = crypto.HmacSha1.bind(.offprem, key);
+        mac1_off.update(whole);
+        const mac1_a = mac1_on.finalResult();
+        const mac1_b = mac1_off.finalResult();
+        try require(std.mem.eql(u8, &mac1_a, &mac1_b));
+        var mac2_on = crypto.HmacSha256.bind(.onprem, key);
+        mac2_on.update(whole);
+        var mac2_off = crypto.HmacSha256.bind(.offprem, key);
+        mac2_off.update(whole);
+        const mac2_a = mac2_on.finalResult();
+        const mac2_b = mac2_off.finalResult();
+        try require(std.mem.eql(u8, &mac2_a, &mac2_b));
+    }
+    if (options.pbkdf2_impl == .mergeable) {
+        var sha1_on: [25]u8 = undefined;
+        var sha1_off: [25]u8 = undefined;
+        try crypto.pbkdf2HmacSha1(.onprem, &sha1_on, "password", "salt", 7);
+        try crypto.pbkdf2HmacSha1(.offprem, &sha1_off, "password", "salt", 7);
+        try require(std.mem.eql(u8, &sha1_on, &sha1_off));
+        var sha256_on: [40]u8 = undefined;
+        var sha256_off: [40]u8 = undefined;
+        try crypto.pbkdf2HmacSha256(.onprem, &sha256_on, "password", "salt", 7);
+        try crypto.pbkdf2HmacSha256(.offprem, &sha256_off, "password", "salt", 7);
+        try require(std.mem.eql(u8, &sha256_on, &sha256_off));
+    }
+    if (options.aes_impl == .mergeable) {
+        inline for (.{ &fips_128_key, &fips_192_key, &fips_256_key }) |key| {
+            const block_on = try crypto.aesEncryptBlock(.onprem, key, fips_plaintext);
+            const block_off = try crypto.aesEncryptBlock(.offprem, key, fips_plaintext);
+            try require(std.mem.eql(u8, &block_on, &block_off));
+            const back_on = try crypto.aesDecryptBlock(.onprem, key, block_on);
+            const back_off = try crypto.aesDecryptBlock(.offprem, key, block_off);
+            try require(std.mem.eql(u8, &back_on, &back_off));
+            try require(std.mem.eql(u8, &back_on, &fips_plaintext));
+        }
+        const v = buffer[0..96];
+        inline for (.{ &fips_128_key, &fips_192_key, &fips_256_key }) |key| {
+            var ctr_on: [96]u8 = undefined;
+            var ctr_off: [96]u8 = undefined;
+            try crypto.winzipCtr(.onprem, key, &ctr_on, v);
+            try crypto.winzipCtr(.offprem, key, &ctr_off, v);
+            try require(std.mem.eql(u8, &ctr_on, &ctr_off));
+        }
+        const cbc_iv = [16]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+        const cbc_plain = buffer[0..32].*;
+        inline for (.{ &fips_192_key, &fips_256_key }) |key| {
+            var cbc_on: [32]u8 = undefined;
+            var cbc_off: [32]u8 = undefined;
+            try crypto.aesCbcEncrypt(.onprem, key, cbc_iv, &cbc_on, &cbc_plain);
+            try crypto.aesCbcEncrypt(.offprem, key, cbc_iv, &cbc_off, &cbc_plain);
+            try require(std.mem.eql(u8, &cbc_on, &cbc_off));
+            var cbc_back: [32]u8 = undefined;
+            try crypto.aesCbcDecrypt(.onprem, key, cbc_iv, &cbc_back, &cbc_on);
+            try require(std.mem.eql(u8, &cbc_back, &cbc_plain));
+        }
+    }
+}
+
 fn runHmac() !void {
     try require(std.mem.eql(u8, &sha1Hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d"));
     try require(std.mem.eql(u8, &sha1Hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709"));
@@ -149,6 +352,14 @@ fn runHmac() !void {
     try require(std.mem.eql(u8, &hmacSha256Hex("Test Using Larger Than Block-Size Key - Hash Key First", &longer_key), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
     try require(std.mem.eql(u8, &pbkdf2Sha256("password", "salt", 1), &.{ 0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4, 0xf8, 0x37, 0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c, 0xb7, 0x0b, 0xe1, 0x7b }));
     try require(std.mem.eql(u8, &pbkdf2Sha256("password", "salt", 2), &.{ 0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3, 0x2d, 0x0a, 0xdf, 0xf9, 0x28, 0xf0, 0x6d, 0xd0, 0x2a, 0x30, 0x3f, 0x8e, 0xf3, 0xc2, 0x51, 0xdf, 0xd6, 0xe2, 0xd8, 0x5a, 0x95, 0x47, 0x4c, 0x43 }));
+    var long_sha1: [25]u8 = undefined;
+    try crypto.pbkdf2HmacSha1(crypto.default_provider, &long_sha1, "passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096);
+    try require(std.mem.eql(u8, &long_sha1, &.{ 0x3d, 0x2e, 0xec, 0x4f, 0xe4, 0x1c, 0x84, 0x9b, 0x80, 0xc8, 0xd8, 0x36, 0x62, 0xc0, 0xe4, 0x4a, 0x8b, 0x29, 0x1a, 0x96, 0x4c, 0xf2, 0xf0, 0x70, 0x38 }));
+    var long_sha256: [64]u8 = undefined;
+    var reference_sha256: [64]u8 = undefined;
+    try crypto.pbkdf2HmacSha256(crypto.default_provider, &long_sha256, "password", "salt", 9);
+    try std.crypto.pwhash.pbkdf2(&reference_sha256, "password", "salt", 9, std.crypto.auth.hmac.Hmac(std.crypto.hash.sha2.Sha256));
+    try require(std.mem.eql(u8, &long_sha256, &reference_sha256));
 }
 
 fn requireAesBlock(key: []const u8, plaintext: [16]u8, expected: []const u8) !void {
@@ -179,6 +390,16 @@ fn runAes() !void {
     try requireCtr(&fips_128_key, &.{ 0xe3, 0x7c, 0xd3, 0x63, 0xdd, 0x7c, 0x87, 0xa0, 0x9a, 0xff, 0x0e, 0x3e, 0x60, 0xe0, 0x9c, 0x82 }, &.{ 0xe7, 0x03, 0x90, 0x5a, 0xe4, 0x39, 0x87, 0x96, 0xf0, 0x14, 0x95, 0x32, 0x9e, 0x43, 0xda, 0xc7 }, &.{ 0x9e, 0xb1, 0xb6, 0x3c, 0x7e, 0xfe, 0x31, 0xc9, 0xa4, 0x6b, 0xb9, 0x87, 0xba, 0xaf, 0x39, 0x08 });
     try requireCtr(&fips_192_key, &.{ 0x09, 0x4a, 0x72, 0x3c, 0xea, 0xf7, 0xf7, 0xb7, 0x32, 0xe0, 0x5b, 0x90, 0xd3, 0x5b, 0x8c, 0xf1 }, &.{ 0x34, 0x02, 0xc5, 0xd3, 0xf7, 0xb1, 0x61, 0x6e, 0xe7, 0x60, 0xb4, 0xb7, 0x01, 0x85, 0x6d, 0xec }, &.{ 0xf0, 0xf0, 0x78, 0x1f, 0x2a, 0x95, 0x21, 0x8d, 0x73, 0x44, 0x77, 0x0a, 0xd9, 0x5a, 0x91, 0xed });
     try requireCtr(&fips_256_key, &.{ 0xc7, 0xb5, 0x19, 0x84, 0x6a, 0x11, 0x41, 0x1c, 0xd6, 0xac, 0x07, 0xcb, 0x03, 0xf8, 0x01, 0xa8 }, &.{ 0xd9, 0xa3, 0x73, 0x31, 0xc9, 0xc2, 0xda, 0x94, 0x96, 0x17, 0x37, 0xf7, 0xf7, 0x32, 0x2b, 0xd6 }, &.{ 0x05, 0xd9, 0x59, 0x2c, 0xef, 0xc7, 0x83, 0x4b, 0xf6, 0x97, 0x76, 0x61, 0x48, 0x68, 0xa1, 0x51 });
+    const cbc192_key = hexDecode("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b");
+    const cbc192_iv = hexDecode("000102030405060708090a0b0c0d0e0f");
+    const cbc192_plain = hexDecode("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+    const cbc192_cipher = hexDecode("4f021db243bc633d7178183a9fa071e8b4d9ada9ad7dedf4e5e738763f69145a");
+    var cbc192_out: [32]u8 = undefined;
+    try crypto.aesCbcEncrypt(crypto.default_provider, &cbc192_key, cbc192_iv, &cbc192_out, &cbc192_plain);
+    try require(std.mem.eql(u8, &cbc192_out, &cbc192_cipher));
+    var cbc192_back: [32]u8 = undefined;
+    try crypto.aesCbcDecrypt(crypto.default_provider, &cbc192_key, cbc192_iv, &cbc192_back, &cbc192_out);
+    try require(std.mem.eql(u8, &cbc192_back, &cbc192_plain));
     const cbc_iv = [16]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
     const cbc_plaintext = [32]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
     var cbc_output: [32]u8 = undefined;
@@ -212,8 +433,6 @@ pub const scenario = harness.Scenario{
     .encoded_size = 64,
 };
 
-// Primitive profiles pin measured sizing and confirmed commit; the
-// capability pair grants replay and write.
 const mode_primitive = harness.Mode{
     .sizing = harness.size_measured,
     .commit_write = harness.commit_confirmed,
@@ -237,7 +456,7 @@ fn be64(value: u64) [8]u8 {
 fn hexDecode(comptime hex: []const u8) [hex.len / 2]u8 {
     var decoded: [hex.len / 2]u8 = undefined;
     for (0..decoded.len) |index| {
-        decoded[index] = std.fmt.parseInt(u8, hex[2 * index .. 2 * index + 2], 16) catch unreachable; // Pinned hex literals only.
+        decoded[index] = std.fmt.parseInt(u8, hex[2 * index .. 2 * index + 2], 16) catch unreachable;
     }
     return decoded;
 }
@@ -317,7 +536,6 @@ fn runDigestBoundary(r: *harness.Runner) anyerror!void {
         cryptoParamScalar(3, 20),
     }, &pbkdf2_answer);
 
-    // The module surface keeps the boundary honest on shared input.
     const buffer = sanityBuffer();
     const input = buffer[0..97];
     const crc32_cross = be32(checksum.crc32(input));
@@ -348,7 +566,6 @@ fn runDigestBoundary(r: *harness.Runner) anyerror!void {
     crypto.hmacSha1(crypto.default_provider, &hmac_cross, input, &mac_key);
     try expectDigest(r, harness.ids.hmac_sha1, input, &.{cryptoParamBytes(1, &mac_key)}, &hmac_cross);
 
-    // A write-target query answers the fixed digest length.
     try expectQuerySize(r, harness.ids.crc32, input, &.{}, 4);
     try expectQuerySize(r, harness.ids.xxh64, input, &.{}, 8);
     try expectQuerySize(r, harness.ids.sha256, input, &.{}, 32);
@@ -365,11 +582,93 @@ fn runAesBoundary(r: *harness.Runner) anyerror!void {
     const fips_cipher_256 = hexDecode("8ea2b7ca516745bfeafc49904b496089");
     try expectAesRoundtrip(r, &fips_128_key, &fips_plaintext, &fips_cipher_128);
     try expectAesRoundtrip(r, &fips_256_key, &fips_plaintext, &fips_cipher_256);
-    // ECB chains nothing: block results concatenate.
     const double_plain = fips_plaintext ++ fips_plaintext;
     const double_cipher = fips_cipher_256 ++ fips_cipher_256;
     try expectAesRoundtrip(r, &fips_256_key, &double_plain, &double_cipher);
     try expectQuerySize(r, harness.ids.aes, &fips_plaintext, &.{cryptoParamBytes(1, &fips_128_key)}, 16);
+    try runAesBatching(r);
+}
+
+const aes_batch_length: usize = 4096;
+const aes_batch_input_length: usize = aes_batch_length * 2 + 48;
+
+const AesSink = struct {
+    buffer: []u8,
+    offset: usize = 0,
+    calls: usize = 0,
+    accept_limit: usize = std.math.maxInt(usize),
+    fail_after: usize = std.math.maxInt(usize),
+    accepted: usize = 0,
+    last_status: u32 = harness.Status.ok,
+};
+
+fn aesSinkCallback(envelope: *harness.Call) callconv(.c) u32 {
+    const sink: *AesSink = @ptrCast(@alignCast(envelope.callback_context orelse return harness.Status.unsupported));
+    const response = envelope.response orelse return harness.Status.unsupported;
+    if (!harness.isIdEqual(envelope.operation, harness.catalog.callback_write)) return harness.Status.unsupported;
+    var n: usize = @intCast(envelope.request.?.byte_length);
+    if (n > sink.accept_limit) n = sink.accept_limit;
+    if (sink.offset + n > sink.buffer.len) n = sink.buffer.len - sink.offset;
+    sink.calls += 1;
+    if (sink.accepted + n > sink.fail_after) {
+        sink.last_status = harness.Status.insufficient_capacity;
+        return sink.last_status;
+    }
+    if (n > 0) @memcpy(sink.buffer[sink.offset..][0..n], envelope.request.?.bytes.?[0..n]);
+    sink.offset += n;
+    sink.accepted += n;
+    response.byte_length = n;
+    return harness.Status.ok;
+}
+
+fn runAesBatching(r: *harness.Runner) anyerror!void {
+    const buffer = sanityBuffer();
+    var input: [aes_batch_input_length]u8 = undefined;
+    for (&input, 0..) |*byte, index| byte.* = buffer[index % buffer.len];
+    var expected: [aes_batch_input_length]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < input.len) : (offset += crypto.block_length) {
+        const transformed = try crypto.aesEncryptBlock(crypto.default_provider, &fips_256_key, input[offset..][0..crypto.block_length].*);
+        @memcpy(expected[offset..][0..crypto.block_length], &transformed);
+    }
+    var encrypted: [aes_batch_input_length]u8 = @splat(0xa5);
+    harness.setup(r, harness.ids.aes, mode_primitive);
+    try expectWrite(r, &input, &encrypted, &.{cryptoParamBytes(1, &fips_256_key)});
+    try require(r.response.byte_length == input.len);
+    try require(std.mem.eql(u8, &encrypted, &expected));
+    var decrypted: [aes_batch_input_length]u8 = @splat(0xa5);
+    var nodes: [5]harness.Node = @splat(harness.Node.init());
+    nodes[0] = harness.sourceSpan(&encrypted);
+    nodes[1] = harness.sinkSpan(&decrypted);
+    nodes[2] = cryptoParamBytes(1, &fips_256_key);
+    try harness.expect(r, harness.ids.read, nodes[0..3], .{ .ctx = true }, harness.Status.ok);
+    try require(r.response.byte_length == input.len);
+    try require(std.mem.eql(u8, &decrypted, &input));
+    var callback_buffer: [aes_batch_input_length]u8 = @splat(0xa5);
+    var sink = AesSink{ .buffer = &callback_buffer };
+    var callback_nodes: [5]harness.Node = @splat(harness.Node.init());
+    callback_nodes[0] = harness.sourceSpan(&input);
+    callback_nodes[1] = harness.sinkCallbackNode(0, 0);
+    callback_nodes[2] = cryptoParamBytes(1, &fips_256_key);
+    harness.setup(r, harness.ids.aes, mode_primitive);
+    try harness.expect(r, harness.ids.write, callback_nodes[0..3], .{ .ctx = true, .callback = aesSinkCallback, .context = &sink }, harness.Status.ok);
+    try require(sink.offset == input.len);
+    try require(std.mem.eql(u8, &callback_buffer, &expected));
+    try require(sink.calls == (aes_batch_input_length + aes_batch_length - 1) / aes_batch_length);
+    var fail_buffer: [aes_batch_input_length]u8 = @splat(0xa5);
+    var fail_sink = AesSink{ .buffer = &fail_buffer, .accept_limit = 64, .fail_after = 1000 };
+    var downstream = harness.scalarNode(harness.ids.diagnostic_downstream_status);
+    var diagnostic = harness.node(null, 0);
+    diagnostic.child = &downstream;
+    harness.setup(r, harness.ids.aes, mode_primitive);
+    _ = harness.call(r, harness.ids.write, callback_nodes[0..3], .{ .ctx = true, .callback = aesSinkCallback, .context = &fail_sink, .diagnostic = &diagnostic });
+    try harness.requireStatus(r, harness.Status.io_failure);
+    try require(fail_sink.last_status == harness.Status.insufficient_capacity);
+    try require(downstream.value_low == harness.Status.insufficient_capacity);
+    try require(fail_sink.accepted == 960);
+    try require(fail_sink.offset == 960);
+    try require(std.mem.eql(u8, fail_buffer[0..960], expected[0..960]));
+    try require(harness.allBytesEqual(fail_buffer[960..], 0xa5));
 }
 
 fn runRejectBoundary(r: *harness.Runner) anyerror!void {
@@ -377,23 +676,18 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
     const input = buffer[0..97];
     var sink: [64]u8 = undefined;
 
-    // Digest profiles carry no read bit, so read verbs stop at dispatch.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.read, &.{ harness.sourceSpan(input), harness.sinkSpan(&sink) }, .{ .ctx = true }, harness.Status.unsupported);
 
-    // A read-target query reaches the hook, which answers write-only.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.query, &.{ harness.paramTargetCommand(harness.ids.read), harness.sourceSpan(input) }, .{ .ctx = true }, harness.Status.unsupported);
 
-    // A query must name the direction it measures.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.query, &.{harness.sourceSpan(input)}, .{ .ctx = true }, harness.Status.invalid_call);
 
-    // Without the capability param the sink grants no replay.
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.write, &.{ harness.sourceSpan(input), harness.sinkSpan(&sink) }, .{}, harness.Status.unsupported);
 
-    // Released profiles pin sizing and commit; mismatches are unsupported.
     var mode_nodes: [5]harness.Node = @splat(harness.Node.init());
     mode_nodes[0] = harness.sourceSpan(input);
     mode_nodes[1] = harness.sinkSpan(&sink);
@@ -408,16 +702,13 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expect(r, harness.ids.write, mode_nodes[0..5], .{}, harness.Status.unsupported);
 
-    // Sinks smaller than the digest answer with a capacity pair.
     var small: [3]u8 = undefined;
     harness.setup(r, harness.ids.crc32, mode_primitive);
     try harness.expectCapacity(r, harness.ids.write, &.{ harness.sourceSpan(input), harness.sinkSpan(&small) }, .{ .ctx = true }, 4, 3, &small);
 
-    // MACs require their key.
     harness.setup(r, harness.ids.hmac_sha1, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{ harness.sourceSpan(input), harness.sinkSpan(&sink) }, .{ .ctx = true }, harness.Status.invalid_call, &sink);
 
-    // The KDF requires salt, rounds, and dk_len.
     harness.setup(r, harness.ids.pbkdf2, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{
         harness.sourceSpan("password"),
@@ -445,7 +736,6 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
         cryptoParamScalar(3, 20),
     }, .{ .ctx = true }, 20, 19, &derived);
 
-    // The stack cap keeps derived keys bounded.
     harness.setup(r, harness.ids.pbkdf2, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{
         harness.sourceSpan("password"),
@@ -455,7 +745,6 @@ fn runRejectBoundary(r: *harness.Runner) anyerror!void {
         cryptoParamScalar(3, 4097),
     }, .{ .ctx = true }, harness.Status.resource_limit, &sink);
 
-    // Raw AES takes 128- or 256-bit keys and block-multiple input.
     harness.setup(r, harness.ids.aes, mode_primitive);
     try harness.reject(r, harness.ids.write, &.{
         harness.sourceSpan(&fips_plaintext),
@@ -505,6 +794,13 @@ pub const api_scenarios = harness.scenarios("primitives", &.{}, &.{
     .{
         .name = "primitive rejection boundary",
         .run = runRejectBoundary,
+        .workspace_size = 4096,
+        .output_size = 64,
+        .encoded_size = 64,
+    },
+    .{
+        .name = "primitive state boundary",
+        .run = runStateBoundary,
         .workspace_size = 4096,
         .output_size = 64,
         .encoded_size = 64,

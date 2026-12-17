@@ -121,7 +121,7 @@ pub const Catalog = struct {
 };
 
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Catalog {
-    const parsed = try std.json.parseFromSlice(CatalogJson, allocator, bytes, .{});
+    const parsed = try std.json.parseFromSlice(CatalogJson, allocator, bytes, .{ .ignore_unknown_fields = true });
     return .{ .epoch = parsed.value.epoch, .descriptors = parsed.value.descriptors };
 }
 
@@ -133,7 +133,6 @@ pub fn loadIds(catalog: *const Catalog) !Ids {
     return result;
 }
 
-// Field names use underscores where component names use hyphens.
 fn hyphenatedEql(component_name: []const u8, field_name: []const u8) bool {
     if (component_name.len != field_name.len) return false;
     for (component_name, field_name) |a, b| {

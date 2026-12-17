@@ -2,6 +2,7 @@ const std = @import("std");
 
 const common = @import("common.zig");
 const manifest = @import("manifest.zig");
+const notice = @import("notice.zig");
 
 const android_api_level: u32 = 33;
 
@@ -9,8 +10,6 @@ fn versionCode(version: std.SemanticVersion) u32 {
     return @intCast(version.major * 1_000_000 + version.minor * 1_000 + version.patch);
 }
 
-// The bridge links into Android libraries only.
-// Keeps the host export surface to the enumerated set.
 fn addClassesJar(b: *std.Build) std.Build.LazyPath {
     const compile = b.addSystemCommand(&.{
         "sh", "-c",
@@ -57,22 +56,24 @@ pub fn addAar(
         .{ ctx.version.major, ctx.version.minor, ctx.version.patch, versionCode(ctx.version) },
     ));
     common.stageHeaderCatalog(stage, ctx, distribution);
+    notice.stage(b, stage, ctx.dist_closures, .aar);
     _ = stage.addCopyFile(addClassesJar(b), "classes.jar");
     for (manifest.android_abis) |abi| {
-        // 32-bit arm rides the softfp ABI; the others use the plain android ABI.
-        const library = common.addLibrary(b, b.resolveTargetQuery(.{
+        const target = b.resolveTargetQuery(.{
             .cpu_arch = abi.slice.arch,
             .os_tag = .linux,
             .abi = abi.abi,
             .android_api_level = android_api_level,
-        }), ctx.optimize, .dynamic, ctx);
+        });
+        var slice_ctx = ctx.*;
+        slice_ctx.foreign = common.targetForeign(b, ctx, target);
+        const library = common.addLibrary(b, target, ctx.optimize, .dynamic, &slice_ctx);
         addJniBridge(b, library);
         _ = stage.addCopyFile(library.getEmittedBin(), abi.zip_path);
     }
     return common.addZipArchive(b, distribution, stage, output_name);
 }
 
-// The [ffi.c] entries name the native library each target links.
 pub fn addArchive(
     b: *std.Build,
     ctx: *const common.Settings,
@@ -83,14 +84,17 @@ pub fn addArchive(
     _ = stage.add("stdk/cjpm.toml", tomlManifest(b, ctx));
     _ = stage.addCopyFile(b.path("build/templates/cjpm/stdk.cj"), "stdk/src/stdk.cj");
     common.stageHeaderCatalog(stage, ctx, distribution);
+    notice.stage(b, stage, ctx.dist_closures, .cjpm);
     for (manifest.ohos_abis) |abi| {
         const target = b.resolveTargetQuery(.{
             .cpu_arch = abi.slice.arch,
             .os_tag = .linux,
             .abi = .ohos,
         });
+        var slice_ctx = ctx.*;
+        slice_ctx.foreign = common.targetForeign(b, ctx, target);
         inline for ([_]std.lang.LinkMode{ .static, .dynamic }) |linkage| {
-            const library = common.addLibrary(b, target, ctx.optimize, linkage, ctx);
+            const library = common.addLibrary(b, target, ctx.optimize, linkage, &slice_ctx);
             const extension = if (linkage == .static) "a" else "so";
             _ = stage.addCopyFile(library.getEmittedBin(), b.fmt("stdk/libs/{s}/libstd.{s}", .{ abi.triple, extension }));
         }

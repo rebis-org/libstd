@@ -154,6 +154,7 @@ fn runRoundtrip(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &roundtrip_input);
     const input = roundtrip_input[0..];
     for (cases) |case| {
+        if (case.kind == .xz and harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) continue;
         setupCase(r, case);
         const exact = try queryWriteSize(r, case, input, false);
         const replay_len = try writeSpan(r, case, input, r.encoded[0..exact], false);
@@ -195,8 +196,6 @@ fn runLimitRejects(r: *Runner) anyerror!void {
         if (bound > r.encoded.len) return error.BoundRange;
         const produced = try writeSpan(r, case, input, r.encoded[0..bound], true);
         if (produced > bound) return error.BoundViolated;
-        // A decoded limit between the encoded and decoded sizes must reject
-        // before any byte reaches the sink.
         var nodes: [12]harness.Node = undefined;
         var list = harness.NodeList{ .nodes = &nodes };
         list.push(harness.sourceSpan(r.encoded[0..produced]));
@@ -204,8 +203,6 @@ fn runLimitRejects(r: *Runner) anyerror!void {
         list.push(harness.resourceLimitParam(input.len / 2));
         addParams(&list, case);
         try harness.reject(r, harness.ids.read, list.items(), .{ .ctx = true }, abi.Status.resource_limit, r.output);
-        // A limit below the encoded length is resource_limit too;
-        // invalid_data would conflate over-budget with corrupt data.
         if (produced > 1) {
             var over_nodes: [12]harness.Node = undefined;
             var over_list = harness.NodeList{ .nodes = &over_nodes };
@@ -222,8 +219,6 @@ var path_random: [1 << 20]u8 = undefined;
 var path_same: [1 << 20]u8 = undefined;
 var path_period: [1 << 20]u8 = undefined;
 var path_mixed: [8 << 20]u8 = undefined;
-// Debug oracles pay ~1000x on incompressible megabytes (greedy probe, full
-// DP encode); lzma stays at 64 KiB here.
 var path_mixed_small: [(1 << 20) + 3 * 64 * 1024]u8 = undefined;
 var zstd_dict: [64 * 1024]u8 = undefined;
 var dict_text: [1 << 20]u8 = undefined;
@@ -276,9 +271,7 @@ fn checkAtBound(r: *Runner, case: Case, input: []const u8) !void {
 }
 
 fn runPathological(r: *Runner) anyerror!void {
-    // The stdlib flate arm reports the exact-fit bounded sink as capacity,
-    // unlike the onprem per-symbol decode; the gap is recorded.
-    if (harness.leaf_offprem_default) return;
+    if (harness.leafArmSkip(r, "the non-onprem leaf implementation cannot serve the bounded pathological routes.")) return;
     const inputs = pathologicalInputs();
     for (inputs) |input| {
         for (cases) |case| {
@@ -449,7 +442,7 @@ pub const scenarios = harness.scenarios("bound", &.{
     .{ .label = "bound capacity", .run = runCapacity, .workspace_size = 256 * 1024 * 1024, .output_size = 1024, .encoded_size = 384 * 1024 },
     .{ .label = "bound limit rejects", .run = runLimitRejects, .workspace_size = 256 * 1024 * 1024, .output_size = 128 * 1024, .encoded_size = 384 * 1024 },
     .{ .label = "bound callback", .run = runCallback, .workspace_size = 256 * 1024 * 1024, .output_size = 1024, .encoded_size = 384 * 1024 },
-    .{ .label = "bound gzip headers", .run = runGzipHeaders, .workspace_size = 128 * 1024, .output_size = 128 * 1024, .encoded_size = 384 * 1024 },
+    .{ .label = "bound gzip headers", .run = runGzipHeaders, .workspace_size = 2 * 1024 * 1024, .output_size = 128 * 1024, .encoded_size = 384 * 1024 },
 }, &.{
     .{ .name = "bound pathological", .run = runPathological, .workspace_size = 320 * 1024 * 1024, .output_size = 9 * 1024 * 1024, .encoded_size = 28 * 1024 * 1024 },
     .{ .name = "bound misuse", .run = runMisuse, .workspace_size = 1024 * 1024, .output_size = 4096, .encoded_size = 65536 },

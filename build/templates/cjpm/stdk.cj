@@ -1,9 +1,6 @@
-// FFI bindings for the libstd C ABI (stdk.h). Foreign declarations are
-// package-private; public wrappers encapsulate the unsafe calls.
 package stdk
 
-// Status codes (stdk.h STDK_STATUS_*).
-public let STDK_ABI_EPOCH: UInt32 = 9
+public let STDK_ABI_EPOCH: UInt32 = 13
 public let STDK_STATUS_OK: UInt32 = 0
 public let STDK_STATUS_INVALID_CALL: UInt32 = 1
 public let STDK_STATUS_UNSUPPORTED: UInt32 = 2
@@ -13,8 +10,6 @@ public let STDK_STATUS_INTEGRITY_FAILURE: UInt32 = 5
 public let STDK_STATUS_IO_FAILURE: UInt32 = 6
 public let STDK_STATUS_RESOURCE_LIMIT: UInt32 = 7
 public let STDK_STATUS_INTERNAL_FAILURE: UInt32 = 8
-
-// Fixed structure sizes (stdk.h STDK_SIZEOF_*).
 public let STDK_SIZEOF_ID: UInt32 = 16
 public let STDK_SIZEOF_NODE: UInt32 = 96
 public let STDK_SIZEOF_CALL: UInt32 = 112
@@ -50,24 +45,20 @@ public struct CallEnvelope {
     var diagnostic: CPointer<Node> = CPointer<Node>()
     var workspace: CPointer<UInt8> = CPointer<UInt8>()
     var workspace_capacity: UInt64 = 0
-    // The header types this as a stdk_callback; it stays opaque because
-    // hosts build it from a CFunc via unsafe cast.
     var callback: CPointer<Unit> = CPointer<Unit>()
     var callback_context: CPointer<Unit> = CPointer<Unit>()
     var reserved: VArray<UInt64, $4> = [0, 0, 0, 0]
 }
 
-// The C ABI fixes these parameter counts, so the parameter-list style
-// rule does not apply here.
 // cjlint-ignore -start !G.FUN.01
 foreign func stdk_call(call: CPointer<CallEnvelope>): UInt32
 
-foreign func stdk_session_storage(component: CString, verb: CString): UInt64
+foreign func stdk_session_storage(component: CString, verb: CString, provider: UInt32): UInt64
 
-foreign func stdk_session_create(component: CString, verb: CString, storage: CPointer<UInt8>, storage_len: UInt64): UInt32
+foreign func stdk_session_create(component: CString, verb: CString, storage: CPointer<UInt8>, storage_len: UInt64, provider: UInt32): UInt32
 
 foreign func stdk_session_bounded(component: CString, verb: CString, storage: CPointer<UInt8>, storage_len: UInt64,
-    max_encoded: UInt64, max_decoded: UInt64, max_work: UInt64, max_entries: UInt64): UInt32
+    max_encoded: UInt64, max_decoded: UInt64, max_work: UInt64, max_entries: UInt64, provider: UInt32): UInt32
 
 foreign func stdk_session_step(session: CPointer<Unit>, input: CPointer<UInt8>, input_len: UInt64,
     output: CPointer<UInt8>, output_len: UInt64, end_of_input: Int32, counts_out: CPointer<UInt64>,
@@ -83,18 +74,17 @@ public func invoke(call: CPointer<CallEnvelope>): UInt32 {
     unsafe { stdk_call(call) }
 }
 
-// Session boundary: caller-owned storage, opaque handles, no allocator.
-public func sessionStorage(component: CString, verb: CString): UInt64 {
-    unsafe { stdk_session_storage(component, verb) }
+public func sessionStorage(component: CString, verb: CString, provider: UInt32): UInt64 {
+    unsafe { stdk_session_storage(component, verb, provider) }
 }
 
-public func sessionCreate(component: CString, verb: CString, storage: CPointer<UInt8>, storageLen: UInt64): UInt32 {
-    unsafe { stdk_session_create(component, verb, storage, storageLen) }
+public func sessionCreate(component: CString, verb: CString, storage: CPointer<UInt8>, storageLen: UInt64, provider: UInt32): UInt32 {
+    unsafe { stdk_session_create(component, verb, storage, storageLen, provider) }
 }
 
 public func sessionBounded(component: CString, verb: CString, storage: CPointer<UInt8>, storageLen: UInt64,
-    maxEncoded: UInt64, maxDecoded: UInt64, maxWork: UInt64, maxEntries: UInt64): UInt32 {
-    unsafe { stdk_session_bounded(component, verb, storage, storageLen, maxEncoded, maxDecoded, maxWork, maxEntries) }
+    maxEncoded: UInt64, maxDecoded: UInt64, maxWork: UInt64, maxEntries: UInt64, provider: UInt32): UInt32 {
+    unsafe { stdk_session_bounded(component, verb, storage, storageLen, maxEncoded, maxDecoded, maxWork, maxEntries, provider) }
 }
 
 public func sessionStep(session: CPointer<Unit>, input: CPointer<UInt8>, inputLen: UInt64, output: CPointer<UInt8>,
@@ -111,7 +101,6 @@ public func sessionDestroy(session: CPointer<Unit>): UInt32 {
     unsafe { stdk_session_destroy(session) }
 }
 
-// Versioned "v1:component/verb,..." list; the prefix is the retirement mechanism.
 public func sessionCatalog(): String {
     unsafe { stdk_session_catalog().toString() }
 }

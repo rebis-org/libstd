@@ -6,8 +6,8 @@
     .parameters = .{},
     .capabilities = .{ "read", "write", "replay" },
     .sizing = "measured",
-    .commit = "tentative",
-    .limits = .{ .window = 49152, .block = 0, .history = 0 },
+    .commit = "irreversible",
+    .limits = .{ .window = 49151, .block = 0, .history = 0 },
     .benchmark = .{
         .row = "lzo",
         .params = "lzo",

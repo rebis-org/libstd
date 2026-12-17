@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const components = @import("components");
+const options = @import("options");
 
 const api = @import("api.zig");
 const archive = @import("archive.zig");
@@ -15,6 +16,7 @@ const lzma = @import("lzma.zig");
 const primitives = @import("primitives.zig");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
+const rar = @import("rar.zig");
 const registry_checks = @import("registry.zig");
 const seven_zip = @import("sevenzip.zig");
 const tar = @import("tar.zig");
@@ -23,7 +25,6 @@ const xz = @import("xz.zig");
 const zip = @import("zip.zig");
 const zstd = @import("zstd.zig");
 
-// Suites derive from the component table, so removing a descriptor removes its suite. Harness constants duplicate it; descriptors stay authoritative.
 comptime {
     const Pin = struct { component: []const u8, parameter: []const u8, family: u16, ordinal: u32 };
     const pins = [_]Pin{
@@ -101,8 +102,6 @@ const format_groups = format_block: {
         components: []const []const u8,
         scenarios: []const harness.Scenario,
     };
-    // Component keys use frozen descriptor identity; profiles, benchmark
-    // rows, and suite labels use released stems. Do not unify.
     const mapping = [_]Group{
         .{ .components = &.{ "deflate", "gzip", "bzip2" }, .scenarios = &transform.scenarios },
         .{ .components = &.{"deflate"}, .scenarios = &inflate.scenarios },
@@ -113,6 +112,7 @@ const format_groups = format_block: {
         .{ .components = &.{"zip"}, .scenarios = &zip.scenarios },
         .{ .components = &.{"sevenzip"}, .scenarios = &seven_zip.scenarios },
         .{ .components = &.{"rar"}, .scenarios = &archive.scenarios },
+        .{ .components = &.{"rar"}, .scenarios = &rar.scenarios },
         .{ .components = &.{ "zlib", "lz4" }, .scenarios = &containers.scenarios },
     };
     var list: []const harness.Scenario = &.{};
@@ -121,6 +121,14 @@ const format_groups = format_block: {
             if (componentPresent(name)) break true;
         } else false;
         if (present) list = list ++ group.scenarios;
+    }
+    if (options.grammar_impl == .vendor or options.grammar_impl == .mergeable) {
+        list = list ++ zip.vendor_scenarios;
+        list = list ++ seven_zip.vendor_scenarios;
+    }
+    if (options.grammar_system or options.grammar_impl == .mergeable) {
+        list = list ++ zip.system_scenarios;
+        list = list ++ seven_zip.system_scenarios;
     }
     break :format_block list;
 };
@@ -166,7 +174,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--scenario")) {
             filter_scenario = args.next() orelse return error.MissingScenarioArgument;
         } else if (std.mem.eql(u8, arg, "--strict")) {
-            // CI sets this where every reference tool is installed, so an unverified scenario fails the run instead of hiding.
             strict = true;
         } else if (catalog_path == null) {
             catalog_path = arg;
@@ -192,9 +199,12 @@ pub fn main(init: std.process.Init) !void {
         if (filter_scenario) |name| {
             if (!std.mem.eql(u8, scenario.name, name)) continue;
         }
+        if (grammarExternal() and grammarOnly(scenario.suite) and !grammarArmedSuite(scenario.suite) and !grammarArmedScenario(scenario.name)) {
+            unverified += 1;
+            std.debug.print("Scenario \"{s}\" unverified: the fixed external grammar provider serves no operation of this format.\n", .{scenario.name});
+            continue;
+        }
         const partial = runScenario(scenario) catch |err| {
-            // A missing reference tool skips the scenario, matching the
-            // missing-library convention; everything else fails the run.
             if (err == error.ReferenceToolUnavailable) {
                 skipped += 1;
                 std.debug.print("Scenario \"{s}\" skipped: reference tool unavailable.\n", .{scenario.name});
@@ -209,7 +219,10 @@ pub fn main(init: std.process.Init) !void {
             verified += 1;
         }
     }
-    std.debug.print("ORACLES_END verified={d} unverified={d} skipped={d}\n", .{ verified, unverified, skipped });
+    var verdict_buffer: [160]u8 = undefined;
+    const verdict = std.mem.print(&verdict_buffer, "ORACLES_END verified={d} unverified={d} skipped={d}\n", .{ verified, unverified, skipped }) catch "ORACLES_END\n";
+    std.debug.print("{s}", .{verdict});
+    std.Io.File.stdout().writeStreamingAll(init.io, verdict) catch {};
     if (strict and (unverified != 0 or skipped != 0)) {
         std.debug.print("strict run: {d} unverified and {d} skipped scenarios.\n", .{ unverified, skipped });
         std.process.exit(1);
@@ -220,6 +233,27 @@ pub fn main(init: std.process.Init) !void {
     if (filter_scenario) |name| {
         if (!hasScenario("name", name)) return error.UnknownScenarioFilter;
     }
+}
+
+fn grammarExternal() bool {
+    return options.grammar_impl == .vendor or options.grammar_impl == .system;
+}
+
+fn grammarArmedSuite(suite: []const u8) bool {
+    return std.mem.eql(u8, suite, "zip") or std.mem.eql(u8, suite, "seven_zip");
+}
+
+fn grammarArmedScenario(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "archive squashfs ");
+}
+
+const grammar_only_suites = [_][]const u8{ "bound", "lzma", "xz", "tar", "zip", "sevenzip", "archive", "containers", "interop" };
+
+fn grammarOnly(suite: []const u8) bool {
+    for (grammar_only_suites) |name| {
+        if (std.mem.eql(u8, suite, name)) return true;
+    }
+    return false;
 }
 
 fn hasScenario(comptime field: []const u8, name: []const u8) bool {

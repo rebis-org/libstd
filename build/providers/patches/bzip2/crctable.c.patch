@@ -1,0 +1,13 @@
+diff --git a/crctable.c b/crctable.c
+index 8daae06..211fb72 100644
+--- a/crctable.c
++++ b/crctable.c
+@@ -28,7 +28,7 @@
+   comp.compression FAQ.
+ --*/
+ 
+-UInt32 BZ2_crc32Table[256] = {
++const UInt32 BZ2_crc32Table[256] = {
+ 
+    /*-- Ugly, innit? --*/
+ 

@@ -52,7 +52,6 @@ pub fn runRawVsGzip(r: *harness.Runner) anyerror!void {
     if (!std.mem.eql(u8, &output_a, &output_b)) return error.ValidOutputMismatch;
     if (r.response.byte_length != input_buffer.len) return error.ValidLengthMismatch;
 
-    // Statuses may differ: the gzip wrapper detects the missing trailer.
     const trunc_points = [_]usize{ 1, payload.len / 4, payload.len / 2, payload.len - 1 };
     for (trunc_points) |t| {
         if (t == 0 or t >= payload.len) continue;
@@ -68,7 +67,6 @@ pub fn runRawVsGzip(r: *harness.Runner) anyerror!void {
         if (!std.mem.eql(u8, output_a[0..min_len], output_b[0..min_len])) return error.TruncatedOutputMismatch;
     }
 
-    // Raw deflate has no integrity check, so only the produced prefix is compared.
     const corrupt_offsets = [_]usize{ 0, payload.len / 3, payload.len / 2, payload.len - 2 };
     for (corrupt_offsets) |off| {
         if (off >= payload.len) continue;
@@ -134,7 +132,6 @@ pub fn runSingleVsTwoPass(r: *harness.Runner) anyerror!void {
 }
 
 pub fn runBatchBoundaries(r: *harness.Runner) anyerror!void {
-    // Long literals plus matches force flushes across block boundaries.
     var pattern: [1024]u8 = undefined;
     var i: usize = 0;
     while (i < pattern.len) : (i += 1) {
@@ -156,7 +153,7 @@ pub fn runBatchBoundaries(r: *harness.Runner) anyerror!void {
 }
 
 pub const scenarios = harness.scenarios("inflate", &.{}, &.{
-    .{ .name = "raw vs gzip", .run = runRawVsGzip, .workspace_size = 65536 + 4096, .output_size = 4096, .encoded_size = 8192 },
-    .{ .name = "single-pass vs two-pass", .run = runSingleVsTwoPass, .workspace_size = 65536 + 4096, .output_size = 4096, .encoded_size = 8192 },
-    .{ .name = "literal boundaries", .run = runBatchBoundaries, .workspace_size = 65536 + 4096, .output_size = 4096, .encoded_size = 8192 },
+    .{ .name = "raw vs gzip", .run = runRawVsGzip, .workspace_size = 256 * 1024, .output_size = 4096, .encoded_size = 8192 },
+    .{ .name = "single-pass vs two-pass", .run = runSingleVsTwoPass, .workspace_size = 256 * 1024, .output_size = 4096, .encoded_size = 8192 },
+    .{ .name = "literal boundaries", .run = runBatchBoundaries, .workspace_size = 256 * 1024, .output_size = 4096, .encoded_size = 8192 },
 });

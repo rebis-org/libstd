@@ -7,7 +7,6 @@ const lease = interface.lease;
 const span = interface.span;
 const surface = interface.surface;
 
-// Re-executes per scenario: contract violations trap the process, so driver and scenarios cannot share an address space.
 fn scenarioWritePastEnd() void {
     var storage: [16]u8 = undefined;
     const view = span.mutSpan(&storage, storage.len) catch unreachable;
@@ -37,7 +36,7 @@ fn scenarioRevokedLease() void {
     var storage: [16]u8 = undefined;
     var slots: [4]lease.Registry.Slot = undefined;
     var registry = lease.Registry.init(&slots);
-    const memory = span.constSpan(&storage, storage.len) catch unreachable;
+    const memory = span.mutSpan(&storage, storage.len) catch unreachable;
     const token = registry.lease(memory) catch unreachable;
     registry.revoke(token);
     _ = registry.span(token, 0, 1);
@@ -50,7 +49,7 @@ fn scenarioUnknownLease() void {
 }
 
 fn scenarioStaleBlock() void {
-    var storage: [32]u8 = undefined;
+    var storage: [32]u8 = @splat(0);
     var tracked = block.Block.init(&storage) catch unreachable;
     const view = tracked.acquire();
     tracked.free();
@@ -58,7 +57,7 @@ fn scenarioStaleBlock() void {
 }
 
 fn scenarioDoublePoison() void {
-    var storage: [32]u8 = undefined;
+    var storage: [32]u8 = @splat(0);
     var tracked = block.Block.init(&storage) catch unreachable;
     const first = tracked.acquire();
     tracked.free();
@@ -79,8 +78,8 @@ fn scenarioCleanSessions() void {
     var right_slots: [2]lease.Registry.Slot = undefined;
     var left = lease.Registry.init(&left_slots);
     var right = lease.Registry.init(&right_slots);
-    const left_lease = left.lease(span.constSpan(&left_storage, left_storage.len) catch unreachable) catch unreachable;
-    const right_lease = right.lease(span.constSpan(&right_storage, right_storage.len) catch unreachable) catch unreachable;
+    const left_lease = left.lease(span.mutSpan(&left_storage, left_storage.len) catch unreachable) catch unreachable;
+    const right_lease = right.lease(span.mutSpan(&right_storage, right_storage.len) catch unreachable) catch unreachable;
     left.span(left_lease, 0, 8).write(0, "aaaaaaaa");
     right.span(right_lease, 0, 8).write(0, "bbbbbbbb");
     left.revoke(left_lease);
@@ -114,13 +113,13 @@ fn scenarioCleanLease() void {
     var storage: [16]u8 = undefined;
     var slots: [4]lease.Registry.Slot = undefined;
     var registry = lease.Registry.init(&slots);
-    const token = registry.lease(span.constSpan(&storage, storage.len) catch unreachable) catch unreachable;
+    const token = registry.lease(span.mutSpan(&storage, storage.len) catch unreachable) catch unreachable;
     const view = registry.span(token, 4, 8);
     view.write(0, "abcd");
 }
 
 fn scenarioCleanBlock() void {
-    var storage: [32]u8 = undefined;
+    var storage: [32]u8 = @splat(0);
     var tracked = block.Block.init(&storage) catch unreachable;
     const view = tracked.acquire();
     tracked.free();
@@ -142,7 +141,6 @@ fn scenarioCopyRoundTrip() void {
     if (!std.mem.eql(u8, &destination, &source)) std.process.exit(5);
 }
 
-// Single table for both modes: a separate name list drifts (copy-null once shipped without driver coverage).
 const Expect = union(enum) {
     trap: void,
     exit: u8,
@@ -167,12 +165,10 @@ const scenarios = [_]struct {
     .{ .name = "clean-lease", .expect = .{ .exit = 0 }, .run = scenarioCleanLease },
     .{ .name = "clean-block", .expect = .{ .exit = 0 }, .run = scenarioCleanBlock },
     .{ .name = "clean-sessions", .expect = .{ .exit = 0 }, .run = scenarioCleanSessions },
-    // Null with nonzero length reports invalid_call, not a trap.
     .{ .name = "copy-null", .expect = .{ .exit = 1 }, .run = scenarioCopyNull },
     .{ .name = "copy-round-trip", .expect = .{ .exit = 0 }, .run = scenarioCopyRoundTrip },
 };
 
-// Signals 4-11 cover SIGILL..SIGSEGV. SIGTRAP and debug panics land in the same band.
 fn isTrapSignal(term: std.process.Child.Term) bool {
     return switch (term) {
         .signal => |sig| @backingInt(sig) >= 4 and @backingInt(sig) <= 11,

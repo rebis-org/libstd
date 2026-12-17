@@ -6,6 +6,6 @@
     .parameters = .{},
     .capabilities = .{ "read", "write", "size", "replay" },
     .sizing = "metadata_exact",
-    .commit = "confirmed",
+    .commit = "revertible",
     .limits = .{ .window = 0, .block = 0, .history = 0 },
 }

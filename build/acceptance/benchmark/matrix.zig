@@ -1,10 +1,6 @@
 const std = @import("std");
 
-// Rows derive from descriptors; deleting a descriptor drops its rows with no central edits.
 const generated = @import("components");
-
-// Format uses the released profile stem (seven_zip); Cmd mirrors the
-// reference binary name (7zz); Lib mirrors the bridge module name.
 
 pub const Format = enum { gzip, bzip2, lzma, lzma2, lzma_file, xz, zstd, tar, zip, seven_zip, rar, zlib, lz4, brotli, squashfs, iso, dwarfs, lzo };
 pub const Cmd = enum { sevenzz, zstd, xz, bzip2, gzip, tar, ziptool, unrar, lzma, lz4, brotli };

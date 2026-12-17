@@ -2,18 +2,14 @@ const std = @import("std");
 
 const lz4 = @import("../../representation/leaf/lz4/onprem.zig");
 const sessions = @import("../sessions.zig");
+const stage = @import("../stage.zig");
 const lz4_family = @import("lz4.zig");
-const session = @import("session.zig");
-const stage = @import("stage.zig");
-const step = @import("step.zig");
 
 const StepResult = sessions.StepResult;
+const framingFailed = sessions.framingFailed;
+const stateSize = sessions.stateSize;
 const lz4BlockCompressBound = lz4_family.lz4BlockCompressBound;
-const stateSize = session.stateSize;
-const framingFailed = step.framingFailed;
 
-// Pre-1.8 legacy frame (magic 0x184C2102 plus version nibble): raw LZ4
-// blocks up to 8 MiB, no descriptor or checksums, EOF-terminated.
 const lz4_legacy_block_size: usize = 8 * 1024 * 1024;
 const lz4_legacy_bound: usize = lz4BlockCompressBound(lz4_legacy_block_size);
 const lz4_legacy_magic: u32 = 0x184C2102;
@@ -36,7 +32,8 @@ pub fn lz4LegacyDecodeStorage() usize {
     return stateSize(Lz4LegacyDecode) + lz4_legacy_bound + lz4_legacy_block_size;
 }
 
-pub fn lz4LegacyDecodeInit(storage: []u8, budgets: sessions.Budgets) error{CapacityException}!*Lz4LegacyDecode {
+pub fn lz4LegacyDecodeInit(storage: []u8, budgets: sessions.Budgets, provider: sessions.Provider) error{CapacityException}!*Lz4LegacyDecode {
+    _ = provider;
     const size = stateSize(Lz4LegacyDecode);
     if (storage.len < size + lz4_legacy_bound + lz4_legacy_block_size) return error.CapacityException;
     const state: *Lz4LegacyDecode = @ptrCast(@alignCast(storage.ptr));
@@ -48,13 +45,13 @@ pub fn lz4LegacyDecodeInit(storage: []u8, budgets: sessions.Budgets) error{Capac
     return state;
 }
 
-const lz4_legacy_decode_pair = session.Pair(.{ .state = Lz4LegacyDecode, .storage = lz4LegacyDecodeStorage, .init = lz4LegacyDecodeInit, .step = lz4LegacyDecodeStep });
+const lz4_legacy_decode_pair = sessions.Pair(.{ .state = Lz4LegacyDecode, .storage = lz4LegacyDecodeStorage, .init = lz4LegacyDecodeInit, .step = lz4LegacyDecodeStep });
 pub const lz4LegacyDecodeSession = lz4_legacy_decode_pair.session;
+pub const lz4LegacyDecodeDriver = lz4_legacy_decode_pair.driver;
 
 pub fn lz4LegacyDecodeStep(state: *Lz4LegacyDecode, input: []const u8, output: []u8, end_of_input: bool) StepResult {
     var result = StepResult{};
     if (state.phase == .done) {
-        // The slice route requires the frame to end exactly at input end.
         if (input.len > 0) return framingFailed(&result, 0, error.DataException);
         result.consumed = 0;
         result.status = .done;
@@ -102,8 +99,6 @@ pub fn lz4LegacyDecodeStep(state: *Lz4LegacyDecode, input: []const u8, output: [
                         continue;
                     },
                     .truncated => {
-                        // EOF at a block boundary ends the frame; a partial
-                        // size word is truncation.
                         if (state.stage.read == state.stage.len) {
                             state.phase = .done;
                             result.status = .done;
@@ -115,8 +110,6 @@ pub fn lz4LegacyDecodeStep(state: *Lz4LegacyDecode, input: []const u8, output: [
                 const block_len: usize = std.mem.readInt(u32, avail[0..4], .little);
                 state.stage.read += 4;
                 if (block_len == 0) {
-                    // The kernel terminator: nothing may follow, matching
-                    // the slice route's exact-consumption check.
                     if (end_of_input and state.stage.read < state.stage.len) return framingFailed(&result, accepted, error.DataException);
                     state.phase = .done;
                     result.status = .done;

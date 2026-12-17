@@ -12,7 +12,7 @@
     },
     .capabilities = .{ "read", "replay" },
     .sizing = "measured",
-    .commit = "tentative",
+    .commit = "irreversible",
     .limits = .{ .window = 65535, .block = 4194304, .history = 0 },
     .benchmark = .{
         .row = "lz4",

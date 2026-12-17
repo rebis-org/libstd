@@ -18,7 +18,6 @@ pub const Status = struct {
     pub const cancelled: u32 = 9;
 };
 
-pub const node_flag_optional: u32 = 1;
 pub const node_flag_callback_resource: u32 = 2;
 
 pub const Node = extern struct {
@@ -85,7 +84,6 @@ pub const Call = extern struct {
 
 pub extern fn stdk_call(call: *Call) callconv(.c) u32;
 
-// The completion record is caller-owned storage and the ticket its pointer; both shapes are C-representable for host pools.
 pub const Completion = extern struct {
     structure_size: u32,
     state: u32,

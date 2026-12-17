@@ -1,0 +1,186 @@
+diff --git c/squashfs-tools/unsquash-4.c i/squashfs-tools/unsquash-4.c
+index 7336f8f..3be1934 100644
+--- c/squashfs-tools/unsquash-4.c
++++ i/squashfs-tools/unsquash-4.c
+@@ -25,13 +25,17 @@
+ 
+ #include "unsquashfs.h"
+ #include "squashfs_swap.h"
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ #include "xattr.h"
++#endif
+ #include "compressor.h"
+ #include "alloc.h"
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static struct squashfs_fragment_entry *fragment_table;
+ static unsigned int *id_table;
+ static squashfs_operations ops;
++#endif
+ 
+ static void read_block_list(unsigned int *block_list, long long start,
+ 					unsigned int offset, int blocks)
+@@ -129,11 +133,21 @@ static void read_fragment(unsigned int fragment, long long *start_block, int *si
+ 
+ static struct inode *read_inode(unsigned int start_block, unsigned int offset)
+ {
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++	union squashfs_inode_header *header_ptr =
++		&stdk_squashfs_reader_active()->inode_header;
++	struct inode *inode_ptr = &stdk_squashfs_reader_active()->inode;
++#define header (*header_ptr)
++#define i (*inode_ptr)
++#else
+ 	static union squashfs_inode_header header;
++#endif
+ 	long long start = sBlk.s.inode_table_start + start_block;
+ 	long long st = start;
+ 	unsigned int off = offset;
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ 	static struct inode i;
++#endif
+ 	int res;
+ 
+ 	TRACE("read_inode: reading inode [%d:%d]\n", start_block,  offset);
+@@ -343,6 +357,10 @@ static struct inode *read_inode(unsigned int start_block, unsigned int offset)
+ 	}
+ 	return &i;
+ }
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++#undef header
++#undef i
++#endif
+ 
+ 
+ static struct dir *squashfs_opendir(unsigned int block_start, unsigned int offset,
+@@ -581,9 +599,15 @@ static int read_filesystem_tables()
+ 			goto corrupted;
+ 		}
+ 
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++		if(stdk_squashfs_reader_xattr_table_sane(&table_start) !=
++				STDK_SQUASHFS_READER_OK)
++			goto corrupted;
++#else
+ 		sBlk.xattr_ids = read_xattrs_from_disk(fd, &sBlk.s, no_xattrs, &table_start);
+ 		if(sBlk.xattr_ids == 0)
+ 			exit(1);
++#endif
+ 	} else
+ 		table_start = sBlk.s.bytes_used;
+ 
+@@ -671,6 +695,32 @@ corrupted:
+ }
+ 
+ 
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++int stdk_squashfs_reader_xattr_table_sane(long long *table_start)
++{
++	struct squashfs_xattr_table table;
++	unsigned long long index_bytes;
++	unsigned long long available;
++
++	if(read_fs_bytes(fd, sBlk.s.xattr_id_table_start, sizeof(table),
++				&table) == FALSE)
++		return STDK_SQUASHFS_READER_INVALID_DATA;
++	SQUASHFS_INSWAP_XATTR_TABLE(&table);
++	if(table.xattr_ids == 0)
++		return STDK_SQUASHFS_READER_INVALID_DATA;
++	index_bytes = SQUASHFS_XATTR_BLOCK_BYTES(table.xattr_ids);
++	available = (unsigned long long) sBlk.s.bytes_used -
++		((unsigned long long) sBlk.s.xattr_id_table_start +
++		 sizeof(table));
++	if(index_bytes != available)
++		return STDK_SQUASHFS_READER_INVALID_DATA;
++	*table_start = table.xattr_table_start;
++	sBlk.xattr_ids = table.xattr_ids;
++	return STDK_SQUASHFS_READER_OK;
++}
++#endif
++
++
+ int read_super_4(squashfs_operations **s_ops)
+ {
+ 	struct squashfs_super_block sBlk_4;
+@@ -685,6 +737,25 @@ int read_super_4(squashfs_operations **s_ops)
+ 		return res;
+ 
+ 	if(sBlk_4.s_magic == SQUASHFS_MAGIC_STREAMED || sBlk_4.s_magic == SQUASHFS_MAGIC_STREAMED_SWAPPED) {
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++		long long length = (long long)
++			stdk_squashfs_reader_active()->archive_length;
++		long long count;
++
++		if(length < (long long) sizeof(struct squashfs_super_block)) {
++			ERROR("read_super_4: filesystem too small\n");
++			return FALSE;
++		}
++
++		stdk_squashfs_reader_active()->read_cursor =
++			length - (long long) sizeof(struct squashfs_super_block);
++		count = read_bytes(fd, &sBlk_4,
++				sizeof(struct squashfs_super_block));
++		if(count < sizeof(struct squashfs_super_block)) {
++			ERROR("read_super_4: Read on filesystem failed\n");
++			return FALSE;
++		}
++#else
+ 		long long res = lseek(fd, 0, SEEK_END);
+ 
+ 		if(res == -1) {
+@@ -706,6 +777,7 @@ int read_super_4(squashfs_operations **s_ops)
+ 			ERROR("read_super_4: Read on filesystem failed\n");
+ 			return FALSE;
+ 		}
++#endif
+ 	}
+ 
+ 	swap = sBlk_4.s_magic != SQUASHFS_MAGIC;
+@@ -719,7 +791,8 @@ int read_super_4(squashfs_operations **s_ops)
+ 		/*
+ 		 * Check the compression type
+ 		 */
+-		comp = lookup_compressor_id(sBlk.s.compression);
++		stdk_squashfs_reader_active()->compressor =
++			lookup_compressor_id(sBlk.s.compression);
+ 		return TRUE;
+ 	}
+ 
+@@ -727,6 +800,7 @@ int read_super_4(squashfs_operations **s_ops)
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static long long read_xattr_ids()
+ {
+ 	int res;
+@@ -833,6 +907,22 @@ static void squashfs_stat(char *source)
+ }
+ 
+ 
++#endif
++
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++void stdk_squashfs_reader_init_operations(void)
++{
++	squashfs_operations *operations =
++		&stdk_squashfs_reader_active()->operations;
++
++	operations->opendir = squashfs_opendir;
++	operations->read_fragment = read_fragment;
++	operations->read_block_list = read_block_list;
++	operations->read_inode = read_inode;
++	operations->read_filesystem_tables = read_filesystem_tables;
++	operations->stat = NULL;
++}
++#else
+ static squashfs_operations ops = {
+ 	.opendir = squashfs_opendir,
+ 	.read_fragment = read_fragment,
+@@ -841,3 +931,5 @@ static squashfs_operations ops = {
+ 	.read_filesystem_tables = read_filesystem_tables,
+ 	.stat = squashfs_stat
+ };
++
++#endif
+\ No newline at end of file

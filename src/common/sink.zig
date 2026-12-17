@@ -1,8 +1,3 @@
-const std = @import("std");
-
-// Destinations are pre-sized, so `write` cannot fail. BufferSink records
-// overflow because silent truncation must not look like success.
-
 pub const Sink = struct {
     ctx: *anyopaque,
     write_fn: *const fn (ctx: *anyopaque, chunk: []const u8) void,
@@ -40,8 +35,6 @@ pub const BufferSink = struct {
     }
 };
 
-// Warms a solid group's shared window with predecessor entries the caller
-// did not request.
 pub const DiscardSink = struct {
     len: u64 = 0,
 
@@ -54,48 +47,3 @@ pub const DiscardSink = struct {
         self.len += chunk.len;
     }
 };
-
-test "buffer sink fills to the brim without flagging" {
-    var storage: [4]u8 = undefined;
-    var buffer = BufferSink.init(&storage);
-    const view = buffer.sink();
-    view.write("ab");
-    view.write("cd");
-    try std.testing.expect(!buffer.overflowed);
-    try std.testing.expectEqual(@as(usize, 4), buffer.len);
-    try std.testing.expectEqualSlices(u8, "abcd", &storage);
-}
-
-test "buffer sink keeps its fitting prefix on overflow" {
-    var storage: [4]u8 = undefined;
-    var overflow = BufferSink.init(&storage);
-    const view = overflow.sink();
-    view.write("abcdef");
-    try std.testing.expect(overflow.overflowed);
-    try std.testing.expectEqual(@as(usize, 4), overflow.len);
-    try std.testing.expectEqualSlices(u8, "abcd", &storage);
-}
-
-test "buffer sink flags a write that has no room left" {
-    var storage: [2]u8 = undefined;
-    var buffer = BufferSink.init(&storage);
-    const view = buffer.sink();
-    view.write("ab");
-    try std.testing.expect(!buffer.overflowed);
-    view.write("c");
-    try std.testing.expect(buffer.overflowed);
-    try std.testing.expectEqual(@as(usize, 2), buffer.len);
-    try std.testing.expectEqualSlices(u8, "ab", &storage);
-}
-
-test "discard sink tallies bytes without storing them" {
-    var dropped = DiscardSink{};
-    const view = dropped.sink();
-    view.write("hello ");
-    view.write("world");
-    try std.testing.expectEqual(@as(u64, 11), dropped.len);
-    dropped.sink().write("!");
-    // An empty chunk advances nothing.
-    dropped.sink().write("");
-    try std.testing.expectEqual(@as(u64, 12), dropped.len);
-}

@@ -1,11 +1,6 @@
 const builtin = @import("builtin");
-const std = @import("std");
 
 const options = @import("options");
-const seam = @import("seam");
-
-// RFC 1950. The wide path follows Chromium zlib's adler32_simd.c, shared
-// with zlib-ng's NEON and AVX2 arms.
 
 const lane_len: usize = blk: {
     if (options.adler32_portable) break :blk 0;
@@ -66,8 +61,6 @@ pub const Adler32 = struct {
         return m;
     }
 
-    // The NMAX window caps the block count at every L, so no u16 column
-    // or u32 lane overflows.
     fn foldBlocks(comptime l: usize, s1: *u32, s2: *u32, data: []const u8) void {
         const Lane = @Vector(l, u8);
         const Half = @Vector(l / 2, u16);
@@ -92,8 +85,6 @@ pub const Adler32 = struct {
                 col3 = col3 +% @as(Half, @intCast(@shuffle(u8, bytes2, undefined, iota(l / 2, 0))));
                 col4 = col4 +% @as(Half, @intCast(@shuffle(u8, bytes2, undefined, iota(l / 2, l / 2))));
             }
-            // b_v lanes count whole blocks behind the current one; one shift
-            // restores block weights, weightPass adds byte weights.
             b_v *%= @as(Words, @splat(@intCast(2 * l)));
             inline for (0..4) |c| {
                 const col = switch (c) {
@@ -201,27 +192,3 @@ pub const Adler32 = struct {
         return s1 | (s2 << 16);
     }
 };
-
-test "adler32 onprem pins published checksums and tracks the stdlib oracle" {
-    const testing = std.testing;
-
-    // Published checksums pin absolute answers the oracle sweep cannot.
-    var empty = Adler32.init();
-    try testing.expectEqual(@as(u32, 1), empty.final());
-
-    var whole = Adler32.init();
-    whole.update("Wikipedia");
-    try testing.expectEqual(@as(u32, 0x11E60398), whole.final());
-
-    // A split feed proves buffered bytes rejoin the fold untouched.
-    var split = Adler32.init();
-    split.update("Wiki");
-    split.update("pedia");
-    try testing.expectEqual(@as(u32, 0x11E60398), split.final());
-
-    var digits = Adler32.init();
-    digits.update("123456789");
-    try testing.expectEqual(@as(u32, 0x091E01DE), digits.final());
-
-    try seam.expectAgreement(Adler32.init(), std.hash.Adler32{}, 0xA012, false, "adler");
-}

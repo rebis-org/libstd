@@ -1,0 +1,22 @@
+diff --git c/squashfs-tools/unsquash-34.c i/squashfs-tools/unsquash-34.c
+index d61ad1c..2813179 100644
+--- c/squashfs-tools/unsquash-34.c
++++ i/squashfs-tools/unsquash-34.c
+@@ -27,13 +27,17 @@
+ #include "unsquashfs.h"
+ #include "alloc.h"
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static unsigned int **inumber_table = NULL;
+ static char ***lookup_table = NULL;
++#endif
+ 
+ long long *alloc_index_table(int indexes)
+ {
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ 	static long long *alloc_table = NULL;
+ 	static int alloc_size = 0;
++#endif
+ 	int length = indexes * sizeof(long long);
+ 
+ 	if(alloc_size < length || length == 0) {

@@ -32,7 +32,6 @@ pub const ReadCursor = struct {
         return std.mem.readInt(u32, &raw, .little);
     }
 
-    // A tenth byte pushes past 64 bits: a resource limit, not malformed input; formats here cap varints at nine bytes.
     pub fn readUleb128(self: *ReadCursor) error{ DataException, ResourceException }!u64 {
         var decoded: u64 = 0;
         var shift: u6 = 0;
@@ -66,7 +65,7 @@ pub fn utf16LeUnits(code_point: u21) usize {
 
 pub const WriteCursor = struct {
     buffer: []u8,
-    pos: usize,
+    pos: usize = 0,
 
     pub fn init(buffer: []u8) WriteCursor {
         return .{ .buffer = buffer, .pos = 0 };
@@ -74,6 +73,18 @@ pub const WriteCursor = struct {
 
     pub fn written(self: WriteCursor) usize {
         return self.pos;
+    }
+
+    pub fn write(self: *WriteCursor, chunk: []const u8) error{CapacityException}!void {
+        if (chunk.len > self.buffer.len - self.pos) return error.CapacityException;
+        @memcpy(self.buffer[self.pos..][0..chunk.len], chunk);
+        self.pos += chunk.len;
+    }
+
+    pub fn writeInt(self: *WriteCursor, comptime T: type, int: T, endian: std.lang.Endian) error{CapacityException}!void {
+        var storage: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &storage, int, endian);
+        try self.write(&storage);
     }
 
     pub fn writeUtf16Le(self: *WriteCursor, code_point: u21) error{CapacityException}!void {

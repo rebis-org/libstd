@@ -7,21 +7,10 @@ const reference = @import("acceptance/benchmark/refs.zig");
 const modules = @import("modules.zig");
 const common = @import("platform/common.zig");
 
-pub const Kind = enum { oracles, benchmark };
-
-pub const Unit = common.KindedUnit(Kind);
-
-pub const units = [_]Unit{
-    .{ .name = "oracles", .kind = .oracles },
-    .{ .name = "benchmark", .kind = .benchmark },
-};
-
 pub fn expand(b: *std.Build, ctx: *common.Settings) void {
-    const refs = ctx.refs orelse @panic("the vendor units must expand before the acceptance units.");
-    inline for (units) |unit| switch (unit.kind) {
-        .oracles => addOracles(b, ctx, refs),
-        .benchmark => addBenchmark(b, ctx, refs),
-    };
+    const refs = ctx.refs orelse @panic("the references must expand before the acceptance steps.");
+    addOracles(b, ctx, refs);
+    addBenchmark(b, ctx, refs);
     addOraclesUbsan(b, ctx, refs);
 }
 
@@ -34,29 +23,27 @@ fn addAcceptanceApp(
     b: *std.Build,
     ctx: *common.Settings,
     name: []const u8,
-    comptime spec: modules.Module,
+    comptime vendor: modules.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     extra_imports: []const std.Build.Module.Import,
     host: common.HostLibraries,
     step_name: []const u8,
     step_description: []const u8,
+    bind_step: bool,
+    passthru: bool,
 ) AcceptanceApp {
-    const module = modules.createFor(b, spec, target, optimize, ctx);
+    const module = modules.createFor(b, vendor, target, optimize, ctx);
     for (extra_imports) |import| module.addImport(import.name, import.module);
     const exe = b.addExecutable(.{ .name = name, .root_module = module });
     exe.root_module.linkLibrary(host.dynamic_library);
     const run = b.addRunArtifact(exe);
-    // Forward `--` args so suite and scenario filters reach the app:
-    // `zig build oracles -- --suite zstd` runs one suite.
-    run.addPassthruArgs();
-    b.step(step_name, step_description).dependOn(&run.step);
+    if (passthru) run.addPassthruArgs();
+    if (bind_step) b.step(step_name, step_description).dependOn(&run.step);
     return .{ .exe = exe, .run = run };
 }
 
 fn translateCModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
-    // Zig 0.17.0 moved translate-c out of the toolchain; the ZSF package
-    // is the same implementation, released separately.
     const translate_c = b.dependency("translate_c", .{});
     const translator: Translator = .init(translate_c, .{
         .c_source_file = b.path("build/acceptance/oracles/c/c.h"),
@@ -66,22 +53,10 @@ fn translateCModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     return translator.mod;
 }
 
-fn abVariantModule(b: *std.Build, name: []const u8) *std.Build.Module {
-    const variant = b.addOptions();
-    variant.addOption([]const u8, "name", name);
-    return variant.createModule();
-}
-
 fn checkedModule(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, sanitize_c: ?std.zig.SanitizeC) *std.Build.Module {
     const module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize });
     if (sanitize_c) |sanitize| module.sanitize_c = sanitize;
     return module;
-}
-
-fn skipVariantHostLibraries(b: *std.Build, ctx: *const common.Settings) common.HostLibraries {
-    const skip_options = b.addOptions();
-    common.putUniformOptions(skip_options, .onprem, ctx.portable);
-    return common.addHostLibrariesWithOptions(b, ctx.target, ctx.optimize, ctx.portable, skip_options.createModule(), ctx.sanitize_c);
 }
 
 fn linkOracleRefs(app: AcceptanceApp, refs: reference.Refs, catalog: std.Build.LazyPath) void {
@@ -100,10 +75,12 @@ fn addTrapRun(b: *std.Build, ctx: *const common.Settings, target: std.Build.Reso
     return b.addRunArtifact(trap_exe);
 }
 
-fn addContractCheck(b: *std.Build, interface: *std.Build.Module, components: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, sanitize_c: ?std.zig.SanitizeC, exe_name: []const u8, catalog: std.Build.LazyPath) *std.Build.Step.Run {
-    const kernel_module = checkedModule(b, "src/kernel/root.zig", target, optimize, sanitize_c);
+fn addContractCheck(b: *std.Build, interface: *std.Build.Module, components: *std.Build.Module, ctx: *const common.Settings, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, sanitize_c: ?std.zig.SanitizeC, exe_name: []const u8, catalog: std.Build.LazyPath) *std.Build.Step.Run {
+    const kernel_module = checkedModule(b, "src/kernel.zig", target, optimize, sanitize_c);
     kernel_module.addImport("interface", interface);
     kernel_module.addImport("components", components);
+    kernel_module.addImport("options", ctx.options);
+    kernel_module.addImport("seam", modules.createFor(b, modules.seam, target, optimize, ctx));
     const contract_module = checkedModule(b, "build/acceptance/oracles/contract.zig", target, optimize, sanitize_c);
     contract_module.addImport("interface", interface);
     contract_module.addImport("kernel", kernel_module);
@@ -132,49 +109,29 @@ fn addOracleApp(
     ctx: *common.Settings,
     refs: reference.Refs,
     exe_name: []const u8,
-    variant_name: []const u8,
     modules_pair: modules.Components,
     c_module: *std.Build.Module,
     host: common.HostLibraries,
     step_name: []const u8,
     step_description: []const u8,
 ) AcceptanceApp {
-    const variant_module = abVariantModule(b, variant_name);
     const app = addAcceptanceApp(b, ctx, exe_name, modules.oracles, ctx.target, ctx.optimize, &.{
         .{ .name = "c", .module = c_module },
-        .{ .name = "ab_variant", .module = variant_module },
         .{ .name = "components", .module = modules_pair.components },
-    }, host, step_name, step_description);
+    }, host, step_name, step_description, false, false);
     linkOracleRefs(app, refs, ctx.generated.catalog);
     return app;
 }
 
-fn addAbComparison(b: *std.Build, baseline_exe: *std.Build.Step.Compile, skip_exe: *std.Build.Step.Compile, catalog: std.Build.LazyPath) void {
-    var runs: [2]*std.Build.Step.Run = undefined;
-    const exes = [_]*std.Build.Step.Compile{ baseline_exe, skip_exe };
-    inline for (exes, 0..) |exe, index| {
-        const ab_run = b.addRunArtifact(exe);
-        ab_run.addFileArg2(catalog, .{});
-        ab_run.addArg("--suite");
-        ab_run.addArg("lzma_ab");
-        ab_run.step.dependOn(&exe.step);
-        runs[index] = ab_run;
-    }
-    const diff = b.addSystemCommand(&.{ "diff", "-rq", "zig-out/oracles/ab/baseline", "zig-out/oracles/ab/skip" });
-    diff.step.dependOn(&runs[0].step);
-    diff.step.dependOn(&runs[1].step);
-    b.step("oracles_ab", "Compare LZMA encode output between the baseline and skip variants").dependOn(&diff.step);
-}
-
 const OracleApp = struct {
     app: AcceptanceApp,
+    trap: *std.Build.Step.Run,
+    contract: *std.Build.Step.Run,
     modules_pair: modules.Components,
     c_module: *std.Build.Module,
     run_ctx: common.Settings,
 };
 
-// The baseline assembly both entry points share: sanitized context,
-// translated C, and trap and contract wiring.
 fn baselineOracle(
     b: *std.Build,
     ctx: *common.Settings,
@@ -189,62 +146,81 @@ fn baselineOracle(
     var run_ctx = ctx.*;
     run_ctx.sanitize_c = sanitize_c;
     if (sanitize_c != null) {
-        run_ctx.host = common.addHostLibrariesWithOptions(b, ctx.target, ctx.optimize, ctx.portable, ctx.options, sanitize_c);
+        run_ctx.host = common.addHostLibrariesFull(b, ctx.target, ctx.optimize, ctx.portable, ctx.options, sanitize_c, ctx.demand, null);
     }
 
     const modules_pair = modules.componentsWithInterface(b, &run_ctx, ctx.target, ctx.target, ctx.optimize);
     const c_module = translateCModule(b, ctx.target, ctx.optimize);
-    const app = addOracleApp(b, &run_ctx, refs, exe_name, "baseline", modules_pair, c_module, run_ctx.host, step_name, step_description);
+    const app = addOracleApp(b, &run_ctx, refs, exe_name, modules_pair, c_module, run_ctx.host, step_name, step_description);
 
-    // Foreign scenarios shell out to the reference CLIs at run time, so
-    // oracles installs them even without the benchmark.
-    refs.dependOnTools(&app.run.step);
+    const trap = addTrapRun(b, &run_ctx, ctx.target, ctx.optimize, trap_name);
+    const contract = addContractCheck(b, modules_pair.interface, modules_pair.components, &run_ctx, ctx.target, ctx.optimize, sanitize_c, contract_name, ctx.generated.catalog);
 
-    // A contract violation traps, so the driver and each scenario
-    // cannot share one address space.
-    app.run.step.dependOn(&addTrapRun(b, &run_ctx, ctx.target, ctx.optimize, trap_name).step);
-    app.run.step.dependOn(&addContractCheck(b, modules_pair.interface, modules_pair.components, ctx.target, ctx.optimize, sanitize_c, contract_name, ctx.generated.catalog).step);
-
-    return .{ .app = app, .modules_pair = modules_pair, .c_module = c_module, .run_ctx = run_ctx };
+    return .{ .app = app, .trap = trap, .contract = contract, .modules_pair = modules_pair, .c_module = c_module, .run_ctx = run_ctx };
 }
 
 fn addOracles(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void {
     const oracle = baselineOracle(b, ctx, refs, ctx.sanitize_c, "oracles", "oracles", "Run the oracle suite against the system libraries", "oracles_trap", "contract_check");
     const app = oracle.app;
-
-    const skip_host = skipVariantHostLibraries(b, ctx);
-    const skip_app = addOracleApp(b, ctx, refs, "oracles_skip", "skip", oracle.modules_pair, oracle.c_module, skip_host, "oracles_skip", "Run the oracle suite against the encode A/B variant slot");
-    refs.dependOnTools(&skip_app.run.step);
-
-    addAbComparison(b, app.exe, skip_app.exe, ctx.generated.catalog);
+    const state = b.step("oracles", "Run the oracle suite against the system libraries");
+    state.dependOn(&oracle.trap.step);
+    state.dependOn(&oracle.contract.step);
+    refs.dependOnTools(state);
 
     const compose_ab_module = b.createModule(.{
-        .root_source_file = b.path("src/compose.zig"),
-        .target = modules.withKernelFeatures(ctx.target, ctx.kernel_isa),
+        .root_source_file = b.path("build/acceptance/compose.zig"),
+        .target = modules.kernelAdjustedTarget(modules.package_entry, ctx.target, ctx.portable, ctx.kernel_isa),
         .optimize = ctx.optimize,
     });
     compose_ab_module.addImport("options", ctx.options);
-    compose_ab_module.addImport("seam", modules.create(b, modules.seam, ctx));
+    compose_ab_module.addImport("libstd", ctx.package_module orelse @panic("the package module must expand before the acceptance steps."));
     const compose_ab_exe = b.addExecutable(.{ .name = "compose_ab", .root_module = compose_ab_module });
     const compose_ab_run = b.addRunArtifact(compose_ab_exe);
-    app.run.step.dependOn(&compose_ab_run.step);
+    state.dependOn(&compose_ab_run.step);
 
-    // The app without the run step, for hosts that cannot rebuild the
-    // reference CLIs; `--suite` still drives one suite.
+    const suites = b.option([]const u8, "suites", "Comma-separated oracle suites to run; absent runs every suite");
+    const strict = b.option(bool, "strict", "Fail the oracle run on any unverified or skipped scenario") orelse false;
+    if (suites) |list| {
+        var selected: usize = 0;
+        var tokens = std.mem.splitScalar(u8, list, ',');
+        while (tokens.next()) |raw| {
+            const name = std.mem.trim(u8, raw, " \t");
+            if (name.len == 0) continue;
+            selected += 1;
+            const run = b.addRunArtifact(app.exe);
+            run.addArg("--suite");
+            run.addArg(name);
+            if (strict) run.addArg("--strict");
+            run.addFileArg2(ctx.generated.catalog, .{});
+            const log = run.captureStdOut(.{ .basename = b.fmt("{s}.txt", .{name}) });
+            state.dependOn(&run.step);
+            const install = b.addInstallFileWithDir(log, .prefix, b.fmt("oracles-summary-{s}.txt", .{name}));
+            state.dependOn(&install.step);
+        }
+        if (selected == 0) @panic("the suites option names no suite.");
+    } else {
+        if (strict) app.run.addArg("--strict");
+        const log = app.run.captureStdOut(.{ .basename = "oracles.txt" });
+        const install = b.addInstallFileWithDir(log, .prefix, "oracles-summary.txt");
+        state.dependOn(&app.run.step);
+        state.dependOn(&install.step);
+    }
+
     const build_only = b.addInstallArtifact(app.exe, .{ .dest_sub_path = "oracles" });
     b.step("oracles_build", "Build the oracle app without running it").dependOn(&build_only.step);
 }
 
 fn addOraclesUbsan(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void {
     const oracle = baselineOracle(b, ctx, refs, .full, "ubsan", "ubsan", "Run the oracle suite with UBSan", "oracles_trap_ubsan", "contract_check_ubsan");
+    const state = b.step("ubsan", "Run the oracle suite with UBSan");
+    state.dependOn(&oracle.app.run.step);
+    state.dependOn(&oracle.trap.step);
+    state.dependOn(&oracle.contract.step);
+    refs.dependOnTools(state);
     if (b.option([]const u8, "suite", "Restrict the ubsan oracle run to one suite")) |suite| {
         oracle.app.run.addArg("--suite");
         oracle.app.run.addArg(suite);
     }
-
-    // compose_ab is a throughput gate; contention plus sanitizer slowdown
-    // would trip it, so ubsan leaves it out.
-    b.step("oracles_san", "Run all sanitizer suites (ASan is absent: Zig ships no ASan runtime)").dependOn(&oracle.app.run.step);
 }
 
 fn addBenchmarkApp(
@@ -257,50 +233,25 @@ fn addBenchmarkApp(
     step_description: []const u8,
     target: std.Build.ResolvedTarget,
     components_module: *std.Build.Module,
-    bypass_module: ?*std.Build.Module,
     sdk_usr_lib: ?[]const u8,
     catalog: std.Build.LazyPath,
 ) AcceptanceApp {
-    var extra: [2]std.Build.Module.Import = undefined;
-    var extra_count: usize = 0;
-    extra[extra_count] = .{ .name = "components", .module = components_module };
-    extra_count += 1;
-    if (bypass_module) |bypass| {
-        extra[extra_count] = .{ .name = "bypass", .module = bypass };
-        extra_count += 1;
-    }
-    const app = addAcceptanceApp(b, ctx, exe_name, modules.benchmark, target, ctx.optimize, extra[0..extra_count], host, step_name, step_description);
+    const extra = [_]std.Build.Module.Import{.{ .name = "components", .module = components_module }};
+    const app = addAcceptanceApp(b, ctx, exe_name, modules.benchmark, target, ctx.optimize, &extra, host, step_name, step_description, true, true);
     linkBenchmarkExe(b, app.exe, app.run, refs, target, ctx.optimize, catalog, sdk_usr_lib);
     return app;
 }
 
 fn addBenchmark(b: *std.Build, ctx: *common.Settings, refs: reference.Refs) void {
     const ref_target = common.refTarget(b, ctx.target);
-    // The components target stays on ctx.target while the interface uses ref_target,
-    // because the reference binaries need the parity code generation.
     const modules_pair = modules.componentsWithInterface(b, ctx, ctx.target, ref_target, ctx.optimize);
     const bench_components_module = modules_pair.components;
-    const bench_interface = modules_pair.interface;
-    // The zstd leaf links directly: the bypass row wires substrate spans with no
-    // kernel and no dylib.
-    const bypass_module = b.createModule(.{
-        .root_source_file = b.path("src/bypass.zig"),
-        .target = modules.withKernelFeatures(ref_target, ctx.kernel_isa),
-        .optimize = ctx.optimize,
-    });
-    bypass_module.addImport("options", ctx.options);
-    bypass_module.addImport("interface", bench_interface);
-    bypass_module.addImport("seam", modules.createFor(b, modules.seam, ref_target, ctx.optimize, ctx));
-    // The SDK path exists only for a Darwin target, and the expansion runs for every -Dtarget.
     const macos_sdk_usr_lib: ?[]const u8 = if (ref_target.result.os.tag.isDarwin())
         macosSdkUsrLib(b, ctx) orelse
             @panic("the benchmark build needs the macOS SDK. Run xcode-select to select an Xcode install.")
     else
         null;
-    _ = addBenchmarkApp(b, ctx, refs, "benchmark", ctx.host, "benchmark", "Run the Silesia codec benchmark against reference implementations and write the report", ref_target, bench_components_module, bypass_module, macos_sdk_usr_lib, ctx.generated.catalog);
-
-    const skip_host = skipVariantHostLibraries(b, ctx);
-    _ = addBenchmarkApp(b, ctx, refs, "benchmark_skip", skip_host, "benchmark_skip", "Run the Silesia codec benchmark against the encode A/B variant slot", ref_target, bench_components_module, null, macos_sdk_usr_lib, ctx.generated.catalog);
+    _ = addBenchmarkApp(b, ctx, refs, "benchmark", ctx.host, "benchmark", "Run the Silesia codec benchmark against reference implementations and write the report", ref_target, bench_components_module, macos_sdk_usr_lib, ctx.generated.catalog);
 }
 
 fn macosSdkUsrLib(b: *std.Build, ctx: *common.Settings) ?[]const u8 {

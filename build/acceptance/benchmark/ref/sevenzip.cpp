@@ -21,6 +21,12 @@ STDAPI CreateObject(const GUID *clsid, const GUID *iid, void **outObject);
 	  0x278A,                                                              \
 	  { 0x10, 0x00, 0x00, 0x01, 0x10, (id), 0x00, 0x00 } }
 
+#ifdef _WIN32
+static const HRESULT negative_seek = HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK);
+#else
+static const HRESULT negative_seek = MY_E_ERROR_NEGATIVE_SEEK;
+#endif
+
 class CMemStream : public IInStream, public IOutStream, public CMyUnknownImp {
 	// NOLINTBEGIN
 	Z7_COM_QI_BEGIN
@@ -77,13 +83,11 @@ class CMemStream : public IInStream, public IOutStream, public CMyUnknownImp {
 	Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition))
 	Z7_override
 	{
-		// Signed add would be UB near INT64_MAX (LLVM UB series, signed
-		// overflow class); compute in UInt64 with explicit negativity.
 		UInt64 target;
 		switch (seekOrigin) {
 		case STREAM_SEEK_SET:
 			if (offset < 0) {
-				return MY_E_ERROR_NEGATIVE_SEEK;
+				return negative_seek;
 			}
 			target = (UInt64)offset;
 			break;
@@ -93,15 +97,14 @@ class CMemStream : public IInStream, public IOutStream, public CMyUnknownImp {
 						    position_ :
 						    (UInt64)size_;
 			if (offset < 0) {
-				// -(offset + 1) + 1 avoids negating INT64_MIN.
 				const UInt64 back = (UInt64)(-(offset + 1)) + 1;
 				if (back > base) {
-					return MY_E_ERROR_NEGATIVE_SEEK;
+					return negative_seek;
 				}
 				target = base - back;
 			} else {
 				if ((UInt64)offset > (UInt64)INT64_MAX - base) {
-					return MY_E_ERROR_NEGATIVE_SEEK;
+					return negative_seek;
 				}
 				target = base + (UInt64)offset;
 			}

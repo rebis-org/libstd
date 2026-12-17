@@ -1,0 +1,72 @@
+name: Provider
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The pinned image label to run on.
+        type: string
+        required: true
+      primitives_impl:
+        description: Primitive seam implementation the provider build configures.
+        type: string
+        required: false
+        default: onprem
+      leaf_impl:
+        description: Leaf layer implementation (empty follows the primitive choice).
+        type: string
+        required: false
+        default: ''
+      grammar_impl:
+        description: Grammar layer implementation (empty follows the primitive choice).
+        type: string
+        required: false
+        default: ''
+      variant:
+        description: Provider variant appended to the job name.
+        type: string
+        required: false
+        default: ''
+      provision_system:
+        description: Install the Linux system library development packages.
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  run:
+    name: Provider build (${{ inputs.runner }}${{ inputs.variant != '' && format(' {0}', inputs.variant) || '' }})
+    runs-on: ${{ inputs.runner }}
+    env:
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: url.https://github.com/rebis-org/.insteadof
+      GIT_CONFIG_VALUE_0: https://git.savannah.gnu.org/git/
+      GIT_CONFIG_KEY_1: url.https://github.com/rebis-org/.insteadof
+      GIT_CONFIG_VALUE_1: git://git.sv.gnu.org/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/toolchain
+      - name: Provision the system library development packages
+        if: inputs.provision_system
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libbz2-dev liblzma-dev libzstd-dev liblz4-dev libarchive-dev libzip-dev libssl-dev
+      - name: Check formatting and the AST
+        run: zig fmt --check --ast-check build.zig build src main.zig
+      - name: Run the decode-surface fuzz smoke pass
+        if: inputs.leaf_impl == ''
+        run: zig build fuzz
+      - name: Build the host libraries
+        shell: bash
+        env:
+          IMPL: ${{ inputs.primitives_impl }}
+          LEAF: ${{ inputs.leaf_impl }}
+          GRAMMAR: ${{ inputs.grammar_impl }}
+        run: |
+          [ -n "$IMPL" ] || IMPL=onprem
+          layers=()
+          [ -n "$LEAF" ] && layers+=("-Dleaf_impl=$LEAF")
+          [ -n "$GRAMMAR" ] && layers+=("-Dgrammar_impl=$GRAMMAR")
+          zig build abi -Doptimize=safe "-Dprimitives_impl=$IMPL" "${layers[@]}"
