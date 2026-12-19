@@ -1,0 +1,17 @@
+diff --git i/squashfs-tools/compressor.h w/squashfs-tools/compressor.h
+index 6841fef..7666901 100644
+--- i/squashfs-tools/compressor.h
++++ w/squashfs-tools/compressor.h
+@@ -131,4 +131,12 @@ static inline int compressor_option_args(struct compressor *comp, char *option)
+ 		return 0;
+ 	return comp->option_args(option);
+ }
++
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++extern void gzip_teardown(void *state);
++extern void lzo_teardown(void *state);
++extern void xz_teardown(void *state);
++extern void zstd_teardown(void *state);
++extern void compressor_teardown(struct compressor *comp, void *stream);
++#endif
+ #endif

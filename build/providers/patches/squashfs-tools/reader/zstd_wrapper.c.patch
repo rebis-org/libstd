@@ -1,0 +1,28 @@
+--- c/squashfs-tools/zstd_wrapper.c
++++ i/squashfs-tools/zstd_wrapper.c
+@@ -248,6 +248,7 @@
+ 	return (int)res;
+ }
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static void zstd_usage(FILE *stream, int cols)
+ {
+ 	autowrap_print(stream, "\t  -Xcompression-level <compression-level>\n",
+@@ -257,6 +258,7 @@
+ 		"correspond to the zstd --fast option.\n", ZSTD_minCLevel(),
+ 		ZSTD_maxCLevel(), ZSTD_DEFAULT_COMPRESSION_LEVEL);
+ }
++#endif
+ 
+ 
+ static int option_args(char *option)
+@@ -276,7 +278,9 @@
+ 	.dump_options = zstd_dump_options,
+ 	.extract_options = zstd_extract_options,
+ 	.display_options = zstd_display_options,
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ 	.usage = zstd_usage,
++#endif
+ 	.option_args = option_args,
+ 	.id = ZSTD_COMPRESSION,
+ 	.name = "zstd",

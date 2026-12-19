@@ -1,0 +1,281 @@
+name: Host cache
+
+description: Restore or save the host job caches from one computed plan.
+
+inputs:
+  phase:
+    description: Cache phase to run, restore or save.
+    required: true
+  profile:
+    description: Command set the job runs.
+    required: false
+    default: ''
+  impl:
+    description: Primitive seam implementation the build configures.
+    required: false
+    default: ''
+  portable:
+    description: Restrict primitive seams to their portable paths.
+    required: false
+    default: 'false'
+  leaf_impl:
+    description: Leaf layer implementation the build configures.
+    required: false
+    default: ''
+  grammar_impl:
+    description: Grammar layer implementation the build configures.
+    required: false
+    default: ''
+  dist_provider:
+    description: Focused distribution provider set for the providers profile.
+    required: false
+    default: ''
+  variant:
+    description: Provider variant that distinguishes this run's cache entries.
+    required: false
+    default: ''
+  sanitizer:
+    description: Sanitizer suite to run after the tests.
+    required: false
+    default: ''
+  ubsan_shard:
+    description: UBSan shard name.
+    required: false
+    default: ''
+  canonical:
+    description: Save this run's build caches.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Validate the cache phase
+      shell: bash
+      env:
+        PHASE: ${{ inputs.phase }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        case "$PHASE" in
+          restore|save) ;;
+          *) echo "unknown cache phase: '$PHASE'" >&2; exit 1 ;;
+        esac
+        if [ "$PHASE" = restore ] && [ -z "$PROFILE" ]; then
+          echo "the cache restore phase needs a profile." >&2
+          exit 1
+        fi
+    - id: keys
+      name: Resolve cache keys
+      if: inputs.phase == 'restore'
+      shell: bash
+      env:
+        SOURCE_HASH: ${{ hashFiles('build.zig', 'build.zig.zon', 'build/**', 'src/**') }}
+        CONFIG: ${{ inputs.impl }}-${{ inputs.leaf_impl }}-${{ inputs.grammar_impl }}-${{ inputs.portable }}${{ inputs.sanitizer }}${{ inputs.variant }}
+      run: |
+        zig="$(zig version)"
+        vendor="$(git ls-files --stage | awk '$1 == "160000" { print $2, $4 }' | sha256sum | cut -d' ' -f1)"
+        cache="$(zig env | sed -n 's/^[[:space:]]*\.global_cache_dir = "\(.*\)",$/\1/p')"
+        [ -d "$cache" ] || { echo "unresolved zig global cache: '$cache'" >&2; exit 1; }
+        config="$(printf '%s' "$CONFIG" | sha256sum | cut -c1-16)"
+        formulae="autoconf automake bison libtool gettext pkg-config cmake boost fmt utf8cpp nlohmann-json libarchive xxhash zstd lz4 lzo xz brotli openssl@3"
+        brew="$(brew list --versions $formulae 2>/dev/null | sort | sha256sum | cut -d' ' -f1 || true)"
+        pkg="$(pkg-config --modversion libcrypto libarchive xxhash zstd 2>/dev/null | sha256sum | cut -d' ' -f1 || true)"
+        {
+          echo "zig=$zig"
+          echo "vendor=$vendor"
+          echo "source=$SOURCE_HASH"
+          echo "cache=$cache"
+          echo "brew=$brew"
+          echo "pkg=$pkg"
+          echo "config=$config"
+          echo "formulae=$formulae"
+        } >> "$GITHUB_OUTPUT"
+    - id: global
+      name: Restore the Zig global cache
+      if: inputs.phase == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.keys.outputs.cache }}
+        key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}
+        restore-keys: |
+          zig-global-${{ runner.os }}-${{ runner.arch }}-
+    - id: project
+      name: Restore the project cache
+      if: inputs.phase == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .zig-cache
+        key: zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ inputs.profile }}-${{ steps.keys.outputs.config }}-${{ steps.keys.outputs.source }}
+        restore-keys: |
+          zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ inputs.profile }}-
+          zig-project-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-
+    - id: brew
+      name: Restore the Homebrew cache
+      if: inputs.phase == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/Library/Caches/Homebrew
+        key: brew-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mise.toml') }}
+        restore-keys: |
+          brew-${{ runner.os }}-${{ runner.arch }}-
+    - id: gomod
+      name: Restore the Go module cache
+      if: inputs.phase == 'restore' && inputs.profile == 'suite'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/go/pkg/mod
+        key: go-mod-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.vendor }}-${{ hashFiles('vendor/age/go.sum') }}
+    - id: age_ref
+      name: Restore the age reference binary
+      if: inputs.phase == 'restore' && inputs.profile == 'suite'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /tmp/age_ref
+        key: age-ref-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.vendor }}
+    - name: Build the age reference tool
+      if: inputs.phase == 'restore' && inputs.profile == 'suite' && steps.age_ref.outputs.cache-hit != 'true'
+      shell: bash
+      run: cd vendor/age && go build -o /tmp/age_ref ./cmd/age
+    - name: Save the age reference binary
+      if: inputs.phase == 'restore' && inputs.profile == 'suite' && steps.age_ref.outcome == 'success' && steps.age_ref.outputs.cache-hit != 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: /tmp/age_ref
+        key: age-ref-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.vendor }}
+    - id: vendor_build
+      name: Restore the vendored build tree
+      if: inputs.phase == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: zig-out/benchmark/build
+        key: vendor-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.brew }}-${{ steps.keys.outputs.pkg }}-${{ hashFiles('build/graph/references.zig') }}-${{ inputs.impl }}-${{ inputs.portable }}-${{ inputs.sanitizer }}${{ inputs.ubsan_shard }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
+    - name: Provision the reference toolchains
+      if: inputs.phase == 'restore'
+      shell: bash
+      run: |
+        missing=()
+        for formula in ${{ steps.keys.outputs.formulae }}; do
+          brew list --versions "$formula" >/dev/null 2>&1 || missing+=("$formula")
+        done
+        if [ "${#missing[@]}" -gt 0 ]; then
+          brew install "${missing[@]}"
+        fi
+        rm -rf /tmp/range-v3
+        git init -q /tmp/range-v3
+        git -C /tmp/range-v3 remote add origin https://github.com/ericniebler/range-v3.git
+        git -C /tmp/range-v3 fetch -q --depth 1 origin 5ba39112d2eafbb3c851a16a537f29b44502298
+        git -C /tmp/range-v3 checkout -q FETCH_HEAD
+        rm -rf /tmp/date-src /tmp/date_include
+        git init -q /tmp/date-src
+        git -C /tmp/date-src remote add origin https://github.com/HowardHinnant/date.git
+        git -C /tmp/date-src fetch -q --depth 1 origin 43d052df84ab7ed0abfde93c6cc0074da042bdc5
+        git -C /tmp/date-src checkout -q FETCH_HEAD
+        mkdir -p /tmp/date_include/date
+        cp /tmp/date-src/include/date/date.h /tmp/date_include/date/date.h
+    - id: ubsan
+      name: Restore the UBSan cache
+      if: inputs.phase == 'restore' && inputs.profile == 'suite' && inputs.sanitizer == 'ubsan'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .zig-cache-ubsan-${{ inputs.ubsan_shard }}
+        key: zig-ubsan${{ inputs.ubsan_shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.source }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
+        restore-keys: |
+          zig-ubsan${{ inputs.ubsan_shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-
+    - name: Expose the cache plan
+      if: inputs.phase == 'restore'
+      shell: bash
+      env:
+        CACHE_PATH: ${{ steps.keys.outputs.cache }}
+        CANONICAL: ${{ inputs.canonical }}
+        GLOBAL_KEY: ${{ steps.global.outputs.cache-primary-key }}
+        GLOBAL_HIT: ${{ steps.global.outputs.cache-hit }}
+        GLOBAL_OUTCOME: ${{ steps.global.outcome }}
+        PROJECT_KEY: ${{ steps.project.outputs.cache-primary-key }}
+        PROJECT_HIT: ${{ steps.project.outputs.cache-hit }}
+        PROJECT_OUTCOME: ${{ steps.project.outcome }}
+        UBSAN_KEY: ${{ steps.ubsan.outputs.cache-primary-key }}
+        UBSAN_HIT: ${{ steps.ubsan.outputs.cache-hit }}
+        UBSAN_OUTCOME: ${{ steps.ubsan.outcome }}
+        UBSAN_SHARD: ${{ inputs.ubsan_shard }}
+        VENDOR_KEY: ${{ steps.vendor_build.outputs.cache-primary-key }}
+        VENDOR_HIT: ${{ steps.vendor_build.outputs.cache-hit }}
+        VENDOR_OUTCOME: ${{ steps.vendor_build.outcome }}
+        BREW_KEY: ${{ steps.brew.outputs.cache-primary-key }}
+        BREW_HIT: ${{ steps.brew.outputs.cache-hit }}
+        BREW_OUTCOME: ${{ steps.brew.outcome }}
+        GOMOD_KEY: ${{ steps.gomod.outputs.cache-primary-key }}
+        GOMOD_HIT: ${{ steps.gomod.outputs.cache-hit }}
+        GOMOD_OUTCOME: ${{ steps.gomod.outcome }}
+      run: |
+        enabled() {
+          if [ "$1" = true ] && [ "$2" = success ] && [ "$3" != true ]; then
+            echo true
+          else
+            echo false
+          fi
+        }
+        global="$(enabled true "$GLOBAL_OUTCOME" "$GLOBAL_HIT")"
+        project="$(enabled "$CANONICAL" "$PROJECT_OUTCOME" "$PROJECT_HIT")"
+        ubsan="$(enabled "$CANONICAL" "$UBSAN_OUTCOME" "$UBSAN_HIT")"
+        vendor="$(enabled true "$VENDOR_OUTCOME" "$VENDOR_HIT")"
+        brew="$(enabled true "$BREW_OUTCOME" "$BREW_HIT")"
+        gomod="$(enabled true "$GOMOD_OUTCOME" "$GOMOD_HIT")"
+        {
+          echo "HOST_CACHE_PATH=$CACHE_PATH"
+          echo "HOST_GLOBAL_KEY=$GLOBAL_KEY"
+          echo "HOST_GLOBAL_ENABLED=$global"
+          echo "HOST_PROJECT_KEY=$PROJECT_KEY"
+          echo "HOST_PROJECT_ENABLED=$project"
+          echo "HOST_UBSAN_DIR=.zig-cache-ubsan-$UBSAN_SHARD"
+          echo "HOST_UBSAN_KEY=$UBSAN_KEY"
+          echo "HOST_UBSAN_ENABLED=$ubsan"
+          echo "HOST_VENDOR_KEY=$VENDOR_KEY"
+          echo "HOST_VENDOR_ENABLED=$vendor"
+          echo "HOST_BREW_KEY=$BREW_KEY"
+          echo "HOST_BREW_ENABLED=$brew"
+          echo "HOST_GOMOD_KEY=$GOMOD_KEY"
+          echo "HOST_GOMOD_ENABLED=$gomod"
+        } >> "$GITHUB_ENV"
+    - name: Save the dependency cache
+      if: inputs.phase == 'save' && env.HOST_GLOBAL_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ${{ env.HOST_CACHE_PATH }}
+        key: ${{ env.HOST_GLOBAL_KEY }}
+    - name: Save the project cache
+      if: inputs.phase == 'save' && env.HOST_PROJECT_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: .zig-cache
+        key: ${{ env.HOST_PROJECT_KEY }}
+    - name: Save the UBSan cache
+      if: inputs.phase == 'save' && env.HOST_UBSAN_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ${{ env.HOST_UBSAN_DIR }}
+        key: ${{ env.HOST_UBSAN_KEY }}
+    - name: Save the vendored build tree
+      if: inputs.phase == 'save' && env.HOST_VENDOR_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: zig-out/benchmark/build
+        key: ${{ env.HOST_VENDOR_KEY }}
+    - name: Save the Homebrew cache
+      if: inputs.phase == 'save' && env.HOST_BREW_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ~/Library/Caches/Homebrew
+        key: ${{ env.HOST_BREW_KEY }}
+    - name: Save the Go module cache
+      if: inputs.phase == 'save' && env.HOST_GOMOD_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ~/go/pkg/mod
+        key: ${{ env.HOST_GOMOD_KEY }}

@@ -1,0 +1,19 @@
+diff --git i/squashfs-tools/virt_disk_pos.h w/squashfs-tools/virt_disk_pos.h
+index cc73059..9624ef2 100644
+--- i/squashfs-tools/virt_disk_pos.h
++++ w/squashfs-tools/virt_disk_pos.h
+@@ -23,6 +23,8 @@
+  * virt_disk_pos.h
+  */
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++#else
+ /*
+  * These functions keep track of the current write position within the output
+  * filesystem.
+@@ -163,3 +167,5 @@ extern void add_virt_disk(long long virt, long long disk);
+ extern long long get_virt_disk(long long virt);
+ extern long long get_virt_disk_wait(long long virt);
+ #endif
++
++#endif

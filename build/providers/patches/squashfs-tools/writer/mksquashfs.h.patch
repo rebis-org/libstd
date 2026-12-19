@@ -1,0 +1,61 @@
+diff --git i/squashfs-tools/mksquashfs.h w/squashfs-tools/mksquashfs.h
+index fa37675..09deee3 100644
+--- i/squashfs-tools/mksquashfs.h
++++ w/squashfs-tools/mksquashfs.h
+@@ -24,8 +24,10 @@
+  * mksquashfs.h
+  *
+  */
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ #include <pthread.h>
+ #include <unistd.h>
++#endif
+ 
+ struct dir_info {
+ 	char			*pathname;
+@@ -37,7 +39,9 @@ struct dir_info {
+ 	char			dir_is_ldir;
+ 	struct dir_ent		*dir_ent;
+ 	struct dir_ent		*list;
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ 	DIR			*linuxdir;
++#endif
+ };
+ 
+ struct dir_ent {
+@@ -75,6 +79,12 @@ struct inode_info {
+ 	char			scanned;
+ 	char			alignment;
+ 	char			symlink[0];
++	const void		*payload;
++	size_t			payload_length;
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++	const struct stdk_sqw_xattr *xattrs;
++	size_t			xattr_count;
++#endif
+ };
+ 
+ 
+@@ -210,6 +222,7 @@ struct old_root_entry_info {
+  * See READ(2) */
+ #define MAXIMUM_READ_SIZE 0x7ffff000
+ 
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ static inline int get_pathmax()
+ {
+ 	int path_max;
+@@ -228,6 +241,9 @@ static inline int get_pathmax()
+ 	return path_max;
+ }
+ 
++#endif
++
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ extern struct cache *fragment_buffer, *reserve_cache;
+ extern struct cache *fwriter_buffer;
+ extern struct queue_cache *bwriter_buffer;
+@@ -304,3 +320,4 @@ extern struct inode_info *lookup_inode(struct stat *buf);
+ extern struct inode_info *lookup_inode_flag(struct stat *buf, int have_time);
+ extern int exec_date(char *, unsigned int *, char **);
+ #endif
++#endif

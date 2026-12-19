@@ -1,0 +1,16 @@
+diff --git i/squashfs-tools/gzip_wrapper.h w/squashfs-tools/gzip_wrapper.h
+index c380373..45d32db 100644
+--- i/squashfs-tools/gzip_wrapper.h
++++ w/squashfs-tools/gzip_wrapper.h
+@@ -40,7 +40,11 @@ extern unsigned int inswap_le32(unsigned int);
+ #endif
+ 
+ /* Default compression */
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++#define GZIP_DEFAULT_COMPRESSION_LEVEL 8
++#else
+ #define GZIP_DEFAULT_COMPRESSION_LEVEL 9
++#endif
+ #define GZIP_DEFAULT_WINDOW_SIZE 15
+ 
+ struct gzip_comp_opts {

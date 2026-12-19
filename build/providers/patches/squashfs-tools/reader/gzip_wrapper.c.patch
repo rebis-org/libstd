@@ -1,0 +1,56 @@
+diff --git c/squashfs-tools/gzip_wrapper.c i/squashfs-tools/gzip_wrapper.c
+index 3d5ec06..f32f203 100644
+--- c/squashfs-tools/gzip_wrapper.c
++++ i/squashfs-tools/gzip_wrapper.c
+@@ -29,9 +29,12 @@
+ #include "squashfs_fs.h"
+ #include "gzip_wrapper.h"
+ #include "compressor.h"
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ #include "print_pager.h"
++#endif
+ #include "alloc.h"
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static struct strategy strategy[] = {
+ 	{ "default", Z_DEFAULT_STRATEGY, 0 },
+ 	{ "filtered", Z_FILTERED, 0 },
+@@ -442,6 +445,8 @@ failed:
+ }
+ 
+ 
++#endif
++
+ static int gzip_uncompress(void *d, void *s, int size, int outsize, int *error)
+ {
+ 	int res;
+@@ -458,6 +463,7 @@ static int gzip_uncompress(void *d, void *s, int size, int outsize, int *error)
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static void gzip_usage(FILE *stream, int cols)
+ {
+ 	autowrap_print(stream, "\t  -Xcompression-level <compression-level>\n",
+@@ -487,6 +493,16 @@ static int option_args(char *option)
+ }
+ 
+ 
++#endif
++
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++struct compressor gzip_comp_ops = {
++	.uncompress = gzip_uncompress,
++	.id = ZLIB_COMPRESSION,
++	.name = "gzip",
++	.supported = 1
++};
++#else
+ struct compressor gzip_comp_ops = {
+ 	.init = gzip_init,
+ 	.compress = gzip_compress,
+@@ -502,3 +520,4 @@ struct compressor gzip_comp_ops = {
+ 	.name = "gzip",
+ 	.supported = 1
+ };
++#endif

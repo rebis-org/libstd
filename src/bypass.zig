@@ -1,4 +1,4 @@
-pub const bypass = @import("compose/bypass.zig");
+const bypass = @import("compose/bypass.zig");
 
 pub const Options = bypass.Options;
 pub const zstdDecodeStream = bypass.zstdDecodeStream;

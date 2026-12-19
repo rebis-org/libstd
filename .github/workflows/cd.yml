@@ -3,31 +3,63 @@ name: CD
 on:
   workflow_dispatch:
     inputs:
-      benchmark:
-        description: Run the benchmark campaign.
-        type: boolean
-        default: false
       ci:
         description: Run the CI before publishing.
         type: boolean
         default: true
 
-permissions:
-  actions: write
-  contents: write
-  attestations: write
-  id-token: write
-  artifact-metadata: write
+permissions: {}
 
 concurrency:
   group: cd
   cancel-in-progress: false
 
 jobs:
-  cd:
+  build:
     name: CD
+    permissions:
+      actions: write
+      contents: read
     uses: ./.github/workflows/build.yml
     with:
-      publish: true
-      benchmark: ${{ inputs.benchmark }}
+      release: true
       scope: ${{ inputs.ci && 'ALL' || 'publish' }}
+      full: ${{ inputs.ci || false }}
+      providers: true
+      runtime: ${{ inputs.ci || false }}
+      targets: ${{ inputs.ci || false }}
+
+  publish:
+    name: Publish
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      artifact-metadata: write
+      attestations: write
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+      - name: Verify the release set
+        run: bash .github/scripts/release.sh verify
+      - id: provenance
+        name: Attest the archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            release/*.zip
+          show-summary: false
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION: ${{ steps.provenance.outputs.attestation-url }}
+        run: bash .github/scripts/release.sh publish

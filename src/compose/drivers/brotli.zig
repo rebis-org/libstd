@@ -1,15 +1,11 @@
 const brotli = @import("../../representation/leaf/brotli/onprem.zig");
 const sessions = @import("../sessions.zig");
-const session = @import("session.zig");
-const stage = @import("stage.zig");
-const step = @import("step.zig");
+const stage = @import("../stage.zig");
 
 const StepResult = sessions.StepResult;
-const stateSize = session.stateSize;
-const framingFailed = step.framingFailed;
+const framingFailed = sessions.framingFailed;
+const stateSize = sessions.stateSize;
 
-// Incremental decode owns the history ring; the session stages input, drains
-// output, and suspends on starvation or a full span.
 const brotli_in_staging_len: usize = 4 << 20;
 const brotli_out_staging_len: usize = 1 << 20;
 
@@ -20,8 +16,6 @@ pub const BrotliDecode = struct {
     pending_read: usize = 0,
     out: []u8 = &.{},
     out_read: usize = 0,
-    // The decoder reports done while staging still holds undrained output;
-    // answer done only once the staging is empty.
     finishing: bool = false,
     budgets: sessions.Budgets,
 };
@@ -30,7 +24,8 @@ pub fn brotliDecodeStorage() usize {
     return stateSize(BrotliDecode) + brotli.incrementalWorkspaceSize(.{}) + brotli_in_staging_len + brotli_out_staging_len;
 }
 
-pub fn brotliDecodeInit(storage: []u8, budgets: sessions.Budgets) error{ CapacityException, UnsupportedException }!*BrotliDecode {
+pub fn brotliDecodeInit(storage: []u8, budgets: sessions.Budgets, provider: sessions.Provider) error{ CapacityException, UnsupportedException }!*BrotliDecode {
+    _ = provider;
     const size = stateSize(BrotliDecode);
     const ws = brotli.incrementalWorkspaceSize(.{});
     if (storage.len < size + ws + brotli_in_staging_len + brotli_out_staging_len) return error.CapacityException;
@@ -45,8 +40,9 @@ pub fn brotliDecodeInit(storage: []u8, budgets: sessions.Budgets) error{ Capacit
     return state;
 }
 
-const brotli_decode_pair = session.Pair(.{ .state = BrotliDecode, .storage = brotliDecodeStorage, .init = brotliDecodeInit, .step = brotliDecodeStep });
+const brotli_decode_pair = sessions.Pair(.{ .state = BrotliDecode, .storage = brotliDecodeStorage, .init = brotliDecodeInit, .step = brotliDecodeStep });
 pub const brotliDecodeSession = brotli_decode_pair.session;
+pub const brotliDecodeDriver = brotli_decode_pair.driver;
 
 pub fn brotliDecodeStep(state: *BrotliDecode, input: []const u8, output: []u8, end_of_input: bool) StepResult {
     var result = StepResult{};
@@ -61,8 +57,6 @@ pub fn brotliDecodeStep(state: *BrotliDecode, input: []const u8, output: []u8, e
         accepted += 1;
     }
     result.consumed = accepted;
-    // The stream's own end flag reaches the decoder only once the caller's
-    // input is fully staged.
     const stream_end = end_of_input and accepted == input.len;
     while (true) {
         const res = state.inc.run(state.pending[state.pending_read..state.pending_len], state.out[state.out_read..], stream_end) catch |exception| {
@@ -94,8 +88,8 @@ pub fn brotliDecodeStep(state: *BrotliDecode, input: []const u8, output: []u8, e
             result.status = .done;
             return result;
         }
-        if (state.out_read > 0) return result; // Caller's output is full.
-        if (accepted < input.len) return result; // Staging is full; the caller re-feeds.
-        if (res.consumed == 0 and res.produced == 0) return result; // Starved, awaiting input.
+        if (state.out_read > 0) return result;
+        if (accepted < input.len) return result;
+        if (res.consumed == 0 and res.produced == 0) return result;
     }
 }

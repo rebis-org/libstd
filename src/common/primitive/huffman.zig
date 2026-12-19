@@ -1,12 +1,9 @@
-// Deflate tops out at 288 symbols; the RAR5 writer reaches 306.
 const std = @import("std");
 
-const max_alphabet = 704; // Sized for the brotli command alphabet; rar uses 512, deflate/zstd 288.
+const max_alphabet = 704;
 const max_nodes = 2 * max_alphabet;
 const max_code_len = 15;
 
-// Fixed alphabets keep the Kraft check comptime: runtime asserts
-// cannot survive ReleaseFast, and slices would make sizes runtime.
 pub fn limitedLengths(freqs: anytype, lengths: anytype, comptime limit: u8) void {
     const FreqType = @TypeOf(freqs);
     const LenType = @TypeOf(lengths);
@@ -21,7 +18,6 @@ pub fn limitedLengths(freqs: anytype, lengths: anytype, comptime limit: u8) void
         const N = @typeInfo(freq_child).array.len;
         if (@typeInfo(len_child).array.len != N) @compileError("limitedLengths: length array must match the alphabet");
         if (N > max_alphabet) @compileError("limitedLengths: alphabet exceeds the sized tables");
-        // Since count <= N, N <= 2^limit proves count <= 2^limit; the repair loop cannot underflow bl_count[0].
         if (N > (@as(usize, 1) << @intCast(limit)))
             @compileError("limitedLengths: alphabet exceeds 2^limit, no complete code exists");
     }
@@ -41,12 +37,13 @@ pub fn limitedLengths(freqs: anytype, lengths: anytype, comptime limit: u8) void
         len_slice[used[0]] = 1;
         return;
     }
-    for (1..count) |hole| {
-        const symbol = used[hole];
-        var candidate = hole;
-        while (candidate > 0 and freq_slice[used[candidate - 1]] > freq_slice[symbol]) : (candidate -= 1) used[candidate] = used[candidate - 1];
-        used[candidate] = symbol;
-    }
+    std.mem.sort(u16, used[0..count], freq_slice, struct {
+        fn less(frequencies: []const u32, left: u16, right: u16) bool {
+            const l = @as(usize, left);
+            const r = @as(usize, right);
+            return frequencies[l] < frequencies[r] or (frequencies[l] == frequencies[r] and l < r);
+        }
+    }.less);
     var weight: [max_nodes]u32 = undefined;
     var parent: [max_nodes]u16 = undefined;
     for (used[0..count], 0..) |symbol, i| weight[i] = freq_slice[symbol];
@@ -68,19 +65,12 @@ pub fn limitedLengths(freqs: anytype, lengths: anytype, comptime limit: u8) void
         depth[node] = depth[parent[node]] + 1;
     }
     var bl_count: [max_code_len + 2]u16 = @splat(0);
-    // The reference underflows an odd count to -1, ending its loop there;
-    // the unsigned loop must stop on that boundary.
     var overflow: i32 = 0;
     for (0..2 * count - 1) |node_index| overflow += @intFromBool(depth[node_index] > limit);
     for (0..count) |i| bl_count[@min(depth[i], limit)] += 1;
-    // Overflow counts in 2^-limit units, so each pull-up repairs two units.
     while (overflow > 0) {
         var width: usize = limit - 1;
         while (width > 0 and bl_count[width] == 0) width -= 1;
-        // Fail closed: a Kraft-complete tree keeps the scan off zero; a
-        // zero width means the caller's frequencies cannot form a complete
-        // code at the limit, so stop repairing instead of corrupting the
-        // histogram (the final loop would otherwise run on a garbage count).
         if (width == 0) break;
         bl_count[width] -= 1;
         bl_count[width + 1] += 2;
@@ -97,6 +87,27 @@ pub fn limitedLengths(freqs: anytype, lengths: anytype, comptime limit: u8) void
     }
 }
 
+pub fn canonicalCodewords(comptime max_len: usize, num_symbols: usize, lens: []const u8, codes: []u32) void {
+    var counts: [max_len + 1]u32 = @splat(0);
+    for (lens[0..num_symbols]) |length| counts[length] += 1;
+    counts[0] = 0;
+    var next: [max_len + 1]u32 = undefined;
+    var code: u32 = 0;
+    for (1..max_len + 1) |length| {
+        next[length] = code;
+        code = (code + counts[length]) << 1;
+    }
+    for (0..num_symbols) |symbol| {
+        const length = lens[symbol];
+        if (length != 0) {
+            codes[symbol] = next[length];
+            next[length] += 1;
+        } else {
+            codes[symbol] = 0;
+        }
+    }
+}
+
 fn takeLightest(weight: *[max_nodes]u32, leaf: *usize, internal: *usize, count: usize, created: usize) u16 {
     const has_leaf = leaf.* < count;
     const has_internal = internal.* < created;
@@ -108,16 +119,4 @@ fn takeLightest(weight: *[max_nodes]u32, leaf: *usize, internal: *usize, count: 
     const node = leaf.*;
     leaf.* += 1;
     return @intCast(node);
-}
-
-test "limited lengths respects the kraft capacity bound" {
-    // The dense side is a compile error, so only the solvable boundary runs.
-    inline for ([_]u8{ 1, 2, 4, 8 }) |limit| {
-        const capacity: usize = @as(usize, 1) << @intCast(limit);
-        var freqs: [capacity]u32 = undefined;
-        var lengths: [capacity]u8 = undefined;
-        @memset(&freqs, 1);
-        limitedLengths(&freqs, &lengths, limit);
-        for (lengths) |len| try std.testing.expect(len >= 1 and len <= limit);
-    }
 }

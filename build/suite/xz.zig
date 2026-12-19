@@ -1,0 +1,476 @@
+const std = @import("std");
+
+const abi = @import("abi.zig");
+const corpus = @import("corpus.zig");
+const harness = @import("harness.zig");
+const lib = @import("lib.zig");
+const steps = @import("steps.zig");
+
+const Runner = harness.Runner;
+
+fn setupXz(r: *Runner) void {
+    harness.setup(r, harness.ids.xz, harness.mode_xz);
+    r.lzma_dictionary = 4096;
+}
+
+var xz_corpus: [100]u8 = undefined;
+var xz_payload_a: [55]u8 = undefined;
+var xz_payload_b: [55]u8 = undefined;
+var xz_encoded: [4096]u8 = undefined;
+const xz_x86_input = [_]u8{ 0xe8, 0x01, 0x00, 0x00, 0x00, 0xe9, 0x02, 0x00, 0x00, 0x00, 'x', '8', '6', ' ', 'p', 'a', 'y', 'l', 'o', 'a', 'd' };
+const xz_ppc_input = [_]u8{ 0x48, 0x00, 0x00, 0x01, 'p', 'p', 'c', ' ', 'p', 'a', 'y', 'l', 'o', 'a', 'd' };
+const xz_ia64_input = [_]u8{ 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x50, 'i', 'a', '6', '4', ' ', 'p', 'a', 'y', 'l', 'o', 'a', 'd' };
+const xz_arm_input = [_]u8{ 0x00, 0x00, 0x00, 0xeb, 'a', 'r', 'm', ' ', 'p', 'a', 'y', 'l', 'o', 'a', 'd' };
+const xz_armt_input = [_]u8{ 0x00, 0xf0, 0x00, 0xf8, 'a', 'r', 'm', 't', ' ', 'p', 'a', 'y', 'l', 'o', 'a', 'd' };
+const xz_sparc_input = [_]u8{ 0x40, 0x00, 0x00, 0x01, 's', 'p', 'a', 'r', 'c', ' ', 'p', 'a', 'y', 'l', 'o', 'a', 'd' };
+const xz_arm64_input = [_]u8{ 0x08, 0x00, 0x00, 0x94, 'a', 'r', 'm', '6', '4', ' ', 'p', 'a', 'y', 'l', 'o', 'a', 'd' };
+const xz_riscv_input = [_]u8{ 0xef, 0x00, 0x00, 0x01, 0xef, 0xf2, 0x1f, 0xfe };
+
+fn xzMakeReference(data: []const u8, check: u64, delta_dist: ?u32, bcj: ?u32, out: []u8) ?usize {
+    return lib.xzEncode(data, out, check, delta_dist, bcj, 4096);
+}
+
+fn dict(r: *Runner) harness.Node {
+    return harness.lzmaDictionaryParam(r.lzma_dictionary);
+}
+
+fn dictParams(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+    out[0] = dict(r);
+    return 1;
+}
+
+fn checkParams(comptime check: u64) steps.Params {
+    return struct {
+        fn params(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+            out[0] = dict(r);
+            out[1] = harness.xzCheckParam(check);
+            return 2;
+        }
+    }.params;
+}
+
+fn filterParams(comptime filter: u64) steps.Params {
+    return struct {
+        fn params(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+            out[0] = dict(r);
+            out[1] = harness.xzFiltersParam(filter);
+            return 2;
+        }
+    }.params;
+}
+
+fn readOk(r: *Runner, source: []const u8, output: []u8) !void {
+    try harness.spanProduce(r, harness.ids.read, &.{ dict(r), harness.sourceSpan(source), harness.sinkSpan(output) });
+}
+
+fn runChecks(r: *Runner) !void {
+    var output: [256]u8 = undefined;
+    r.input = xz_corpus[0..32];
+    r.output = &output;
+    r.encoded = &xz_encoded;
+    inline for ([_]u64{ 0, 1, 4 }) |check| {
+        try steps.queryWrite(checkParams(check), r);
+        try steps.writeSpan(checkParams(check), r);
+        if (r.encoded_len != r.required) return error.CheckWriteLengthMismatch;
+        try steps.queryRead(&dictParams, r);
+        @memset(&output, 0xa5);
+        try steps.readSpan(&dictParams, r);
+    }
+}
+
+fn runCallback(r: *Runner) !void {
+    var output: [256]u8 = undefined;
+    r.input = xz_corpus[0..32];
+    r.encoded = &xz_encoded;
+    r.output = &output;
+    try steps.writeCallbackSource(&dictParams, r);
+    @memset(&output, 0xa5);
+    try steps.readSpan(&dictParams, r);
+}
+
+fn runCombined(r: *Runner) !void {
+    var stream1: [4096]u8 = undefined;
+    var stream2: [4096]u8 = undefined;
+    var combined: [8192]u8 = undefined;
+    var output: [4096]u8 = undefined;
+    const stream1_size = r.encoded_len;
+    @memcpy(stream1[0..stream1_size], r.encoded[0..stream1_size]);
+    try steps.plan(checkParams(4), r, &.{
+        harness.paramTargetCommand(harness.ids.write),
+        harness.sourceSpan(&xz_payload_a),
+        harness.capabilityParam(r.caps_query),
+        harness.sizingModeParam(r.sizing),
+        harness.commitModeParam(r.commit_write),
+    });
+    const write_nodes = steps.build(checkParams(4), r, &.{ harness.sourceSpan(&xz_payload_a), harness.sinkSpan(&stream2) });
+    try harness.spanProduce(r, harness.ids.write, write_nodes.items[0..write_nodes.len]);
+    const stream2_size: usize = @intCast(r.response.byte_length);
+    @memcpy(combined[0..stream1_size], stream1[0..stream1_size]);
+    @memcpy(combined[stream1_size .. stream1_size + stream2_size], stream2[0..stream2_size]);
+    const combined_size = stream1_size + stream2_size;
+    try steps.plan(&dictParams, r, &.{
+        harness.paramTargetCommand(harness.ids.read),
+        harness.sourceSpan(combined[0..combined_size]),
+        harness.capabilityParam(r.caps_query),
+        harness.sizingModeParam(r.sizing),
+        harness.commitModeParam(r.commit_read),
+    });
+    if (r.response.byte_length != 32 + xz_payload_a.len) return error.CombinedQueryLength;
+    @memset(&output, 0xa5);
+    try readOk(r, combined[0..combined_size], &output);
+    if (r.response.byte_length != 32 + xz_payload_a.len) return error.CombinedReadLength;
+    if (!std.mem.eql(u8, output[0..32], xz_corpus[0..32])) return error.CombinedFirstContent;
+    if (!std.mem.eql(u8, output[32 .. 32 + xz_payload_a.len], &xz_payload_a)) return error.CombinedSecondContent;
+}
+
+fn runForeign(r: *Runner) !void {
+    var output: [4096]u8 = undefined;
+    const decoded = lib.lzmaBufferDecode(r.encoded[0..r.encoded_len], &output);
+    if (decoded == null) return error.ReferenceToolRejectedOutput;
+}
+
+fn runReferenceDecode(r: *Runner) !void {
+    var stream1: [4096]u8 = undefined;
+    var output: [256]u8 = undefined;
+    const checks = [_]u64{ 0, 1, 4 };
+    for (checks) |check| {
+        const ref_size = xzMakeReference(xz_corpus[0..32], check, null, null, &stream1) orelse return error.XzReferenceFailed;
+        @memset(&output, 0xa5);
+        try readOk(r, stream1[0..ref_size], &output);
+        if (r.response.byte_length != 32 or !std.mem.eql(u8, output[0..32], xz_corpus[0..32])) {
+            return error.ReferenceDecodeMismatch;
+        }
+    }
+}
+
+fn runEdgeCases(r: *Runner) !void {
+    var stream1: [4096]u8 = undefined;
+    var corrupted: [4096]u8 = undefined;
+    var output: [256]u8 = undefined;
+    var reserved_flags: [4096]u8 = undefined;
+    var two_filters: [4096]u8 = undefined;
+    const invalid_magic = [_]u8{ 0x00, 0x37, 0x7a, 0x58, 0x5a, 0x00 };
+    @memcpy(stream1[0..r.encoded_len], r.encoded[0..r.encoded_len]);
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(stream1[0 .. r.encoded_len - 1]), harness.sinkSpan(&output) });
+        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
+    }
+    @memcpy(corrupted[0..r.encoded_len], stream1[0..r.encoded_len]);
+    corrupted[r.encoded_len - 3] ^= 0xff;
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(corrupted[0..r.encoded_len]), harness.sinkSpan(&output) });
+        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
+    }
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(&invalid_magic), harness.sinkSpan(&output) });
+        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
+    }
+    {
+        const nodes = steps.build(checkParams(2), r, &.{
+            harness.paramTargetCommand(harness.ids.write),
+            harness.sourceSpan(xz_corpus[0..32]),
+            harness.capabilityParam(r.caps_query),
+            harness.sizingModeParam(r.sizing),
+            harness.commitModeParam(r.commit_write),
+        });
+        try harness.expect(r, harness.ids.query, nodes.items[0..nodes.len], .{}, abi.Status.unsupported);
+    }
+    @memcpy(reserved_flags[0..r.encoded_len], stream1[0..r.encoded_len]);
+    reserved_flags[13] |= 0x04;
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(reserved_flags[0..r.encoded_len]), harness.sinkSpan(&output) });
+        try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_data, &output);
+    }
+    @memset(&two_filters, 0);
+    @memcpy(two_filters[0..12], stream1[0..12]);
+    two_filters[12] = 0x03;
+    two_filters[13] = 0xC1;
+    two_filters[14] = stream1[14];
+    two_filters[15] = stream1[15];
+    two_filters[16] = 0x21;
+    two_filters[17] = 0x01;
+    two_filters[18] = stream1[18];
+    two_filters[19] = 0x00;
+    two_filters[20] = 0x00;
+    const header_crc = harness.crc32Ieee(two_filters[12..24]);
+    std.mem.writeInt(u32, two_filters[24..28], header_crc, .little);
+    @memcpy(two_filters[28 .. 28 + (r.encoded_len - 24)], stream1[24..r.encoded_len]);
+    {
+        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(two_filters[0 .. r.encoded_len + 4]), harness.sinkSpan(&output) });
+        try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.unsupported, &output);
+    }
+}
+
+pub fn runRoundtrip(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
+    setupXz(r);
+    corpus.fillTiled(r.corpus_index, &xz_corpus);
+    corpus.fillTiled(r.corpus_index, &xz_payload_a);
+    corpus.fillTiled(r.corpus_index, &xz_payload_b);
+    try runChecks(r);
+    try runCallback(r);
+    try runCombined(r);
+    try runForeign(r);
+    try runReferenceDecode(r);
+    try runEdgeCases(r);
+}
+
+fn runFilterCases(r: *Runner) !void {
+    var filter_xz: [4096]u8 = undefined;
+    var output: [4096]u8 = undefined;
+    const cases = [_]struct {
+        delta: ?u32,
+        bcj: ?u32,
+        data: []const u8,
+        len: usize,
+    }{
+        .{ .delta = 1, .bcj = null, .data = xz_corpus[0..], .len = 32 },
+        .{ .delta = 4, .bcj = null, .data = xz_corpus[0..], .len = 32 },
+        .{ .delta = null, .bcj = 0x04, .data = &xz_x86_input, .len = xz_x86_input.len },
+        .{ .delta = null, .bcj = 0x05, .data = &xz_ppc_input, .len = xz_ppc_input.len },
+        .{ .delta = null, .bcj = 0x06, .data = &xz_ia64_input, .len = xz_ia64_input.len },
+        .{ .delta = null, .bcj = 0x07, .data = &xz_arm_input, .len = xz_arm_input.len },
+        .{ .delta = null, .bcj = 0x08, .data = &xz_armt_input, .len = xz_armt_input.len },
+        .{ .delta = null, .bcj = 0x09, .data = &xz_sparc_input, .len = xz_sparc_input.len },
+        .{ .delta = null, .bcj = 0x0A, .data = &xz_arm64_input, .len = xz_arm64_input.len },
+        .{ .delta = null, .bcj = 0x0B, .data = &xz_riscv_input, .len = xz_riscv_input.len },
+        .{ .delta = 1, .bcj = 0x04, .data = &xz_x86_input, .len = xz_x86_input.len },
+    };
+    for (cases) |item| {
+        const ref_size = xzMakeReference(item.data[0..item.len], 4, item.delta, item.bcj, &filter_xz) orelse {
+            harness.unverifiedPrint(r, "system liblzma lacks filter 0x{x}.", .{item.bcj orelse 0});
+            continue;
+        };
+        @memset(&output, 0xa5);
+        try readOk(r, filter_xz[0..ref_size], &output);
+        if (r.response.byte_length != item.len or !std.mem.eql(u8, output[0..item.len], item.data[0..item.len])) {
+            return error.FilterDecodeMismatch;
+        }
+    }
+    var bad: [4096]u8 = undefined;
+    const ref_size = xzMakeReference(&xz_arm_input, 4, null, 0x07, &bad) orelse return error.BadHeaderReferenceFailed;
+    if (ref_size < 32) return error.BadHeaderReferenceSize;
+    const header_size = (@as(usize, bad[12] & 0x3f) + 1) * 4;
+    var mutated_filter = false;
+    for (bad[12 .. 12 + header_size], 0..) |byte, offset| {
+        if (byte == 0x07) {
+            bad[12 + offset] = 0x02;
+            mutated_filter = true;
+            break;
+        }
+    }
+    if (!mutated_filter) return error.BadFilterIdNotFound;
+    const header_crc = harness.crc32Ieee(bad[12 .. 12 + header_size - 4]);
+    std.mem.writeInt(u32, bad[12 + header_size - 4 ..][0..4], header_crc, .little);
+    @memset(&output, 0xa5);
+    _ = harness.call(r, harness.ids.read, &.{
+        harness.lzmaDictionaryParam(r.lzma_dictionary),
+        harness.sourceSpan(bad[0..ref_size]),
+        harness.sinkSpan(&output),
+    }, .{ .ctx = true });
+    if (r.status != abi.Status.invalid_data and r.status != abi.Status.unsupported) {
+        return error.BadFilterHeaderStatus;
+    }
+    if (!harness.allBytesEqual(&output, 0xa5)) return error.BadFilterHeaderChangedOutput;
+}
+
+pub fn runFilters(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
+    setupXz(r);
+    corpus.fillTiled(r.corpus_index, &xz_corpus);
+    try runFilterCases(r);
+}
+
+fn runOptionalBody(r: *Runner) !void {
+    var stream_a: [4096]u8 = undefined;
+    var stream_b: [4096]u8 = undefined;
+    var combined_payload: [16384]u8 = undefined;
+    var output: [4096]u8 = undefined;
+    const stream_a_size = xzMakeReference(&xz_payload_a, 10, null, null, &stream_a) orelse return error.StreamAReferenceFailed;
+    const stream_b_size = xzMakeReference(&xz_payload_b, 10, null, null, &stream_b) orelse return error.StreamBReferenceFailed;
+    @memset(&output, 0xa5);
+    try readOk(r, stream_a[0..stream_a_size], &output);
+    if (r.response.byte_length != xz_payload_a.len or !std.mem.eql(u8, output[0..xz_payload_a.len], &xz_payload_a)) {
+        return error.Sha256StreamMismatch;
+    }
+    stream_a[stream_a_size - 4] ^= 0xff;
+    try harness.reject(r, harness.ids.read, &.{
+        harness.lzmaDictionaryParam(r.lzma_dictionary),
+        harness.sourceSpan(stream_a[0..stream_a_size]),
+        harness.sinkSpan(&output),
+    }, .{ .ctx = true }, abi.Status.integrity_failure, &output);
+    const stream_a_size2 = xzMakeReference(&xz_payload_a, 10, null, null, &stream_a) orelse return error.StreamARegenerationFailed;
+    @memcpy(combined_payload[0..stream_a_size2], stream_a[0..stream_a_size2]);
+    @memset(combined_payload[stream_a_size2 .. stream_a_size2 + 4], 0);
+    @memcpy(combined_payload[stream_a_size2 + 4 .. stream_a_size2 + 4 + stream_b_size], stream_b[0..stream_b_size]);
+    @memset(combined_payload[stream_a_size2 + 4 + stream_b_size .. stream_a_size2 + 4 + stream_b_size + 4], 0);
+    const combined_size = stream_a_size2 + 4 + stream_b_size + 4;
+    @memset(&output, 0xa5);
+    try readOk(r, combined_payload[0..combined_size], &output);
+    if (r.response.byte_length != xz_payload_a.len + xz_payload_b.len) return error.PaddedCombinedMismatch;
+    if (!std.mem.eql(u8, output[0..xz_payload_a.len], &xz_payload_a) or !std.mem.eql(u8, output[xz_payload_a.len .. xz_payload_a.len + xz_payload_b.len], &xz_payload_b)) {
+        return error.PaddedCombinedContentMismatch;
+    }
+    const stream_a3 = xzMakeReference(&xz_payload_a, 10, null, null, &stream_a) orelse return error.PaddingReferenceFailed;
+    for (1..4) |pad_len| {
+        var combined: [8192]u8 = undefined;
+        @memset(&combined, 0);
+        @memcpy(combined[0..stream_a3], stream_a[0..stream_a3]);
+        try harness.reject(r, harness.ids.read, &.{
+            harness.lzmaDictionaryParam(r.lzma_dictionary),
+            harness.sourceSpan(combined[0 .. stream_a3 + pad_len]),
+            harness.sinkSpan(&output),
+        }, .{ .ctx = true }, abi.Status.invalid_data, &output);
+    }
+    var mutated: [4096]u8 = undefined;
+    const old_header_size = (@as(usize, stream_a[12] & 0x3f) + 1) * 4;
+    const old_header_end = 12 + old_header_size;
+    const compressed_size = stream_a[14];
+    const uncompressed_size = stream_a[15];
+    const block_padding = (4 - (compressed_size % 4)) % 4;
+    const old_index_start = old_header_end + @as(usize, compressed_size) + block_padding + 32;
+    const old_index_end = stream_a_size - 12;
+    const new_unpadded = old_header_size + @as(usize, compressed_size) + 32 - 4;
+    if (old_header_size != 16 or old_index_start > old_index_end or stream_a[16] != 0x21 or new_unpadded > 127 or uncompressed_size > 127) {
+        std.debug.print("xz optional sizes: skipped (liblzma stream shape differs from xz CLI reference).\n", .{});
+        return;
+    }
+    var new_header: [12]u8 = undefined;
+    var new_index: [8]u8 = undefined;
+    new_header[0] = 0x02;
+    new_header[1] = 0x40;
+    new_header[2] = compressed_size;
+    @memcpy(new_header[3..6], stream_a[16..19]);
+    new_header[6] = 0x00;
+    new_header[7] = 0x00;
+    var header_crc = harness.crc32Ieee(new_header[0..8]);
+    std.mem.writeInt(u32, new_header[8..12], header_crc, .little);
+    new_index[0] = 0x00;
+    new_index[1] = 0x01;
+    new_index[2] = @intCast(new_unpadded);
+    new_index[3] = @intCast(uncompressed_size);
+    var index_crc = harness.crc32Ieee(new_index[0..4]);
+    std.mem.writeInt(u32, new_index[4..8], index_crc, .little);
+    @memcpy(mutated[0..12], stream_a[0..12]);
+    @memcpy(mutated[12..24], &new_header);
+    var pos: usize = 24;
+    @memcpy(mutated[pos .. pos + (old_index_start - old_header_end)], stream_a[old_header_end..old_index_start]);
+    pos += old_index_start - old_header_end;
+    @memcpy(mutated[pos .. pos + 8], &new_index);
+    pos += 8;
+    @memcpy(mutated[pos .. pos + (stream_a_size - old_index_end)], stream_a[old_index_end..stream_a_size]);
+    const new_size = pos + (stream_a_size - old_index_end);
+    @memset(&output, 0xa5);
+    try readOk(r, mutated[0..new_size], &output);
+    if (r.response.byte_length != xz_payload_a.len or !std.mem.eql(u8, output[0..xz_payload_a.len], &xz_payload_a)) {
+        return error.NoSizeBlockMismatch;
+    }
+    new_header[1] = 0x80;
+    new_header[2] = uncompressed_size;
+    header_crc = harness.crc32Ieee(new_header[0..8]);
+    std.mem.writeInt(u32, new_header[8..12], header_crc, .little);
+    new_index[3] = uncompressed_size;
+    index_crc = harness.crc32Ieee(new_index[0..4]);
+    std.mem.writeInt(u32, new_index[4..8], index_crc, .little);
+    @memcpy(mutated[0..12], stream_a[0..12]);
+    @memcpy(mutated[12..24], &new_header);
+    pos = 24;
+    @memcpy(mutated[pos .. pos + (old_index_start - old_header_end)], stream_a[old_header_end..old_index_start]);
+    pos += old_index_start - old_header_end;
+    @memcpy(mutated[pos .. pos + 8], &new_index);
+    pos += 8;
+    @memcpy(mutated[pos .. pos + (stream_a_size - old_index_end)], stream_a[old_index_end..stream_a_size]);
+    const new_size2 = pos + (stream_a_size - old_index_end);
+    @memset(&output, 0xa5);
+    try readOk(r, mutated[0..new_size2], &output);
+    if (r.response.byte_length != xz_payload_a.len or !std.mem.eql(u8, output[0..xz_payload_a.len], &xz_payload_a)) {
+        return error.UncompressedSizeOnlyBlockMismatch;
+    }
+}
+
+pub fn runOptional(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
+    setupXz(r);
+    corpus.fillTiled(r.corpus_index, &xz_payload_a);
+    corpus.fillTiled(r.corpus_index, &xz_payload_b);
+    try runOptionalBody(r);
+}
+
+fn runEncodeFilters(r: *Runner) !void {
+    var encoded: [16384]u8 = undefined;
+    var output: [1024]u8 = undefined;
+    r.input = xz_corpus[0..100];
+    r.encoded = &encoded;
+    r.output = &output;
+    inline for ([_]u64{ 1, 2 }) |filter| {
+        try steps.writeSpan(filterParams(filter), r);
+        @memset(&output, 0xa5);
+        try steps.readSpan(&dictParams, r);
+        var foreign_output: [1024]u8 = undefined;
+        const decoded = lib.lzmaBufferDecode(encoded[0..r.encoded_len], &foreign_output);
+        if (decoded == null) return error.XzToolRejectedFilteredEncode;
+        if (decoded.? != 100 or !std.mem.eql(u8, foreign_output[0..100], &xz_corpus)) return error.XzToolContentMismatch;
+    }
+}
+
+fn runEncodeSha256(r: *Runner) !void {
+    var encoded: [16384]u8 = undefined;
+    var output: [1024]u8 = undefined;
+    r.input = xz_corpus[0..100];
+    r.encoded = &encoded;
+    r.output = &output;
+    try steps.writeSpan(checkParams(0x0A), r);
+    @memset(&output, 0xa5);
+    try steps.readSpan(&dictParams, r);
+    var foreign_output: [1024]u8 = undefined;
+    const decoded = lib.lzmaBufferDecode(encoded[0..r.encoded_len], &foreign_output);
+    if (decoded == null) return error.XzToolRejectedSha256Encode;
+}
+
+fn runEncodeInvalidFilter(r: *Runner) !void {
+    var encoded: [16384]u8 = undefined;
+    const nodes = steps.build(filterParams(99), r, &.{ harness.sourceSpan(xz_corpus[0..100]), harness.sinkSpan(&encoded) });
+    try harness.expect(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_call);
+}
+
+fn runEncodeMultistream(r: *Runner) !void {
+    if (harness.leafArmSkip(r, "the non-onprem leaf implementation resets its lzma2 dictionary before the multistream boundary.")) return;
+    const allocator = std.heap.page_allocator;
+    const big_payload = try allocator.alloc(u8, 6 * 1024 * 1024);
+    defer allocator.free(big_payload);
+    const big_encoded = try allocator.alloc(u8, 8 * 1024 * 1024);
+    defer allocator.free(big_encoded);
+    const big_output = try allocator.alloc(u8, 6 * 1024 * 1024);
+    defer allocator.free(big_output);
+    const pattern = "multi stream xz payload %d\n";
+    for (big_payload, 0..) |*byte, i| byte.* = pattern[i % pattern.len];
+    r.input = big_payload;
+    r.encoded = big_encoded;
+    r.output = big_output;
+    try steps.writeSpan(&dictParams, r);
+    @memset(big_output, 0xa5);
+    try steps.readSpan(&dictParams, r);
+    const foreign_output = try allocator.alloc(u8, 6 * 1024 * 1024);
+    defer allocator.free(foreign_output);
+    const decoded = lib.lzmaBufferDecode(big_encoded[0..r.encoded_len], foreign_output);
+    if (decoded == null) return error.XzToolRejectedMultistreamEncode;
+}
+
+pub fn runEncode(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
+    setupXz(r);
+    corpus.fillTiled(r.corpus_index, &xz_corpus);
+    try runEncodeFilters(r);
+    try runEncodeSha256(r);
+    try runEncodeInvalidFilter(r);
+    try runEncodeMultistream(r);
+}
+
+const xz_base: harness.Plan = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 4096, .encoded_size = 16384 };
+
+pub const scenarios = harness.scenarios("xz", harness.planRows(xz_base, &.{
+    .{ .label = "xz roundtrip", .run = runRoundtrip, .workspace_size = 8 * 1024 * 1024 },
+    .{ .label = "xz filters", .run = runFilters, .workspace_size = 8 * 1024 * 1024 },
+    .{ .label = "xz optional", .run = runOptional, .workspace_size = 8 * 1024 * 1024 },
+    .{ .label = "xz encode advanced", .run = runEncode, .workspace_size = 12 * 1024 * 1024 },
+}), &.{});

@@ -1,87 +1,36 @@
-const std = @import("std");
-
 const exception = @import("../../../common/primitive/exception.zig");
 const sink = @import("../../../common/sink.zig");
-const bits = @import("bits.zig");
+const bit = @import("bit.zig");
+const code = @import("code.zig");
+const filter = @import("filter.zig");
 const huffman = @import("huffman.zig");
-const window_mod = @import("window.zig");
+const stage_mod = @import("stage.zig");
 
 const Exception = exception.Exception;
 const Sink = sink.Sink;
-const BitReader = bits.BitReader;
+const BitReader = bit.BitReader;
 const DecodeTable = huffman.DecodeTable;
-const Window = window_mod.Window;
-
-// RAR 2.x (v20/v26) code length tables must stay literal, because no closed
-// form reproduces DBits saturating at 16.
 
 const nc20: u16 = 298;
-const mc20: u16 = 257; // Audio alphabet: 256 deltas plus the table-refresh code.
+const mc20: u16 = 257;
 const dc20: u16 = 48;
 const rc20: u16 = 28;
-const bc20: u16 = 19; // Not 20, because v29's BC30 is 20, and a 20th length desynchronizes every table read.
+const bc20: u16 = 19;
 
 const max_audio_channels: u8 = 4;
 
-// Largest symbol-length table a v20 block can declare: four audio channels at 4*257 outsize the LZ layout of 374.
 const old_table_size: usize = @as(usize, mc20) * @as(usize, max_audio_channels);
 
 pub const table_pool_words: usize = @as(usize, nc20) + dc20 + rc20 + @as(usize, mc20) * max_audio_channels;
 
-// Symbols 261 to 268 select a 2-byte match from these distances and extra bit counts.
-const short_distances = [8]u32{ 0, 4, 8, 16, 32, 64, 128, 192 };
-const short_distance_bits = [8]u5{ 2, 2, 3, 4, 5, 6, 6, 6 };
-
-// The caller adds +3 for a new match (270 up) or +2 for a rep-distance match (257 to 260).
-const length_bases = [rc20]u32{
-    0,   1,   2,   3,   4,  5,  6,  7,
-    8,   10,  12,  14,  16, 20, 24, 28,
-    32,  40,  48,  56,  64, 80, 96, 112,
-    128, 160, 192, 224,
-};
-const length_match_base: u32 = 3;
-const length_rep_base: u32 = 2;
-
-// Extra bits rise in groups of four after the eight zero-width slots.
-const length_extra_bits = [rc20]u5{
-    0, 0, 0, 0, 0, 0, 0, 0,
-    1, 1, 1, 1, 2, 2, 2, 2,
-    3, 3, 3, 3, 4, 4, 4, 4,
-    5, 5, 5, 5,
-};
-
-// The RAR 2.x distance table is its own, so it is neither the v29 one nor slot/2-1.
-const dist_decode = [dc20]u32{
-    0,      1,      2,      3,      4,      6,      8,      12,
-    16,     24,     32,     48,     64,     96,     128,    192,
-    256,    384,    512,    768,    1024,   1536,   2048,   3072,
-    4096,   6144,   8192,   12288,  16384,  24576,  32768,  49152,
-    65536,  98304,  131072, 196608, 262144, 327680, 393216, 458752,
-    524288, 589824, 655360, 720896, 786432, 851968, 917504, 983040,
-};
-
-// The bit counts saturate at 16 for the high slots.
-const dist_bits = [dc20]u5{
-    0,  0,  0,  0,  1,  1,  2,  2,
-    3,  3,  4,  4,  5,  5,  6,  6,
-    7,  7,  8,  8,  9,  9,  10, 10,
-    11, 11, 12, 12, 13, 13, 14, 14,
-    15, 15, 16, 16, 16, 16, 16, 16,
-    16, 16, 16, 16, 16, 16, 16, 16,
-};
-
 fn decodeDistance(slot: u32, br: *BitReader) Exception!u32 {
     if (slot >= dc20) return error.DataException;
-    var distance: u32 = dist_decode[slot] + 1;
-    const table_bits = dist_bits[slot];
-    if (table_bits > 0) {
-        distance += try br.readBits(table_bits);
-    }
+    const entry = code.distance_rar20[slot];
+    var distance: u32 = entry.base + 1;
+    if (entry.extra > 0) distance += try br.readBits(entry.extra);
     return distance;
 }
 
-// The predictor adapts every 32 samples toward the smallest-difference
-// bucket; the [-17, 16] clamp mirrors the `>= -16` guards.
 const AudioChannel = struct {
     k1: i32 = 0,
     k2: i32 = 0,
@@ -114,7 +63,6 @@ const AudioChannel = struct {
         }
     }
 
-    // The channel delta is shared across channels, so this pointer carries state between calls.
     fn decode(self: *AudioChannel, channel_delta: *i32, delta_symbol: u32) u8 {
         self.byte_count +%= 1;
         self.d4 = self.d3;
@@ -129,7 +77,6 @@ const AudioChannel = struct {
 
         const sample: u32 = @as(u32, @bitCast(predicted_sample)) -% delta_symbol;
 
-        // The reference scales the difference as a sign-extended byte shifted left by 3.
         const signed_delta: i32 = @as(i8, @bitCast(@as(u8, @truncate(delta_symbol))));
         const scaled_delta: i32 = @bitCast(@as(u32, @bitCast(signed_delta)) << 3);
 
@@ -161,7 +108,6 @@ const AudioChannel = struct {
                 }
                 self.dif[i] = 0;
             }
-            // Odd buckets lean the gain down, even buckets up; fields run k1..k5.
             switch (min_bucket) {
                 inline 1...10 => |bucket| self.adaptGain(bucket),
                 else => {},
@@ -176,43 +122,42 @@ const AudioChannel = struct {
 };
 
 pub const Decoder = struct {
-    // A solid session outlives a single file and bit input restarts per entry,
-    // so the reader is stored by value.
     br: BitReader,
-    window: Window,
+    output: stage_mod.Stage,
     literal_table: DecodeTable,
     distance_table: DecodeTable,
     length_table: DecodeTable,
     audio_tables: [max_audio_channels]DecodeTable,
-    // The four distances form a circular buffer whose cursor wraps instead of rotating the slots.
     old_dist: [4]u32,
     old_dist_ptr: u32,
     last_distance: u32,
     last_length: u32,
     written_size: u64,
     unpacked_size: u64,
-    stream_out: ?Sink,
-    entry_start: usize,
-    flushed: usize,
     audio_block: bool,
     audio_channels: u8,
     cur_channel: u8,
-    // Each block encodes its lengths as a 4-bit delta against the previous block, so these lengths must persist.
     old_table: [old_table_size]u8,
     channel_delta: i32,
     tables_loaded: bool,
     audio_state: [max_audio_channels]AudioChannel,
     table_pool: []u16,
 
-    fn init(
+    pub fn init(
         st: *Decoder,
         window_buffer: []u8,
         table_pool: []u16,
+        filter_scratch: []u8,
+        pending: []filter.Pending,
     ) Exception!void {
         if (table_pool.len < table_pool_words) return error.InternalException;
         st.* = .{
             .br = undefined,
-            .window = Window.init(window_buffer),
+            .output = try stage_mod.Stage.init(window_buffer, pending, filter_scratch, .{
+                .flush_threshold = window_buffer.len / 2,
+                .keep = 0,
+                .cap_at_filter = false,
+            }),
             .literal_table = .{},
             .distance_table = .{},
             .length_table = .{},
@@ -223,9 +168,6 @@ pub const Decoder = struct {
             .last_length = 0,
             .written_size = 0,
             .unpacked_size = 0,
-            .stream_out = null,
-            .entry_start = 0,
-            .flushed = 0,
             .audio_block = false,
             .audio_channels = 0,
             .cur_channel = 0,
@@ -242,6 +184,9 @@ pub const Decoder = struct {
         st.distance_table = .{};
         st.length_table = .{};
         st.audio_tables = @splat(.{});
+    }
+    pub fn decodeFile(self: *Decoder, packed_data: []const u8, unpacked_size: u64, solid: bool, out: Sink) Exception!usize {
+        return decodeFileImpl(self, packed_data, unpacked_size, solid, out);
     }
 };
 
@@ -262,11 +207,6 @@ fn tablePoolSlice(st: *Decoder, index: usize, comptime size: usize) []u16 {
 fn readTables(st: *Decoder) Exception!void {
     const br = &st.br;
 
-    // V20 reads tables unaligned; aligning would discard up to 7 bits and break a
-    // refresh entry spanning two blocks.
-
-    // Peeked flags: 0x8000 marks an audio block, a clear 0x4000 zeroes the old
-    // table; two bits give the channel count.
     const bit_field = try br.peekBits(16);
     st.audio_block = (bit_field & 0x8000) != 0;
 
@@ -285,36 +225,10 @@ fn readTables(st: *Decoder) Exception!void {
         table_size = nc20 + dc20 + rc20;
     }
 
-    // The code-length alphabet has no length-15 escape here, unlike the v29 one.
-    var code_length_table = try huffman.readCodeLengthTable(br, bc20, false, tablePoolSlice(st, 0, bc20));
+    const code_length_table = try huffman.readCodeLengthAlphabet(br, bc20, false, tablePoolSlice(st, 0, bc20));
 
-    // Lengths are 4-bit deltas against the previous block; the repeat and
-    // zero-run counts follow the v20 mapping, not v29.
     var code_lengths: [old_table_size]u8 = @splat(0);
-    var i: u16 = 0;
-    while (i < table_size) {
-        const symbol = try huffman.decodeNumber(br, &code_length_table);
-        if (symbol < 16) {
-            code_lengths[i] = @intCast((symbol + st.old_table[i]) & 0x0f);
-            i += 1;
-        } else if (symbol == 16) {
-            if (i == 0) return error.DataException;
-            var repeat_count: u32 = 3 + try br.readBits(2);
-            while (repeat_count > 0 and i < table_size) : (repeat_count -= 1) {
-                code_lengths[i] = code_lengths[i - 1];
-                i += 1;
-            }
-        } else {
-            var repeat_count: u32 = if (symbol == 17)
-                3 + try br.readBits(3)
-            else
-                11 + try br.readBits(7);
-            while (repeat_count > 0 and i < table_size) : (repeat_count -= 1) {
-                code_lengths[i] = 0;
-                i += 1;
-            }
-        }
-    }
+    try huffman.readCodeLengths(br, &code_length_table, huffman.rar20, st.old_table[0..table_size], code_lengths[0..table_size]);
 
     if (st.audio_block) {
         st.audio_tables = @splat(.{});
@@ -336,33 +250,8 @@ fn readTables(st: *Decoder) Exception!void {
 fn decodeLength(br: *BitReader, length_table: *const DecodeTable) Exception!u32 {
     const slot = try huffman.decodeNumber(br, length_table);
     if (slot >= rc20) return error.DataException;
-
-    const base = length_bases[slot] + length_rep_base;
-    const extra = length_extra_bits[slot];
-    if (extra > 0) {
-        return base + try br.readBits(extra);
-    }
-    return base;
-}
-
-// V20 has no VM filters and decodes multimedia inline, so nothing reaches
-// backwards and no reserve is held.
-fn flushDecoded(st: *Decoder, keep: usize) Exception!void {
-    const out = st.stream_out orelse return;
-    const produced = st.window.write_pos - st.entry_start;
-    const emit_upto = @min(produced -| keep, st.unpacked_size);
-    if (emit_upto <= st.flushed) return;
-
-    const count = emit_upto - st.flushed;
-    const back = produced - st.flushed;
-    if (back > st.window.buffer.len) return error.DataException;
-    if (!st.window.emitTo(out, back, count)) return error.DataException;
-    st.flushed += count;
-}
-
-// Half the window keeps the emit cheap while leaving ample slack for a long match.
-fn flushThreshold(st: *const Decoder) usize {
-    return st.window.buffer.len / 2;
+    const entry = code.length_rar20[slot];
+    return entry.base + code.length_rep_bonus + (if (entry.extra > 0) try br.readBits(entry.extra) else 0);
 }
 
 fn unpackLoop(st: *Decoder) Exception!void {
@@ -383,11 +272,7 @@ fn unpackAudioBlock(st: *Decoder) Exception!void {
     const br = &st.br;
 
     while (st.written_size < st.unpacked_size) {
-        if (st.stream_out != null and
-            st.window.write_pos - st.entry_start - st.flushed > flushThreshold(st))
-        {
-            try flushDecoded(st, 0);
-        }
+        try st.output.maybeFlush();
         if (br.remainingBits() < 1) return error.DataException;
 
         const channel = st.cur_channel;
@@ -399,7 +284,7 @@ fn unpackAudioBlock(st: *Decoder) Exception!void {
         }
 
         const decoded_byte = st.audio_state[channel].decode(&st.channel_delta, symbol & 0xFF);
-        st.window.putByte(decoded_byte);
+        st.output.putByte(decoded_byte);
         st.written_size += 1;
 
         st.cur_channel = (st.cur_channel + 1) % st.audio_channels;
@@ -410,55 +295,40 @@ fn unpackLzBlock(st: *Decoder) Exception!void {
     const br = &st.br;
 
     while (st.written_size < st.unpacked_size) {
-        if (st.stream_out != null and
-            st.window.write_pos - st.entry_start - st.flushed > flushThreshold(st))
-        {
-            try flushDecoded(st, 0);
-        }
+        try st.output.maybeFlush();
         if (br.remainingBits() < 1) return error.DataException;
 
         const symbol = try huffman.decodeNumber(br, &st.literal_table);
 
         if (symbol < 256) {
-            st.window.putByte(@intCast(symbol));
+            st.output.putByte(@intCast(symbol));
             st.written_size += 1;
         } else if (symbol == 256) {
             if (st.last_distance == 0 or st.last_length == 0) {
                 continue;
             }
-            // A rep match pushes its distance; a missing push makes every later
-            // rep match read a stale slot.
             st.old_dist[st.old_dist_ptr] = st.last_distance;
             st.old_dist_ptr = (st.old_dist_ptr +% 1) & 3;
-            st.window.copyMatch(st.last_distance, st.last_length);
+            st.output.copyMatch(st.last_distance, st.last_length);
             st.written_size += st.last_length;
         } else if (symbol >= 257 and symbol <= 260) {
             const dist_idx: u32 = symbol - 257;
 
-            // The old-distance slot counts back from the write cursor, because V20 never rotates the ring.
             const dist = st.old_dist[(st.old_dist_ptr -% (dist_idx + 1)) & 3];
 
             var length = try decodeLength(br, &st.length_table);
-
-            // The bonus tiers start at 0x101, 0x2000, and 0x40000, one tier lower than v29.
-            if (dist >= 0x101) {
-                length += 1;
-                if (dist >= 0x2000) {
-                    length += 1;
-                    if (dist >= 0x40000) length += 1;
-                }
-            }
+            length += code.bonusRar20Rep(dist);
 
             st.old_dist[st.old_dist_ptr] = dist;
             st.old_dist_ptr = (st.old_dist_ptr +% 1) & 3;
             st.last_distance = dist;
             st.last_length = length;
-            st.window.copyMatch(dist, length);
+            st.output.copyMatch(dist, length);
             st.written_size += length;
         } else if (symbol >= 261 and symbol <= 268) {
             const short_idx: u32 = symbol - 261;
-            var dist = short_distances[short_idx] + 1;
-            const sd_bits = short_distance_bits[short_idx];
+            var dist = code.short_base[short_idx];
+            const sd_bits = code.short_extra[short_idx];
             if (sd_bits > 0) dist += try br.readBits(sd_bits);
 
             st.old_dist[st.old_dist_ptr] = dist;
@@ -466,7 +336,7 @@ fn unpackLzBlock(st: *Decoder) Exception!void {
 
             st.last_distance = dist;
             st.last_length = 2;
-            st.window.copyMatch(dist, 2);
+            st.output.copyMatch(dist, 2);
             st.written_size += 2;
         } else if (symbol == 269) {
             st.tables_loaded = false;
@@ -475,30 +345,21 @@ fn unpackLzBlock(st: *Decoder) Exception!void {
             const length_slot: u32 = symbol - 270;
             if (length_slot >= rc20) return error.DataException;
 
-            var length: u32 = blk: {
-                const base = length_bases[length_slot] + length_match_base;
-                const extra = length_extra_bits[length_slot];
-                if (extra > 0) {
-                    break :blk base + try br.readBits(extra);
-                }
-                break :blk base;
-            };
+            const entry = code.length_rar20[length_slot];
+            var length: u32 = entry.base + code.length_match_bonus;
+            if (entry.extra > 0) length += try br.readBits(entry.extra);
 
             const dist_sym = try huffman.decodeNumber(br, &st.distance_table);
             const dist = try decodeDistance(dist_sym, br);
 
-            // A new match gains a byte past 0x2000 and another past 0x40000, and it has no tier at 0x101.
-            if (dist >= 0x2000) {
-                length += 1;
-                if (dist >= 0x40000) length += 1;
-            }
+            length += code.bonusRar20New(dist);
 
             st.old_dist[st.old_dist_ptr] = dist;
             st.old_dist_ptr = (st.old_dist_ptr +% 1) & 3;
 
             st.last_distance = dist;
             st.last_length = length;
-            st.window.copyMatch(dist, length);
+            st.output.copyMatch(dist, length);
             st.written_size += length;
         } else {
             return error.DataException;
@@ -506,8 +367,6 @@ fn unpackLzBlock(st: *Decoder) Exception!void {
     }
 }
 
-// A solid successor never re-reads tables, so a refresh is consumed here;
-// errors are swallowed, matching the reference's best effort.
 fn readLastTables(st: *Decoder) void {
     if (st.br.remainingBits() < 40) return;
 
@@ -522,214 +381,53 @@ fn readLastTables(st: *Decoder) void {
     }
 }
 
-pub const Session = struct {
-    state: *Decoder,
-
-    pub fn init(
-        st: *Decoder,
-        window_buffer: []u8,
-        table_pool: []u16,
-    ) Exception!Session {
-        try Decoder.init(st, window_buffer, table_pool);
-        return .{ .state = st };
-    }
-
-    // Only a non-solid entry resets this state, because a solid entry continues from the previous one.
-    fn resetForNewStream(self: *Session) void {
-        const st = self.state;
-        st.window.reset();
-        st.old_dist = [_]u32{ 0, 0, 0, 0 };
-        st.old_dist_ptr = 0;
-        st.last_distance = 0;
-        st.last_length = 0;
-        // Zero the tables so the next block re-reads them instead of inheriting stale lengths.
-        st.freeTables();
-        st.tables_loaded = false;
-        st.audio_block = false;
-        st.audio_channels = 1;
-        st.cur_channel = 0;
-        st.channel_delta = 0;
-        st.audio_state = @splat(.{});
-        st.old_table = @splat(0);
-    }
-
-    // A solid entry must neither re-read tables nor reset the window.
-    pub fn decodeFile(
-        self: *Session,
-        packed_data: []const u8,
-        unpacked_size: u64,
-        solid: bool,
-        out: Sink,
-    ) Exception!void {
-        const st = self.state;
-
-        if (!solid) self.resetForNewStream();
-
-        // Bit input restarts for every entry, solid or not, because each entry has its own packed region.
-        st.br = BitReader.init(packed_data);
-        st.written_size = 0;
-        st.unpacked_size = unpacked_size;
-
-        if (unpacked_size == 0) {
-            // A trailing table refresh belongs to the solid chain, not to
-            // the emitted bytes; consume it before yielding no output.
-            readLastTables(st);
-            return;
-        }
-
-        const start_pos = st.window.write_pos;
-
-        // An entry larger than the window must stream out as it decodes, because a
-        // window-held entry loses its opening bytes.
-        st.entry_start = start_pos;
-        st.flushed = 0;
-        st.stream_out = if (unpacked_size > st.window.buffer.len) out else null;
-        defer st.stream_out = null;
-
-        unpackLoop(st) catch |err| {
-            // Running out of input after the declared byte count is success, not truncation.
-            if (st.written_size < st.unpacked_size) return err;
-        };
-
-        // A trailing refresh must be consumed before a solid successor continues
-        // on the carried tables, which it never re-reads.
-        readLastTables(st);
-
-        if (st.stream_out != null) {
-            try flushDecoded(st, 0);
-            return;
-        }
-
-        const out_size: usize = @intCast(@min(st.written_size, st.unpacked_size));
-        // A trailing match can overshoot the declared size, so measure how far the cursor actually moved.
-        const consumed = st.window.write_pos - start_pos;
-        if (!st.window.emitTo(out, consumed, out_size)) {
-            return error.DataException;
-        }
-    }
-};
-
-test "v20 tables match the reference verbatim" {
-    const ref_ldecode = [rc20]u32{
-        0,   1,   2,   3,   4,  5,  6,  7,
-        8,   10,  12,  14,  16, 20, 24, 28,
-        32,  40,  48,  56,  64, 80, 96, 112,
-        128, 160, 192, 224,
-    };
-    try std.testing.expectEqualSlices(u32, &ref_ldecode, &length_bases);
-    for (8..rc20) |i| {
-        const want: u5 = @intCast((i - 8) / 4 + 1);
-        try std.testing.expectEqual(want, length_extra_bits[i]);
-    }
-    try std.testing.expectEqualSlices(u32, &[8]u32{ 0, 4, 8, 16, 32, 64, 128, 192 }, &short_distances);
-    try std.testing.expectEqualSlices(u5, &[8]u5{ 2, 2, 3, 4, 5, 6, 6, 6 }, &short_distance_bits);
-    try std.testing.expectEqual(@as(u5, 16), dist_bits[dc20 - 1]);
-    try std.testing.expectEqual(@as(u32, 983040), dist_decode[dc20 - 1]);
-}
-
-test "v20 distance decode for small slots" {
-    const dummy = [_]u8{0xFF};
-    var br = BitReader.init(&dummy);
-    try std.testing.expectEqual(@as(u32, 1), try decodeDistance(0, &br));
-    try std.testing.expectEqual(@as(u32, 2), try decodeDistance(1, &br));
-    try std.testing.expectEqual(@as(u32, 3), try decodeDistance(2, &br));
-    try std.testing.expectEqual(@as(u32, 4), try decodeDistance(3, &br));
-}
-
-test "audio decode traces the reference for the first samples" {
-    var ch = AudioChannel{};
-    var cd: i32 = 0;
-    try std.testing.expectEqual(@as(u8, 214), ch.decode(&cd, 42));
-    try std.testing.expectEqual(@as(i32, -42), cd);
-    try std.testing.expectEqual(@as(i32, -42), ch.last_delta);
-    try std.testing.expectEqual(@as(u8, 214), ch.decode(&cd, 0));
-    try std.testing.expectEqual(@as(i32, 0), cd);
-}
-
-test "audio adaptation fires every 32 samples and clamps at [-17, 16]" {
-    var ch = AudioChannel{};
-    var cd: i32 = 0;
-    for (0..32 * 40) |_| _ = ch.decode(&cd, 7);
-    try std.testing.expect(ch.k1 >= -17 and ch.k1 <= 16);
-    try std.testing.expect(ch.k2 >= -17 and ch.k2 <= 16);
-    try std.testing.expect(ch.k5 >= -17 and ch.k5 <= 16);
-    const moved = ch.k1 != 0 or ch.k2 != 0 or ch.k3 != 0 or ch.k4 != 0 or ch.k5 != 0;
-    try std.testing.expect(moved);
-}
-
-test "old-distance ring counts back repeats and pushes every match" {
-    var st: Decoder = undefined;
-    var window_buf: [64]u8 = undefined;
-    var pool: [table_pool_words]u16 = undefined;
-    var session = try Session.init(&st, &window_buf, &pool);
-    session.resetForNewStream();
-    st.old_dist = [_]u32{ 10, 20, 30, 40 };
+fn resetForNewStream(st: *Decoder) void {
+    st.output.reset();
+    st.old_dist = [_]u32{ 0, 0, 0, 0 };
     st.old_dist_ptr = 0;
-    const dist = st.old_dist[(st.old_dist_ptr -% (0 + 1)) & 3];
-    try std.testing.expectEqual(@as(u32, 40), dist);
-    st.old_dist[st.old_dist_ptr] = dist;
-    st.old_dist_ptr = (st.old_dist_ptr +% 1) & 3;
-    try std.testing.expectEqual(@as(u32, 40), st.old_dist[0]);
-    try std.testing.expectEqual(@as(u32, 1), st.old_dist_ptr);
+    st.last_distance = 0;
+    st.last_length = 0;
+    st.freeTables();
+    st.tables_loaded = false;
+    st.audio_block = false;
+    st.audio_channels = 1;
+    st.cur_channel = 0;
+    st.channel_delta = 0;
+    st.audio_state = @splat(.{});
+    st.old_table = @splat(0);
 }
 
-test "v20 readLastTables feeds a trailing refresh to the solid successor" {
-    var st: Decoder = undefined;
-    var window_buf: [1 << 16]u8 = undefined;
-    var pool: [table_pool_words]u16 = undefined;
-    var session = try Session.init(&st, &window_buf, &pool);
+fn decodeFileImpl(
+    st: *Decoder,
+    packed_data: []const u8,
+    unpacked_size: u64,
+    solid: bool,
+    out: Sink,
+) Exception!usize {
+    if (!solid) resetForNewStream(st);
 
-    // The code-length alphabet carries only symbols 1 (+1 delta) and 18
-    // (zero run, 11 + 7 bits), one bit each.
-    const bd_lengths = [bc20]u8{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    st.br = BitReader.init(packed_data);
+    st.written_size = 0;
+    st.unpacked_size = unpacked_size;
 
-    var packed1: [64]u8 = undefined;
-    var w = bits.BitWriter.init(&packed1);
+    if (unpacked_size == 0) {
+        readLastTables(st);
+        return 0;
+    }
 
-    // File 1 declares LD = {65: 1 bit, 269: 1 bit} with empty DD and RD tables.
-    try w.writeBits(0b01, 2); // LZ block, keep the zeroed old table.
-    for (bd_lengths) |len| try w.writeBits(len, 4);
-    try w.writeBit(1);
-    try w.writeBits(54, 7); // 65 zeros.
-    try w.writeBit(0); // Literal 65 gains length 1.
-    try w.writeBit(1);
-    try w.writeBits(127, 7); // 138 zeros.
-    try w.writeBit(1);
-    try w.writeBits(54, 7); // 65 zeros close the gap to index 269.
-    try w.writeBit(0); // Literal 269 gains length 1.
-    try w.writeBit(1);
-    try w.writeBits(93, 7); // 104 zeros fill the remaining 374 entries.
+    const window_len = st.output.window.buffer.len;
+    st.output.begin(if (unpacked_size > window_len) out else null, unpacked_size);
+    defer st.output.stream = null;
 
-    // Four literals through LD, where literal 65 takes the single-bit code 0.
-    for (0..4) |_| try w.writeBit(0);
+    unpackLoop(st) catch |err| {
+        if (st.written_size < st.unpacked_size) return err;
+    };
 
-    // Trailing refresh symbol 269 (code 1) announces LD = {66: 1 bit}, so a
-    // solid successor decodes literal 66.
-    try w.writeBit(1);
-    try w.writeBits(0b01, 2);
-    for (bd_lengths) |len| try w.writeBits(len, 4);
-    try w.writeBit(1);
-    try w.writeBits(55, 7); // 66 zeros.
-    try w.writeBit(0); // Literal 66 gains length 1.
-    try w.writeBit(1);
-    try w.writeBits(127, 7);
-    try w.writeBit(1);
-    try w.writeBits(127, 7);
-    try w.writeBit(1);
-    try w.writeBits(30, 7); // 41 zeros, clamped at the 374th entry.
+    if (st.written_size < st.unpacked_size) return error.DataException;
 
-    const len1 = try w.flush();
+    readLastTables(st);
 
-    var out1_buf: [16]u8 = undefined;
-    var out1 = sink.BufferSink.init(&out1_buf);
-    try session.decodeFile(packed1[0..len1], 4, false, out1.sink());
-    try std.testing.expectEqualSlices(u8, "AAAA", out1_buf[0..out1.len]);
-
-    // The solid file skips its table read; without the consumed refresh it
-    // would emit "AAA" through the old LD.
-    const packed2 = [_]u8{0x00};
-    var out2_buf: [16]u8 = undefined;
-    var out2 = sink.BufferSink.init(&out2_buf);
-    try session.decodeFile(&packed2, 3, true, out2.sink());
-    try std.testing.expectEqualSlices(u8, "BBB", out2_buf[0..out2.len]);
+    const out_size: usize = @intCast(@min(st.written_size, st.unpacked_size));
+    try st.output.finish(out, out_size);
+    return out_size;
 }

@@ -1,0 +1,26 @@
+--- c/squashfs-tools/lz4_wrapper.c
++++ i/squashfs-tools/lz4_wrapper.c
+@@ -286,11 +286,13 @@
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static void lz4_usage(FILE *stream, int cols)
+ {
+ 	autowrap_print(stream, "\t  -Xhc\n", cols);
+ 	autowrap_print(stream, "\t\tCompress using LZ4 High Compression\n", cols);
+ }
++#endif
+ 
+ 
+ struct compressor lz4_comp_ops = {
+@@ -301,7 +303,9 @@
+ 	.extract_options = lz4_extract_options,
+ 	.check_options = lz4_check_options,
+ 	.display_options = lz4_display_options,
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ 	.usage = lz4_usage,
++#endif
+ 	.id = LZ4_COMPRESSION,
+ 	.name = "lz4",
+ 	.supported = 1

@@ -1,0 +1,21 @@
+diff --git a/lib/stdckdint.h b/lib/stdckdint.h
+--- a/lib/stdckdint.h
++++ b/lib/stdckdint.h
+@@ -23,14 +23,14 @@
+ #ifndef _GL_STDCKDINT_H
+ 
+ /* The include_next requires a split double-inclusion guard.  */
+-#if defined __cplusplus ?  : 0
++#if defined __cplusplus ? 1 : 0
+ # include_next <stdckdint.h>
+ #endif
+ 
+ #ifndef _GL_STDCKDINT_H
+ #define _GL_STDCKDINT_H
+ 
+ /* Do nothing but include the system header if it works properly.  */
+-# if defined __cplusplus ? ! : !0
++# if defined __cplusplus ? 0 : 1
+ 
+ /* Avoid redefining macros.  */
+ #  undef ckd_add

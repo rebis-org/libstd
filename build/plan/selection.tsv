@@ -1,0 +1,55 @@
+docs	README.md
+docs	LICENSE
+docs	COPYING
+docs	NOTICE
+docs	.clang-format
+docs	.clang-tidy
+docs	.editorconfig
+docs	.gitattributes
+global	build/
+global	build.zig
+global	build.zig.zon
+global	main.zig
+docs	.github/dependabot.yml
+docs	.github/workflows/pr.yml
+global	.github/
+global	.gitmodules
+global	.mise.toml
+global	mise.
+global	src/
+providers	pkg/
+providers	vendor/
+providers	patch/
+providers	build/providers
+providers	build/graph/dist.zig
+runtime	build/platform/
+targets	build/graph/targets.zig
+suite	src/representation/leaf/bcj/	xz,sevenzip,transform
+suite	src/representation/leaf/bcj2/	sevenzip,transform
+suite	src/representation/leaf/brotli/	transform,containers
+suite	src/representation/leaf/bzip2/	transform
+suite	src/representation/leaf/deflate/	inflate,transform,zip,tar,archive,containers
+suite	src/representation/leaf/delta/	xz,sevenzip,transform
+suite	src/representation/leaf/lz4/	containers
+suite	src/representation/leaf/lzma/	lzma,xz,sevenzip,tar,archive,zip
+suite	src/representation/leaf/lzma2/	lzma,xz,sevenzip,tar,archive
+suite	src/representation/leaf/lzo/	archive,sevenzip
+suite	src/representation/leaf/ppmd/	sevenzip,archive
+suite	src/representation/leaf/zdict/	zstd
+suite	src/representation/leaf/zstd/	zstd,tar,archive,zip
+suite	src/representation/grammar/age/	interop,archive
+suite	src/representation/grammar/cpio/	archive
+suite	src/representation/grammar/gzip/	transform,archive,tar
+suite	src/representation/grammar/lzma/	lzma,tar,archive
+suite	src/representation/grammar/pkg/	archive
+suite	src/representation/grammar/rar/	archive
+suite	src/representation/grammar/sevenzip/	sevenzip,archive
+suite	src/representation/grammar/tar/	tar,archive,bound,interop
+suite	src/representation/grammar/wim/	archive
+suite	src/representation/grammar/xar/	archive
+suite	src/representation/grammar/xip/	archive
+suite	src/representation/grammar/xz/	xz,tar,archive
+suite	src/representation/grammar/zip/	zip,archive,bound,interop
+suite	src/representation/grammar/zlib/	containers
+suite	src/representation/grammar/zstd/	zstd,tar,archive
+suite	src/representation/volume/	archive

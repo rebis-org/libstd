@@ -10,6 +10,6 @@
     },
     .capabilities = .{ "read", "replay" },
     .sizing = "measured",
-    .commit = "confirmed",
+    .commit = "revertible",
     .limits = .{ .window = 0, .block = 4096, .history = 0 },
 }

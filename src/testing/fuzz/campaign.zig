@@ -1,5 +1,3 @@
-// Campaigns are evidence sessions: the iteration budget comes from the operator, and the only reported failure is a trap.
-
 const std = @import("std");
 
 const targets = @import("targets.zig");

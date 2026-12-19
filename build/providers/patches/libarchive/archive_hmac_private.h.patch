@@ -1,0 +1,13 @@
+diff --git a/libarchive/archive_hmac_private.h b/libarchive/archive_hmac_private.h
+index e8f5e52..43af891 100644
+--- a/libarchive/archive_hmac_private.h
++++ b/libarchive/archive_hmac_private.h
+@@ -30,7 +30,7 @@
+ #error This header is only to be used internally to libarchive.
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(ARCHIVE_CLOSURE_STUB_CRYPTO)
+ # include <AvailabilityMacros.h>
+ # if MAC_OS_X_VERSION_MAX_ALLOWED >= 1060
+ #  define ARCHIVE_HMAC_USE_Apple_CommonCrypto

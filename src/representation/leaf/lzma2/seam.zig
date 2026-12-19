@@ -6,43 +6,55 @@ const seam = @import("seam");
 const offprem = @import("offprem.zig");
 const onprem = @import("onprem.zig");
 
-const impl = build_options.leaf_impl;
-// One dispatch per call, never per chunk or symbol; see offprem.zig for the
-// incompleteness choosing stdlib accepts.
 pub const Provider = seam.Provider;
 pub const Exception = offprem.Exception;
 pub const InPlaceResult = onprem.InPlaceResult;
 pub const Options = onprem.Options;
 
-// The stdlib decode shapes take no options; one shim per verb drops the parameter so one dispatch carries both arms.
-fn offDecode(input: []const u8, output: []u8, scratch: []u8, _: Options) Exception!usize {
-    return offprem.decode(input, output, scratch);
+const Mode = @TypeOf(build_options.leaf_impl);
+const impl: Mode = if (build_options.leaf_system) .system else build_options.leaf_impl;
+const vendor_linked = impl == .vendor or impl == .mergeable;
+const system_linked = build_options.system_liblzma and (impl == .system or impl == .mergeable);
+const vendor = if (vendor_linked) @import("vendor.zig") else onprem;
+const system = if (system_linked) @import("system.zig") else onprem;
+
+pub const default_provider: Provider = seam.defaultProvider(impl);
+pub const in_place_result = true;
+
+pub fn decodeServed() bool {
+    return seam.fixedServed(impl, default_provider, system_linked);
 }
 
-fn offDecodeInPlace(input: []const u8, output: []u8, scratch: []u8, _: Options) Exception!InPlaceResult {
-    return offprem.decodeInPlace(input, output, scratch);
-}
+const Dispatch = struct {
+    fn decode(comptime I: type, input: []const u8, output: []u8, scratch: []u8, options: Options) Exception!usize {
+        return I.decode(input, output, scratch, options);
+    }
 
-fn offDecodeStream(reader: *std.Io.Reader, writer: *std.Io.Writer, scratch: []u8, _: Options) Exception!void {
-    return offprem.decodeStream(reader, writer, scratch);
-}
+    fn decodeInPlace(comptime I: type, input: []const u8, output: []u8, scratch: []u8, options: Options) Exception!InPlaceResult {
+        return I.decodeInPlace(input, output, scratch, options);
+    }
 
-fn offDecodedSize(input: []const u8, scratch: []u8, _: Options) Exception!usize {
-    return offprem.decodedSize(input, scratch);
-}
+    fn decodeStream(comptime I: type, reader: *std.Io.Reader, writer: *std.Io.Writer, scratch: []u8, options: Options) Exception!void {
+        return I.decodeStream(reader, writer, scratch, options);
+    }
+
+    fn decodedSize(comptime I: type, input: []const u8, scratch: []u8, options: Options) Exception!usize {
+        return I.decodedSize(input, scratch, options);
+    }
+};
 
 pub fn decode(provider: Provider, input: []const u8, output: []u8, scratch: []u8, options: Options) Exception!usize {
-    return seam.dispatch(impl, provider, onprem.decode, offDecode, .{ input, output, scratch, options });
+    return seam.serveFixed(impl, provider, system_linked, onprem, offprem, vendor, system, Dispatch.decode, .{ input, output, scratch, options });
 }
 
 pub fn decodeInPlace(provider: Provider, input: []const u8, output: []u8, scratch: []u8, options: Options) Exception!InPlaceResult {
-    return seam.dispatch(impl, provider, onprem.decodeInPlace, offDecodeInPlace, .{ input, output, scratch, options });
+    return seam.serveFixed(impl, provider, system_linked, onprem, offprem, vendor, system, Dispatch.decodeInPlace, .{ input, output, scratch, options });
 }
 
 pub fn decodeStream(provider: Provider, reader: *std.Io.Reader, writer: *std.Io.Writer, scratch: []u8, options: Options) Exception!void {
-    return seam.dispatch(impl, provider, onprem.decodeStream, offDecodeStream, .{ reader, writer, scratch, options });
+    return seam.serveFixed(impl, provider, system_linked, onprem, offprem, vendor, system, Dispatch.decodeStream, .{ reader, writer, scratch, options });
 }
 
 pub fn decodedSize(provider: Provider, input: []const u8, scratch: []u8, options: Options) Exception!usize {
-    return seam.dispatch(impl, provider, onprem.decodedSize, offDecodedSize, .{ input, scratch, options });
+    return seam.serveFixed(impl, provider, system_linked, onprem, offprem, vendor, system, Dispatch.decodedSize, .{ input, scratch, options });
 }
