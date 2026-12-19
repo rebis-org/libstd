@@ -1,0 +1,40 @@
+name: Upkeep
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: upkeep
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune caches
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reap caches down to the size budget
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          budget=$((95 * 1073741824 / 10))
+          floor="$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
+          total=0
+          gh api "repos/$REPO/actions/caches?per_page=100" --paginate \
+              --jq '.actions_caches[] | [.id, .size_in_bytes, .last_accessed_at, .key] | @tsv' \
+          | sort -t$'\t' -k3,3r \
+          | while IFS=$'\t' read -r id size accessed key; do
+              total=$((total + size))
+              if [ "$total" -le "$budget" ]; then continue; fi
+              [[ "$accessed" > "$floor" ]] && continue
+              echo "reaping $((size / 1048576)) MiB (accessed $accessed) $key"
+              gh cache delete "$id" || true
+            done

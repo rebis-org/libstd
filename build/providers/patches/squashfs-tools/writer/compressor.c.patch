@@ -1,0 +1,53 @@
+diff --git i/squashfs-tools/compressor.c w/squashfs-tools/compressor.c
+index e618c05..2bcf422 100644
+--- i/squashfs-tools/compressor.c
++++ w/squashfs-tools/compressor.c
+@@ -26,7 +26,9 @@
+ 
+ #include "compressor.h"
+ #include "squashfs_fs.h"
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ #include "print_pager.h"
++#endif
+ 
+ #ifndef GZIP_SUPPORT
+ static struct compressor gzip_comp_ops =  {
+@@ -122,6 +124,7 @@ int valid_compressor(char *name)
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ void display_compressor_usage(FILE *stream, char *def_comp, int cols)
+ {
+ 	int i;
+@@ -178,3 +181,30 @@ void print_comp_options(FILE *stream, int cols, char *comp_name, char *prog_name
+ 			return;
+ 		}
+ }
++
++#endif
++
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++void compressor_teardown(struct compressor *comp, void *stream)
++{
++	if (comp == NULL || stream == NULL)
++		return;
++
++	switch (comp->id) {
++	case ZLIB_COMPRESSION:
++		gzip_teardown(stream);
++		break;
++	case LZO_COMPRESSION:
++		lzo_teardown(stream);
++		break;
++	case XZ_COMPRESSION:
++		xz_teardown(stream);
++		break;
++	case ZSTD_COMPRESSION:
++		zstd_teardown(stream);
++		break;
++	default:
++		break;
++	}
++}
++#endif

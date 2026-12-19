@@ -1,12 +1,12 @@
 const build_options = @import("options");
 const seam = @import("seam");
 
-const offprem = @import("offprem.zig");
+const exception_prim = @import("../../../common/primitive/exception.zig");
 const onprem = @import("onprem.zig");
 
 const impl = build_options.grammar_impl;
 pub const Provider = seam.Provider;
-pub const Exception = offprem.Exception;
+pub const Exception = exception_prim.Exception;
 pub const Entry = onprem.Entry;
 pub const EntryInfo = onprem.EntryInfo;
 pub const scratch_size = onprem.scratch_size;

@@ -1,12 +1,9 @@
-// The smoke pass asserts survival only: no trap, panic, or leak; smoke and campaign both resolve through targets.zig.
-
 const std = @import("std");
 
 const targets = @import("targets.zig");
 
 const testing = std.testing;
 
-// Compile-time lookup into the shared target table: a smoke block naming an unknown format fails the build, never silently skips.
 fn targetIndex(comptime name: []const u8) comptime_int {
     for (targets.targets, 0..) |target, index| {
         if (std.mem.eql(u8, target.name, name)) return index;
@@ -20,10 +17,8 @@ fn drive(smith: *testing.Smith, run: *const fn (data: []const u8) anyerror!void)
     try run(input[0..len]);
 }
 
-// The ledger enforces table-to-smoke: every campaign target must own a smoke block, and the coverage test fails on uncovered entries.
 var covered: [targets.targets.len]bool = @splat(false);
 
-// One wrapper keeps smoke blocks to their table entry alone; the return is the assertion: the runner survived.
 fn smoke(comptime name: []const u8) !void {
     const index = targetIndex(name);
     covered[index] = true;
@@ -128,7 +123,7 @@ test "apfs decode survives arbitrary input without trapping" {
 
 test "fuzz smoke matches the campaign target table exactly" {
     for (targets.targets, covered) |target, is_covered| {
-        if (!is_covered) std.debug.print("missing smoke block for fuzz target: {s}\n", .{target.name});
+        if (!is_covered) std.debug.print("missing smoke block for fuzz target: {s}.\n", .{target.name});
         try testing.expect(is_covered);
     }
 }

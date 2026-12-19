@@ -9,18 +9,17 @@ pub const Entry = onprem.Entry;
 pub const EntryInfo = onprem.EntryInfo;
 pub const Exception = onprem.Exception;
 pub const Options = onprem.Options;
-// Armor recognition so the consumer can budget dearmor's staging.
-pub const isArmored = onprem.isArmored;
-pub const scratch_size = onprem.scratch_size;
-// The scrypt peak a caller must budget; sizing scratch before the seam can refuse needs the ceiling.
+pub const readScratchSize = onprem.readScratchSize;
 pub const scrypt_work_factor_max = onprem.scrypt_work_factor_max;
+pub const writeScratchSize = onprem.writeScratchSize;
 
 pub const default_provider: Provider = seam.defaultProvider(impl);
+
 pub fn inspectCount(provider: Provider, archive: []const u8, scratch: []u8) Exception!u64 {
     return seam.dispatchOnprem(impl, provider, onprem.inspectCount, .{ archive, scratch });
 }
-pub fn archiveSize(provider: Provider, entries: []const Entry, options: Options, scratch: []u8) Exception!u64 {
-    return seam.dispatchOnprem(impl, provider, onprem.archiveSize, .{ entries, options, scratch });
+pub fn archiveSize(provider: Provider, entries: []const Entry, options: Options) Exception!u64 {
+    return seam.dispatchOnprem(impl, provider, onprem.archiveSize, .{ entries, options });
 }
 pub fn encode(provider: Provider, entries: []const Entry, output: []u8, scratch: []u8, options: Options) Exception!usize {
     return seam.dispatchOnprem(impl, provider, onprem.encode, .{ entries, output, scratch, options });

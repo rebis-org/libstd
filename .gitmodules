@@ -76,3 +76,6 @@
 [submodule "vendor/age"]
 	path = vendor/age
 	url = git@github.com:FiloSottile/age.git
+[submodule "vendor/openssl"]
+	path = vendor/openssl
+	url = https://github.com/openssl/openssl.git

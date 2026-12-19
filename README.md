@@ -7,6 +7,7 @@ Library (for standard) in Zig as a C ABI and platform packages
 
 ## Credits
 
+- [allyourcodebase](https://github.com/allyourcodebase)
 - [ziglang/zig](https://codeberg.org/ziglang/zig) (MIT)
 - [ghostty-org/ghostty](https://github.com/ghostty-org/ghostty) (MIT)
 - [tigerbeetle/tigerbeetle](https://github.com/tigerbeetle/tigerbeetle) (Apache-2.0)

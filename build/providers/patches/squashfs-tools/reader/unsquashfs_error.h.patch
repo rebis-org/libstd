@@ -1,0 +1,25 @@
+diff --git c/squashfs-tools/unsquashfs_error.h i/squashfs-tools/unsquashfs_error.h
+index 7a91d72..c66a688 100644
+--- c/squashfs-tools/unsquashfs_error.h
++++ i/squashfs-tools/unsquashfs_error.h
+@@ -26,6 +26,15 @@
+ 
+ #include "error.h"
+ 
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++#define INFO(s, args...)
++
++#define EXIT_UNSQUASH(s, args...) BAD_ERROR(s, ##args)
++
++#define EXIT_UNSQUASH_IGNORE(s, args...) BAD_ERROR(s, ##args)
++
++#define EXIT_UNSQUASH_STRICT(s, args...) BAD_ERROR(s, ##args)
++#else
+ #define INFO(s, args...) \
+ 		do {\
+ 			progressbar_info(s, ## args);\
+@@ -49,3 +58,4 @@
+ 			BAD_ERROR(s, ##args); \
+ 	} while(0)
+ #endif
++#endif

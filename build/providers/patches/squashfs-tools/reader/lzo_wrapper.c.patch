@@ -1,0 +1,30 @@
+--- c/squashfs-tools/lzo_wrapper.c
++++ i/squashfs-tools/lzo_wrapper.c
+@@ -380,6 +380,7 @@
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static void lzo_usage(FILE *stream, int cols)
+ {
+ 	int i;
+@@ -394,9 +394,10 @@
+ 	autowrap_print(stream, "\t  -Xcompression-level <compression-level>\n",
+ 		cols);
+ 	autowrap_printf(stream, cols, "\t\t<compression-level> should be 1 .. "
+ 		"9 (default %d).  Only applies to lzo1x_999 algorithm\n",
+ 		SQUASHFS_LZO1X_999_COMP_DEFAULT);
+ }
++#endif
+ 
+ 
+ /*
+@@ -433,6 +433,8 @@
+ 	.extract_options = lzo_extract_options,
+ 	.display_options = lzo_display_options,
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ 	.usage = lzo_usage,
++#endif
+ 	.option_args = option_args,
+ 	.id = LZO_COMPRESSION,
+ 	.name = "lzo",

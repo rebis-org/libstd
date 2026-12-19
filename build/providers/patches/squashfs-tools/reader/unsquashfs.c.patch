@@ -1,0 +1,254 @@
+diff --git c/squashfs-tools/unsquashfs.c i/squashfs-tools/unsquashfs.c
+index d09ad89..ba10b23 100644
+--- c/squashfs-tools/unsquashfs.c
++++ i/squashfs-tools/unsquashfs.c
+@@ -27,6 +27,8 @@
+ #include "squashfs_compat.h"
+ #include "squashfs_swap.h"
+ #include "compressor.h"
++#include "alloc.h"
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ #include "xattr.h"
+ #include "unsquashfs_info.h"
+ #include "stdarg.h"
+@@ -38,7 +40,7 @@
+ #include "print_pager.h"
+ #include "unsquashfs_help.h"
+ #include "limit.h"
+-#include "alloc.h"
++#endif
+ 
+ #ifdef __linux__
+ #include <sys/sysmacros.h>
+@@ -49,6 +51,7 @@
+ #include <limits.h>
+ #include <ctype.h>
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ struct cache *fragment_cache, *data_cache;
+ struct queue *to_reader, *to_inflate, *to_writer, *from_writer;
+ pthread_t *thread, *inflator_thread;
+@@ -631,6 +634,208 @@ static void print_filename(char *pathname, struct inode *inode)
+ }
+ 
+ 
++#else
++int fd;
++unsigned int timeval;
++int time_opt = FALSE;
++int lookup_type[] = {
++	0,
++	S_IFDIR,
++	S_IFREG,
++	S_IFLNK,
++	S_IFBLK,
++	S_IFCHR,
++	S_IFIFO,
++	S_IFSOCK,
++	S_IFDIR,
++	S_IFREG,
++	S_IFLNK,
++	S_IFBLK,
++	S_IFCHR,
++	S_IFIFO,
++	S_IFSOCK
++};
++#endif
++
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++long long read_bytes(int fd, void *buff, long long bytes)
++{
++	struct stdk_squashfs_reader *reader = stdk_squashfs_reader_active();
++	long long available;
++	long long count;
++
++	(void) fd;
++	if(bytes < 0)
++		return -1;
++	if((unsigned long long) reader->read_cursor >
++			reader->archive_length)
++		return 0;
++	available = (long long) (reader->archive_length -
++		(unsigned long long) reader->read_cursor);
++	if(bytes > available)
++		bytes = available;
++	count = stdk_squashfs_reader_read_at(reader->read_cursor, buff,
++					     bytes);
++	if(count <= 0)
++		return 0;
++	reader->read_cursor += count;
++	return count;
++}
++
++
++int read_fs_bytes(int fd, long long byte, long long bytes, void *buff)
++{
++	struct stdk_squashfs_reader *reader = stdk_squashfs_reader_active();
++	long long position = reader->image_offset + byte;
++
++	(void) fd;
++	if(byte < 0 || bytes < 0 || position < 0)
++		return FALSE;
++
++	if(stdk_squashfs_reader_read_at(position, buff, bytes) != bytes) {
++		ERROR("read_fs_bytes: short read\n");
++		return FALSE;
++	}
++
++	return TRUE;
++}
++
++
++int read_block(int fd, long long start, long long *next, int expected,
++	       void *block)
++{
++	struct stdk_squashfs_reader *reader = stdk_squashfs_reader_active();
++	unsigned short c_byte;
++	int offset = 2, res, compressed;
++	int outlen = expected ? expected : SQUASHFS_METADATA_SIZE;
++
++	(void) fd;
++	if(outlen > SQUASHFS_METADATA_SIZE)
++		return FALSE;
++
++	if(swap) {
++		if(read_fs_bytes(fd, start, 2, &c_byte) == FALSE)
++			goto failed;
++		c_byte = (c_byte >> 8) | ((c_byte & 0xff) << 8);
++	} else {
++		if(read_fs_bytes(fd, start, 2, &c_byte) == FALSE)
++			goto failed;
++	}
++
++	TRACE("read_block: block @0x%llx, %d %s bytes\n", start,
++		SQUASHFS_COMPRESSED_SIZE(c_byte), SQUASHFS_COMPRESSED(c_byte) ?
++		"compressed" : "uncompressed");
++
++	if(SQUASHFS_CHECK_DATA(reader->sblk.s.flags))
++		offset = 3;
++
++	compressed = SQUASHFS_COMPRESSED(c_byte);
++	c_byte = SQUASHFS_COMPRESSED_SIZE(c_byte);
++
++	if(c_byte > outlen)
++		return FALSE;
++
++	if(compressed) {
++		int error;
++
++		if(reader->metadata_buffer == NULL)
++			reader->metadata_buffer =
++				MALLOC(SQUASHFS_METADATA_SIZE);
++
++		res = read_fs_bytes(fd, start + offset, c_byte,
++				    reader->metadata_buffer);
++		if(res == FALSE)
++			goto failed;
++
++		res = compressor_uncompress(reader->compressor, block,
++			reader->metadata_buffer, c_byte, outlen, &error);
++
++		if(res == -1) {
++			ERROR("%s uncompress failed with error code %d\n",
++				reader->compressor->name, error);
++			goto failed;
++		}
++	} else {
++		res = read_fs_bytes(fd, start + offset, c_byte, block);
++		if(res == FALSE)
++			goto failed;
++		res = c_byte;
++	}
++
++	if(next)
++		*next = start + offset + c_byte;
++
++	if(expected && expected != res)
++		return FALSE;
++	else
++		return res;
++
++failed:
++	ERROR("read_block: failed to read block @0x%llx\n", start);
++	return FALSE;
++}
++
++
++static int read_metadata(struct stdk_squashfs_metadata_cache *cache,
++			 void *buffer, long long *blk, unsigned int *off,
++			 int length)
++{
++	int res = length;
++	struct stdk_squashfs_metadata_entry *entry;
++	long long block = *blk;
++	unsigned int offset = *off;
++
++	while (1) {
++		entry = stdk_squashfs_reader_metadata(cache, block);
++		if (entry == NULL || offset >= entry->length)
++			return FALSE;
++
++		if((entry->length - offset) < length) {
++			int copy = entry->length - offset;
++
++			memcpy(buffer, (char *) entry->buffer + offset,
++			       copy);
++			buffer = (char *) buffer + copy;
++			length -= copy;
++			block = entry->next_index;
++			offset = 0;
++		} else if((entry->length - offset) == length) {
++			memcpy(buffer, (char *) entry->buffer + offset,
++			       length);
++			*blk = entry->next_index;
++			*off = 0;
++			break;
++		} else {
++			memcpy(buffer, (char *) entry->buffer + offset,
++			       length);
++			*blk = block;
++			*off = offset + length;
++			break;
++		}
++	}
++
++	return res;
++}
++
++
++int read_inode_data(void *buffer, long long *blk, unsigned int *off,
++		    int length)
++{
++	return read_metadata(
++		&stdk_squashfs_reader_active()->inode_cache, buffer, blk, off,
++		length);
++}
++
++
++int read_directory_data(void *buffer, long long *blk, unsigned int *off,
++			int length)
++{
++	return read_metadata(
++		&stdk_squashfs_reader_active()->directory_cache, buffer, blk,
++		off, length);
++}
++#else
++
+ long long read_bytes(int fd, void *buff, long long bytes)
+ {
+ 	long long res, count;
+@@ -851,6 +1073,9 @@ int read_directory_data(void *buffer, long long *blk, unsigned int *off, int len
+ }
+ 
+ 
++#endif
++
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static int set_attributes(char *pathname, int mode, uid_t uid, gid_t guid, time_t time,
+ 	unsigned int xattr, unsigned int set_mode)
+ {
+@@ -4628,3 +4853,4 @@ int main(int argc, char *argv[])
+ 
+ 	return exit_code;
+ }
++#endif

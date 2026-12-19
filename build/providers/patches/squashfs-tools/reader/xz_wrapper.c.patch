@@ -1,0 +1,28 @@
+--- c/squashfs-tools/xz_wrapper.c
++++ i/squashfs-tools/xz_wrapper.c
+@@ -533,6 +533,7 @@
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ static void xz_usage(FILE *stream, int cols)
+ {
+ 	autowrap_print(stream, "\t  -Xbcj filter1,filter2,...,filterN\n", cols);
+@@ -549,6 +550,7 @@
+ 		"either 2^n or as 2^n+2^(n+1).  Example dict-sizes are 75%, "
+ 		"50%, 37.5%, 25%, or 32K, 16K, 8K etc.\n", cols);
+ }
++#endif
+ 
+ 
+ static int option_args(char *option)
+@@ -570,7 +572,9 @@
+ 	.dump_options = xz_dump_options,
+ 	.extract_options = xz_extract_options,
+ 	.display_options = xz_display_options,
++#ifndef STDK_SQUASHFS_READER_LIBRARY
+ 	.usage = xz_usage,
++#endif
+ 	.option_args = option_args,
+ 	.id = XZ_COMPRESSION,
+ 	.name = "xz",
