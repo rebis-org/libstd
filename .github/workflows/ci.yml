@@ -4,6 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Verification scope; selective compares this ref with its base"
+        required: true
+        type: choice
+        default: selective
+        options:
+          - selective
+          - full
 
 permissions:
   actions: write
@@ -14,6 +31,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  classify:
+    name: Classify
+    runs-on: ubuntu-latest
+    outputs:
+      docs: ${{ steps.select.outputs.docs }}
+      full: ${{ steps.select.outputs.full }}
+      providers: ${{ steps.select.outputs.providers }}
+      runtime: ${{ steps.select.outputs.runtime }}
+      targets: ${{ steps.select.outputs.targets }}
+      suites: ${{ steps.select.outputs.suites }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/prepare
+      - id: select
+        name: Classify the change
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+          SCOPE: ${{ inputs.scope }}
+          LABEL_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+        run: bash .github/scripts/ci.sh classify
+
   ci:
     name: CI
+    needs: classify
     uses: ./.github/workflows/build.yml
+    with:
+      docs: ${{ needs.classify.outputs.docs == 'true' }}
+      full: ${{ needs.classify.outputs.full == 'true' }}
+      providers: ${{ needs.classify.outputs.providers == 'true' }}
+      runtime: ${{ needs.classify.outputs.runtime == 'true' }}
+      targets: ${{ needs.classify.outputs.targets == 'true' }}
+      suites: ${{ needs.classify.outputs.suites }}

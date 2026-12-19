@@ -1,109 +1,158 @@
 const std = @import("std");
 
 const bounds = @import("../../../common/primitive/bounds.zig");
-const checksum = @import("../../../common/primitive/checksum.zig");
 const exception_prim = @import("../../../common/primitive/exception.zig");
+const lzma2 = @import("../../leaf/lzma2/onprem.zig");
 const xz = @import("../xz/onprem.zig");
-const onprem = @import("onprem.zig");
+const xz_wire = @import("../xz/wire.zig");
 
 const Exception = exception_prim.Exception;
-// A located member of sized chunks, each stored or one xz stream.
-// Untouched chunks drop on their declared size.
-const block_size_max = onprem.block_size_max;
-const chunk_header_size = onprem.chunk_header_size;
-const dictionary_seed = onprem.dictionary_seed;
-const pbzx_header_size = onprem.pbzx_header_size;
-const xz_magic = onprem.xz_magic;
 
-// Chunk stream: member slice (whole-archive read) or window view
-// (forward read); both answer a length and a forward slice.
-fn streamLength(source: anytype) u64 {
-    const Source = @TypeOf(source);
-    return if (Source == []const u8) source.len else source.total();
-}
+pub const block_size_max: usize = 16 << 20;
+pub const block_size_write: u64 = 1 << 20;
+const dictionary_seed: u32 = 8 << 20;
+pub const dictionary_cap: u32 = dictionary_seed;
+pub const header_size: u64 = 12;
+pub const chunk_header_size: u64 = 16;
+const header_bytes: usize = @intCast(header_size);
+const chunk_header_bytes: usize = @intCast(chunk_header_size);
+const magic = "pbzx";
 
-fn streamSlice(source: anytype, at: u64, length: u64) Exception![]const u8 {
-    const Source = @TypeOf(source);
-    return if (Source == []const u8) bounds.slice(source, at, length) else source.window(at, length);
-}
+const Slice = struct {
+    bytes: []const u8,
 
-// The chunk state: what the pre-session cursor owned beside its records.
-// The counters keep their meaning: a skip decodes nothing.
-fn State(comptime Source: type) type {
+    fn total(self: Slice) u64 {
+        return self.bytes.len;
+    }
+
+    fn window(self: Slice, at: u64, length: u64) Exception![]const u8 {
+        return bounds.slice(self.bytes, at, length);
+    }
+};
+
+pub fn Member(comptime Forward: type) type {
     return struct {
-        pbzx: Source,
+        forward: *Forward,
+        start: u64,
+        length: u64,
+
+        fn total(self: @This()) u64 {
+            return self.length;
+        }
+
+        fn window(self: @This(), at: u64, length: u64) Exception![]const u8 {
+            if (at > self.length or length > self.length - at) return error.DataException;
+            const absolute = try bounds.addU64(self.start, at);
+            const position = self.forward.position();
+            if (absolute < position) return error.CallException;
+            try self.forward.skip(absolute - position);
+            return self.forward.hold(length);
+        }
+    };
+}
+
+fn Source(comptime Located: type) type {
+    return if (Located == []const u8) Slice else Located;
+}
+
+fn sourceOf(located: anytype) Source(@TypeOf(located)) {
+    if (comptime @TypeOf(located) == []const u8) return .{ .bytes = located };
+    return located;
+}
+
+fn State(comptime S: type) type {
+    return struct {
+        source: S,
+        total: u64,
         block_size: u64,
         buffer: []u8,
         workspace: []u8,
-        cursor: u64 = pbzx_header_size,
+        cursor: u64 = header_size,
         chunk_start: u64 = 0,
-        chunk_len: u64 = 0,
+        chunk_end: u64 = 0,
         payload_start: u64 = 0,
         payload_len: u64 = 0,
-        loaded: bool = false,
+        decoded: bool = false,
         byte_pos: u64 = 0,
         decoded_chunks: u64 = 0,
         decoded_bytes: u64 = 0,
 
         const Self = @This();
 
-        fn init(pbzx: Source, buffer: []u8, workspace: []u8) Exception!Self {
-            if (streamLength(pbzx) < pbzx_header_size) return error.DataException;
-            const head = try streamSlice(pbzx, 0, pbzx_header_size);
-            if (!std.mem.eql(u8, head[0..4], "pbzx")) return error.UnsupportedException;
+        fn init(source: S, buffer: []u8, workspace: []u8) Exception!Self {
+            const total = source.total();
+            if (total < header_size) return error.DataException;
+            const head = try source.window(0, header_size);
+            if (!std.mem.eql(u8, head[0..magic.len], magic)) return error.UnsupportedException;
             const block_size = std.mem.readInt(u64, head[4..12], .big);
             if (block_size == 0) return error.DataException;
-            return .{ .pbzx = pbzx, .block_size = block_size, .buffer = buffer, .workspace = workspace };
+            if (block_size > @as(u64, @intCast(block_size_max))) return error.ResourceException;
+            return .{
+                .source = source,
+                .total = total,
+                .block_size = block_size,
+                .buffer = buffer,
+                .workspace = workspace,
+            };
         }
 
         fn nextChunk(self: *align(1) Self) Exception!bool {
-            if (self.cursor == streamLength(self.pbzx)) return false;
-            const header = try streamSlice(self.pbzx, self.cursor, chunk_header_size);
+            if (self.cursor == self.total) return false;
+            if (self.cursor > self.total) return error.DataException;
+            const header = try self.source.window(self.cursor, chunk_header_size);
             const decoded_size = std.mem.readInt(u64, header[0..8], .big);
             const stored_size = std.mem.readInt(u64, header[8..16], .big);
             if (decoded_size == 0 or decoded_size > self.block_size) return error.DataException;
             if (decoded_size > self.buffer.len) return error.ResourceException;
             const payload_start = try bounds.addU64(self.cursor, chunk_header_size);
-            _ = try streamSlice(self.pbzx, payload_start, stored_size);
-            // Chunks arrive in order, so the previous end starts the next one.
-            self.chunk_start = try bounds.addU64(self.chunk_start, self.chunk_len);
-            self.chunk_len = decoded_size;
+            const payload_end = try bounds.addU64(payload_start, stored_size);
+            if (payload_end > self.total) return error.DataException;
+            self.chunk_start = self.chunk_end;
+            self.chunk_end = try bounds.addU64(self.chunk_start, decoded_size);
             self.payload_start = payload_start;
             self.payload_len = stored_size;
-            self.loaded = false;
-            self.cursor = try bounds.addU64(payload_start, stored_size);
+            self.decoded = false;
+            self.cursor = payload_end;
             return true;
         }
 
         fn decodeChunk(self: *align(1) Self) Exception!void {
-            const payload = try streamSlice(self.pbzx, self.payload_start, self.payload_len);
-            const output = self.buffer[0..@intCast(self.chunk_len)];
-            if (self.payload_len == self.chunk_len) {
+            const length: usize = @intCast(self.chunk_end - self.chunk_start);
+            const output = self.buffer[0..length];
+            const payload = try self.source.window(self.payload_start, self.payload_len);
+            if (payload.len == output.len) {
                 @memcpy(output, payload);
             } else {
-                if (payload.len < xz_magic.len or !std.mem.eql(u8, payload[0..xz_magic.len], &xz_magic)) return error.UnsupportedException;
-                const written = try xz.decodeInPlace(payload, output, self.workspace, checksum.default_provider);
+                if (payload.len < xz.header_magic.len or
+                    !std.mem.eql(u8, payload[0..xz.header_magic.len], &xz.header_magic))
+                    return error.UnsupportedException;
+                const written = xz.decodeInPlace(payload, output, self.workspace, xz.default_provider) catch |err| {
+                    if (err == error.CapacityException) {
+                        const exceeds = exceedsDictionaryCap(payload) catch return err;
+                        if (exceeds) return error.UnsupportedException;
+                    }
+                    return err;
+                };
                 if (written != output.len) return error.IntegrityException;
             }
             self.decoded_chunks = try bounds.addU64(self.decoded_chunks, 1);
-            self.decoded_bytes = try bounds.addU64(self.decoded_bytes, self.chunk_len);
-            self.loaded = true;
+            self.decoded_bytes = try bounds.addU64(self.decoded_bytes, self.chunk_end - self.chunk_start);
+            self.decoded = true;
         }
 
         fn load(self: *align(1) Self) Exception!void {
-            while (!(self.loaded and self.byte_pos < self.chunk_start + self.chunk_len)) {
+            while (!(self.decoded and self.byte_pos < self.chunk_end)) {
                 if (!try self.nextChunk()) return error.DataException;
                 try self.decodeChunk();
             }
         }
 
-        // A read fills exactly what the caller asked or the stream is short.
         fn read(self: *align(1) Self, destination: []u8) Exception!usize {
             var written: usize = 0;
             while (written < destination.len) {
                 try self.load();
                 const offset: usize = @intCast(self.byte_pos - self.chunk_start);
-                const available: usize = @as(usize, @intCast(self.chunk_len)) - offset;
+                const available: usize = @intCast(self.chunk_end - self.byte_pos);
                 const step = @min(available, destination.len - written);
                 @memcpy(destination[written..][0..step], self.buffer[offset..][0..step]);
                 self.byte_pos += step;
@@ -112,22 +161,21 @@ fn State(comptime Source: type) type {
             return written;
         }
 
-        // A skip drops whole chunks; a chunk no read touches needs no decode.
         fn drop(self: *align(1) Self, count: u64) Exception!void {
             var remaining = count;
             while (remaining > 0) {
-                if (self.loaded and self.byte_pos < self.chunk_start + self.chunk_len) {
-                    const available = self.chunk_start + self.chunk_len - self.byte_pos;
+                if (self.decoded and self.byte_pos < self.chunk_end) {
+                    const available = self.chunk_end - self.byte_pos;
                     const step = @min(available, remaining);
                     self.byte_pos += step;
                     remaining -= step;
                     continue;
                 }
                 if (!try self.nextChunk()) return error.DataException;
-                // A chunk no read touches needs no decode, only its size.
-                if (remaining >= self.chunk_len) {
-                    self.byte_pos = self.chunk_start + self.chunk_len;
-                    remaining -= self.chunk_len;
+                const length = self.chunk_end - self.chunk_start;
+                if (remaining >= length) {
+                    self.byte_pos = self.chunk_end;
+                    remaining -= length;
                     continue;
                 }
                 try self.decodeChunk();
@@ -136,20 +184,25 @@ fn State(comptime Source: type) type {
     };
 }
 
-// The instance is one byte array; the chain alignment stays one.
-// The state lives in the wrap's scratch.
+fn exceedsDictionaryCap(payload: []const u8) Exception!bool {
+    var blocks = xz_wire.Blocks.init(payload);
+    while (try blocks.next()) |block| {
+        const dictionary = lzma2.dictionarySizeFromProperties(block.header.filters.lzma2Props());
+        if (dictionary > dictionary_cap) return true;
+    }
+    return false;
+}
+
 pub fn Pbzx(comptime Located: type) type {
+    const S = Source(Located);
+    const St = State(S);
     return struct {
         const Self = @This();
 
-        pub const ChunkState = State(Located);
-
+        const ChunkState = St;
         pub const scratch_size: usize = block_size_max + xz.decodeInPlaceWorkspaceSize(dictionary_seed);
 
         const state_size: usize = @sizeOf(ChunkState);
-
-        // The xz workspace formula always leaves this much slack;
-        // the state must fit inside it.
         comptime {
             if (state_size > xz.workspace_headroom) @compileError("pbzx: the chunk state outgrew the workspace slack");
         }
@@ -160,13 +213,14 @@ pub fn Pbzx(comptime Located: type) type {
             return @ptrCast(&self.raw);
         }
 
-        // The transform owns its whole segment: the state, the chunk the
-        // cursor decodes, and the xz window, in that order.
         pub fn wrap(located: Located, scratch: []u8) Exception!*Self {
             if (scratch.len < scratch_size) return error.CapacityException;
             const self: *Self = @ptrCast(scratch.ptr);
-            const st = self.state();
-            st.* = try ChunkState.init(located, scratch[state_size..][0..block_size_max], scratch[state_size + block_size_max ..]);
+            self.state().* = try ChunkState.init(
+                sourceOf(located),
+                scratch[state_size..][0..block_size_max],
+                scratch[state_size + block_size_max ..],
+            );
             return self;
         }
 
@@ -182,7 +236,6 @@ pub fn Pbzx(comptime Located: type) type {
             return self.state().drop(count);
         }
 
-        // The observability counters prove what a walk decoded.
         pub fn decodedChunks(self: *Self) u64 {
             return self.state().decoded_chunks;
         }
@@ -191,4 +244,75 @@ pub fn Pbzx(comptime Located: type) type {
             return self.state().decoded_bytes;
         }
     };
+}
+
+pub const Writer = struct {
+    output: []u8,
+    cursor: usize,
+    block_size: usize,
+    pos: u64 = 0,
+    open: bool = false,
+    filled: usize = 0,
+
+    pub fn init(output: []u8, cursor: usize, block_size: u64) Exception!Writer {
+        if (block_size == 0 or block_size > @as(u64, block_size_max)) return error.CapacityException;
+        const block = std.math.cast(usize, block_size) orelse return error.ResourceException;
+        var writer = Writer{ .output = output, .cursor = cursor, .block_size = block };
+        const at = try writer.reserve(header_bytes);
+        @memcpy(writer.output[at..][0..4], magic);
+        std.mem.writeInt(u64, writer.output[at..][4..12], @intCast(writer.block_size), .big);
+        writer.cursor = at + header_bytes;
+        return writer;
+    }
+
+    fn reserve(self: *Writer, count: usize) Exception!usize {
+        const end = try bounds.addUsize(self.cursor, count);
+        if (end > self.output.len) return error.CapacityException;
+        return self.cursor;
+    }
+
+    fn openChunk(self: *Writer) Exception!void {
+        const at = try self.reserve(chunk_header_bytes);
+        const header = self.output[at..][0..chunk_header_bytes];
+        std.mem.writeInt(u64, header[0..8], @intCast(self.block_size), .big);
+        std.mem.writeInt(u64, header[8..16], @intCast(self.block_size), .big);
+        self.cursor = at + chunk_header_bytes;
+        self.open = true;
+        self.filled = 0;
+    }
+
+    pub fn write(self: *Writer, bytes: []const u8) Exception!void {
+        var remaining = bytes;
+        while (remaining.len > 0) {
+            if (!self.open or self.filled == self.block_size) try self.openChunk();
+            const room = self.block_size - self.filled;
+            const step = @min(room, remaining.len);
+            const at = try self.reserve(step);
+            @memcpy(self.output[at..][0..step], remaining[0..step]);
+            self.cursor = at + step;
+            self.filled += step;
+            self.pos = try bounds.addU64(self.pos, step);
+            remaining = remaining[step..];
+        }
+    }
+
+    pub fn finish(self: *Writer) Exception!void {
+        const zeros: [4096]u8 = @splat(0);
+        while (self.open and self.filled < self.block_size) {
+            const count = @min(zeros.len, self.block_size - self.filled);
+            try self.write(zeros[0..count]);
+        }
+    }
+};
+
+pub fn writtenSize(content_len: u64, block_size: u64) Exception!u64 {
+    if (block_size == 0 or block_size > @as(u64, block_size_max)) return error.CapacityException;
+    const whole = content_len / block_size;
+    const chunks = if (content_len % block_size == 0)
+        whole
+    else
+        std.math.add(u64, whole, 1) catch return error.ResourceException;
+    const payload = std.math.mul(u64, chunks, block_size) catch return error.ResourceException;
+    const headers = std.math.mul(u64, chunks, chunk_header_size) catch return error.ResourceException;
+    return bounds.addU64(header_size, try bounds.addU64(headers, payload));
 }

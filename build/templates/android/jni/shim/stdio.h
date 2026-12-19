@@ -1,3 +1,0 @@
-#ifndef STDK_JNI_STDIO_SHIM
-#define STDK_JNI_STDIO_SHIM
-#endif

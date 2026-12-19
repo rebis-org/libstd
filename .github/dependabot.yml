@@ -1,7 +1,10 @@
 version: 2
 updates:
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/prepare"
+      - "/.github/actions/host/cache"
     target-branch: "main"
     schedule:
       interval: "daily"

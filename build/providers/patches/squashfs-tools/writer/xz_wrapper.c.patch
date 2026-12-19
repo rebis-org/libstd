@@ -1,0 +1,125 @@
+diff --git i/squashfs-tools/xz_wrapper.c w/squashfs-tools/xz_wrapper.c
+index 1ec67e7..547aab9 100644
+--- i/squashfs-tools/xz_wrapper.c
++++ w/squashfs-tools/xz_wrapper.c
+@@ -30,7 +30,9 @@
+ #include "squashfs_fs.h"
+ #include "xz_wrapper.h"
+ #include "compressor.h"
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ #include "print_pager.h"
++#endif
+ #include "alloc.h"
+ 
+ /*
+@@ -408,17 +410,35 @@ failed:
+ static int xz_init(void **strm, int block_size, int datablock)
+ {
+ 	int i, j, filters = datablock ? filter_count : 1;
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++	struct filter *filter = malloc(filters * sizeof(struct filter));
++	struct xz_stream *stream;
++
++	if (filter == NULL)
++		return -1;
++	stream = malloc(sizeof(struct xz_stream));
++	if (stream == NULL) {
++		free(filter);
++		return -1;
++	}
++#else
+ 	struct filter *filter = MALLOC(filters * sizeof(struct filter));
+ 	struct xz_stream *stream;
+ 
+ 	stream = *strm = MALLOC(sizeof(struct xz_stream));
++#endif
+ 	stream->filter = filter;
+ 	stream->filters = filters;
+ 
+ 	memset(filter, 0, filters * sizeof(struct filter));
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++	stream->dictionary_size = datablock ? block_size :
++		SQUASHFS_METADATA_SIZE;
++#else
+ 	stream->dictionary_size = datablock ? dictionary_size :
+ 		SQUASHFS_METADATA_SIZE;
++#endif
+ 
+ 	filter[0].filter[0].id = LZMA_FILTER_LZMA2;
+ 	filter[0].filter[0].options = &stream->opt;
+@@ -426,7 +448,20 @@ static int xz_init(void **strm, int block_size, int datablock)
+ 
+ 	for(i = 0, j = 1; datablock && bcj[i].name; i++) {
+ 		if(bcj[i].selected) {
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++			filter[j].buffer = malloc(block_size);
++			if (filter[j].buffer == NULL) {
++				int k;
++
++				for (k = 1; k < j; k++)
++					free(filter[k].buffer);
++				free(filter);
++				free(stream);
++				return -1;
++			}
++#else
+ 			filter[j].buffer = MALLOC(block_size);
++#endif
+ 			filter[j].filter[0].id = bcj[i].id;
+ 			filter[j].filter[1].id = LZMA_FILTER_LZMA2;
+ 			filter[j].filter[1].options = &stream->opt;
+@@ -435,9 +470,27 @@ static int xz_init(void **strm, int block_size, int datablock)
+ 		}
+ 	}
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++	*strm = stream;
++#endif
+ 	return 0;
+ }
+ 
++#ifdef STDK_SQUASHFS_WRITER_LIBRARY
++void xz_teardown(void *state)
++{
++	struct xz_stream *stream = state;
++	int i;
++
++	if (stream == NULL)
++		return;
++	for (i = 1; i < stream->filters; i++)
++		free(stream->filter[i].buffer);
++	free(stream->filter);
++	free(stream);
++}
++#endif
++
+ 
+ static int xz_compress(void *strm, void *dest, void *src,  int size,
+ 	int block_size, int *error)
+@@ -533,6 +588,7 @@ static int xz_uncompress(void *dest, void *src, int size, int outsize,
+ }
+ 
+ 
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ static void xz_usage(FILE *stream, int cols)
+ {
+ 	autowrap_print(stream, "\t  -Xbcj filter1,filter2,...,filterN\n", cols);
+@@ -549,6 +605,7 @@ static void xz_usage(FILE *stream, int cols)
+ 		"either 2^n or as 2^n+2^(n+1).  Example dict-sizes are 75%, "
+ 		"50%, 37.5%, 25%, or 32K, 16K, 8K etc.\n", cols);
+ }
++#endif
+ 
+ 
+ static int option_args(char *option)
+@@ -570,7 +627,9 @@ struct compressor xz_comp_ops = {
+ 	.dump_options = xz_dump_options,
+ 	.extract_options = xz_extract_options,
+ 	.display_options = xz_display_options,
++#ifndef STDK_SQUASHFS_WRITER_LIBRARY
+ 	.usage = xz_usage,
++#endif
+ 	.option_args = option_args,
+ 	.id = XZ_COMPRESSION,
+ 	.name = "xz",

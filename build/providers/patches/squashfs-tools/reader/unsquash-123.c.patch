@@ -1,0 +1,14 @@
+diff --git c/squashfs-tools/unsquash-123.c i/squashfs-tools/unsquash-123.c
+--- c/squashfs-tools/unsquash-123.c
++++ i/squashfs-tools/unsquash-123.c
+@@ -28,6 +28,10 @@
+ #include "squashfs_compat.h"
+ #include "alloc.h"
+ 
++#ifdef STDK_SQUASHFS_READER_LIBRARY
++#undef id_table
++#endif
++
+ int read_ids(int ids, long long start, long long end, unsigned int **id_table)
+ {
+ 	/* Note on overflow limits:

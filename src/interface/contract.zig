@@ -1,7 +1,18 @@
-// Verbs name capability only. Type-safe binding to codec code lives in the drivers.
-pub const Id = struct {
-    low: u64,
-    high: u64,
+pub const Id = extern struct {
+    low: u64 align(8),
+    high: u64 align(8),
+
+    pub fn eql(self: Id, other: Id) bool {
+        return self.low == other.low and self.high == other.high;
+    }
+
+    pub fn isZero(self: Id) bool {
+        return self.low == 0 and self.high == 0;
+    }
+
+    pub fn lessThan(self: Id, other: Id) bool {
+        return self.high < other.high or (self.high == other.high and self.low < other.low);
+    }
 };
 
 pub const Class = enum { slice, streaming, grammar, volume, filter, digest };
@@ -62,8 +73,8 @@ pub const SizingMode = enum {
 };
 
 pub const CommitMode = enum {
-    tentative,
-    confirmed,
+    irreversible,
+    revertible,
 };
 
 pub const Parameter = struct {
@@ -93,13 +104,12 @@ pub const Descriptor = struct {
     capabilities: u32 = 0,
     command_mask: u32 = 0,
     sizing: SizingMode = .unavailable,
-    commit: CommitMode = .tentative,
+    commit: CommitMode = .irreversible,
     limits: Limits = .{},
-    // Volume-set support per direction, as command-mask bits. Declared only where the specification defines a split-set shape; dispatch refuses archive_volumes elsewhere.
     volumes: u32 = 0,
     benchmark: ?Benchmark = null,
 };
 
 pub fn eql(left: Id, right: Id) bool {
-    return left.low == right.low and left.high == right.high;
+    return left.eql(right);
 }

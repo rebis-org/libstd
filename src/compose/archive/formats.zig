@@ -3,42 +3,50 @@ const std = @import("std");
 const seam = @import("seam");
 
 const bounds = @import("../../common/primitive/bounds.zig");
-const crypto = @import("../../common/primitive/crypto.zig");
 const abi = @import("../../kernel/envelope.zig");
-const resource = @import("../../kernel/resource.zig");
 const vocabulary = @import("../../kernel/vocabulary.zig");
 const age_seam = @import("../../representation/grammar/age/seam.zig");
-const cpio_archive = @import("../../representation/grammar/cpio/onprem.zig");
 const cpio_seam = @import("../../representation/grammar/cpio/seam.zig");
 const pkg_archive = @import("../../representation/grammar/pkg/onprem.zig");
 const rar_archive = @import("../../representation/grammar/rar/onprem.zig");
 const rar_recovery = @import("../../representation/grammar/rar/recovery.zig");
 const rar_writer = @import("../../representation/grammar/rar/writer.zig");
 const sevenzip_archive = @import("../../representation/grammar/sevenzip/onprem.zig");
+const sevenzip_seam = @import("../../representation/grammar/sevenzip/seam.zig");
 const tar_archive = @import("../../representation/grammar/tar/onprem.zig");
 const tar_seam = @import("../../representation/grammar/tar/seam.zig");
 const wim_seam = @import("../../representation/grammar/wim/seam.zig");
 const xar_seam = @import("../../representation/grammar/xar/seam.zig");
 const xip_seam = @import("../../representation/grammar/xip/seam.zig");
 const zip_archive = @import("../../representation/grammar/zip/onprem.zig");
+const zip_seam = @import("../../representation/grammar/zip/seam.zig");
 const apfs_seam = @import("../../representation/volume/apfs/seam.zig");
 const dwarfs_seam = @import("../../representation/volume/dwarfs/seam.zig");
 const iso_seam = @import("../../representation/volume/iso/seam.zig");
 const squashfs_seam = @import("../../representation/volume/squashfs/seam.zig");
-const common = @import("../common.zig");
-const read = @import("read.zig");
+const diagnostic = @import("../diagnostic.zig");
+const execution = @import("../plan.zig");
 const request = @import("request.zig");
 const response = @import("response.zig");
 const run = @import("run.zig");
 const volumes = @import("volumes.zig");
 const window = @import("window.zig");
-const write = @import("write.zig");
 
 const Provider = seam.Provider;
 const Node = abi.Node;
 const Exception = vocabulary.Exception;
-const Info = read.Info;
+const Info = response.Info;
 const Run = run.Run;
+
+fn seamScratchSize(comptime S: type, provider: Provider) usize {
+    if (@hasDecl(S, "scratchSize")) return S.scratchSize(provider);
+    return S.scratch_size;
+}
+
+fn seamWriteScratchSize(comptime S: type, provider: Provider, entries: []const S.Entry) usize {
+    if (@hasDecl(S, "writeScratchSize")) return S.writeScratchSize(provider, entries);
+    return seamScratchSize(S, provider);
+}
 
 fn fillPlain(entry: anytype, node: *Node) Exception!void {
     entry.* = .{
@@ -51,12 +59,48 @@ fn fillOwned(entry: anytype, node: *Node) Exception!void {
     entry.* = .{
         .name = try request.bytes(node.child, "entry_name"),
         .data = try request.bytes(node.child, "entry_data"),
+        .link_name = try request.bytes(node.child, "entry_link_name"),
         .uid = if (request.find(node.child, "entry_uid")) |field| try request.narrow(u32, field.value_low) else 0,
         .modification_time = request.scalar(node.child, "entry_mtime"),
+        .typeflag = if (request.find(node.child, "entry_typeflag")) |field| try request.narrow(u8, field.value_low) else '0',
+        .mode = if (request.find(node.child, "entry_mode")) |field| try request.narrow(u32, field.value_low) else 0o644,
     };
 }
 
-// The protocol always hands a buffer; a seam that sizes alone ignores it.
+const ManifestWalk = struct {
+    call: *abi.Call,
+    groups: ?*abi.Node,
+    filled: u64 = 0,
+    short: bool = false,
+};
+
+fn manifestEntry(ptr: *anyopaque, info: xip_seam.EntryInfo) Exception!void {
+    const walk: *ManifestWalk = @ptrCast(@alignCast(ptr));
+    if (walk.short) return;
+    const group = walk.groups orelse {
+        walk.short = true;
+        return;
+    };
+    walk.groups = group.next;
+    try response.publishGroupInfo(walk.call, group, Info.from(info.record));
+    walk.filled += 1;
+}
+
+fn finishManifest(walk: *ManifestWalk, call: *abi.Call, total: u64) Exception!u64 {
+    if (walk.short) {
+        diagnostic.capacity(call, total, walk.filled);
+        return error.CapacityException;
+    }
+    return total;
+}
+
+fn requireInternalProvider(running: *Run) Exception!void {
+    return switch (running.provider()) {
+        .onprem, .offprem => {},
+        .vendor, .system => return error.UnsupportedException,
+    };
+}
+
 fn sizeFree(comptime S: type) fn (Provider, []const S.Entry, []u8) Exception!u64 {
     return struct {
         fn size(provider: Provider, entries: []const S.Entry, scratch: []u8) Exception!u64 {
@@ -66,7 +110,6 @@ fn sizeFree(comptime S: type) fn (Provider, []const S.Entry, []u8) Exception!u64
     }.size;
 }
 
-// Six formats differ from this codec only in their entry mapping.
 pub fn Seam(comptime S: type, comptime sizing: anytype) type {
     return struct {
         pub const Entry = S.Entry;
@@ -81,7 +124,7 @@ pub fn Seam(comptime S: type, comptime sizing: anytype) type {
                 return .{
                     .run = running,
                     .archive = archive,
-                    .scratch = try running.core.workspace.take(u8, S.scratch_size),
+                    .scratch = try running.core.workspace.take(u8, seamScratchSize(S, running.provider())),
                 };
             }
 
@@ -107,7 +150,7 @@ pub fn Seam(comptime S: type, comptime sizing: anytype) type {
                 return .{
                     .run = running,
                     .entries = entries,
-                    .scratch = try running.core.workspace.take(u8, S.scratch_size),
+                    .scratch = try running.core.workspace.take(u8, seamWriteScratchSize(S, running.provider(), entries)),
                 };
             }
 
@@ -117,6 +160,11 @@ pub fn Seam(comptime S: type, comptime sizing: anytype) type {
 
             pub fn encode(self: *Write, output: []u8) Exception!usize {
                 return S.encode(self.run.provider(), self.entries, output, self.scratch);
+            }
+
+            pub fn encodeSized(self: *Write, output: []u8, planned: u64) Exception!usize {
+                if (@hasDecl(S, "encodeSized")) return S.encodeSized(self.run.provider(), self.entries, output, planned, self.scratch);
+                return self.encode(output);
             }
         };
     };
@@ -137,8 +185,6 @@ fn withFill(comptime Codec: type, comptime mapping: anytype) type {
 
 pub const xar = withFill(Seam(xar_seam, xar_seam.archiveSize), fillOwned);
 
-// The xip format reads a callback source through a fixed forward window;
-// a direct span keeps its zero-copy path.
 pub const xip = struct {
     pub const Entry = xip_seam.Entry;
 
@@ -166,8 +212,6 @@ pub const xip = struct {
             _ = tail;
             const source = running.source();
             const limit = running.limits().encoded_bytes;
-            // The window trims to a smaller declared archive; a bigger one
-            // costs the full capacity.
             const declared = try window.View.declaredSize(source, limit);
             const buffer = try running.core.workspace.take(u8, @min(declared orelse xip_seam.window_capacity, xip_seam.window_capacity));
             return .{
@@ -178,8 +222,6 @@ pub const xip = struct {
             };
         }
 
-        // Each verb restarts the walk from the TOC, like the whole-archive
-        // path re-reads its stable snapshot.
         fn restart(self: *Read) Exception!void {
             const view = &(self.view orelse return);
             return view.restart();
@@ -193,8 +235,12 @@ pub const xip = struct {
 
         pub fn locate(self: *Read, ordinal: u64) Exception!Info {
             try self.restart();
-            if (self.view) |*view| return Info.from(try xip_seam.inspectOrdinalView(window.View, self.run.provider(), view, ordinal, self.scratch));
-            return Info.from(try xip_seam.inspectOrdinal(self.run.provider(), self.archive, ordinal, self.scratch));
+            if (self.view) |*view| {
+                const info = try xip_seam.inspectOrdinalView(window.View, self.run.provider(), view, ordinal, self.scratch);
+                return Info.from(info.record);
+            }
+            const info = try xip_seam.inspectOrdinal(self.run.provider(), self.archive, ordinal, self.scratch);
+            return Info.from(info.record);
         }
 
         pub fn read(self: *Read, ordinal: u64, output: []u8) Exception!usize {
@@ -203,27 +249,6 @@ pub const xip = struct {
             return xip_seam.decodeOrdinal(self.run.provider(), self.archive, ordinal, output, self.scratch);
         }
 
-        const ManifestWalk = struct {
-            call: *abi.Call,
-            groups: ?*abi.Node,
-            filled: u64 = 0,
-            short: bool = false,
-        };
-
-        fn manifestEntry(ptr: *anyopaque, info: xip_seam.EntryInfo) Exception!void {
-            const walk: *ManifestWalk = @ptrCast(@alignCast(ptr));
-            if (walk.short) return;
-            const group = walk.groups orelse {
-                walk.short = true;
-                return;
-            };
-            walk.groups = group.next;
-            try response.publishGroupInfo(walk.call, group, Info.from(info));
-            walk.filled += 1;
-        }
-
-        // One walk fills one group per entry; a short chain answers as
-        // capacity once the count is known.
         pub fn manifest(self: *Read, call: *abi.Call, reply: *abi.Node) Exception!u64 {
             try self.restart();
             var walk = ManifestWalk{ .call = call, .groups = reply.child };
@@ -232,11 +257,7 @@ pub const xip = struct {
                 try xip_seam.inspectAllView(window.View, self.run.provider(), view, self.scratch, sink)
             else
                 try xip_seam.inspectAll(self.run.provider(), self.archive, self.scratch, sink);
-            if (walk.short) {
-                common.writeCapacityDiagnostic(call, total, walk.filled);
-                return error.CapacityException;
-            }
-            return total;
+            return finishManifest(&walk, call, total);
         }
     };
 
@@ -245,10 +266,9 @@ pub const xip = struct {
 
 pub const squashfs = withFill(Seam(squashfs_seam, squashfs_seam.archiveSize), fillPlain);
 pub const apfs = withFill(Seam(apfs_seam, apfs_seam.archiveSize), fillPlain);
-pub const dwarfs = withFill(Seam(dwarfs_seam, sizeFree(dwarfs_seam)), fillPlain);
+pub const dwarfs = withFill(Seam(dwarfs_seam, dwarfs_seam.archiveSize), fillPlain);
 pub const iso = withFill(Seam(iso_seam, sizeFree(iso_seam)), fillPlain);
 
-// The cpio format walks the archive in place, so it claims no buffer.
 pub const cpio = struct {
     pub const Entry = cpio_seam.Entry;
 
@@ -297,7 +317,6 @@ pub const cpio = struct {
     };
 };
 
-// Writes emit gzip; reads sniff, so every package reads back.
 const pkg_compression: pkg_archive.Compression = .gzip;
 
 pub const pkg = struct {
@@ -315,6 +334,7 @@ pub const pkg = struct {
 
         pub fn init(running: *Run, archive: []const u8, tail: []const []const u8) Exception!Read {
             _ = tail;
+            try requireInternalProvider(running);
             return .{ .run = running, .archive = archive, .scratch = try running.core.workspace.take(u8, pkg_archive.scratch_size) };
         }
 
@@ -323,64 +343,39 @@ pub const pkg = struct {
         }
 
         pub fn locate(self: *Read, ordinal: u64) Exception!Info {
-            return Info.from(try pkg_archive.inspectOrdinal(self.archive, ordinal, self.scratch));
+            const info = try pkg_archive.inspectOrdinal(self.archive, ordinal, self.scratch);
+            return Info.from(info.record);
         }
 
         pub fn read(self: *Read, ordinal: u64, output: []u8) Exception!usize {
             return pkg_archive.decodeOrdinal(self.archive, ordinal, output, self.scratch);
         }
 
-        const ManifestWalk = struct {
-            call: *abi.Call,
-            groups: ?*abi.Node,
-            filled: u64 = 0,
-            short: bool = false,
-        };
-
-        fn manifestEntry(ptr: *anyopaque, info: pkg_archive.EntryInfo) Exception!void {
-            const walk: *ManifestWalk = @ptrCast(@alignCast(ptr));
-            if (walk.short) return;
-            const group = walk.groups orelse {
-                walk.short = true;
-                return;
-            };
-            walk.groups = group.next;
-            try response.publishGroupInfo(walk.call, group, Info.from(info));
-            walk.filled += 1;
-        }
-
         pub fn manifest(self: *Read, call: *abi.Call, reply: *abi.Node) Exception!u64 {
             var walk = ManifestWalk{ .call = call, .groups = reply.child };
             const sink = pkg_archive.ManifestSink{ .ctx = @ptrCast(&walk), .fill = manifestEntry };
             const total = try pkg_archive.inspectAll(self.archive, self.scratch, sink);
-            if (walk.short) {
-                common.writeCapacityDiagnostic(call, total, walk.filled);
-                return error.CapacityException;
-            }
-            return total;
+            return finishManifest(&walk, call, total);
         }
     };
 
     pub const Write = struct {
-        run: *Run,
-        entries: []const Entry,
-        scratch: []u8,
+        writer: pkg_archive.Writer,
 
         pub fn init(running: *Run, entries: []const Entry) Exception!Write {
-            const content = std.math.cast(usize, try cpio_archive.archiveSize(entries)) orelse return error.ResourceException;
+            try requireInternalProvider(running);
+            const scratch = try running.core.workspace.take(u8, try pkg_archive.writeScratchSize(entries, pkg_compression));
             return .{
-                .run = running,
-                .entries = entries,
-                .scratch = try running.core.workspace.take(u8, pkg_archive.writeScratchSize(content, pkg_compression)),
+                .writer = try pkg_archive.Writer.init(entries, scratch, pkg_compression),
             };
         }
 
         pub fn size(self: *Write) Exception!u64 {
-            return pkg_archive.archiveSize(self.entries, self.scratch, pkg_compression);
+            return self.writer.size();
         }
 
         pub fn encode(self: *Write, output: []u8) Exception!usize {
-            return pkg_archive.encode(self.entries, output, self.scratch, pkg_compression);
+            return self.writer.encode(output);
         }
     };
 };
@@ -388,7 +383,6 @@ pub const pkg = struct {
 pub const age = struct {
     pub const Entry = age_seam.Entry;
 
-    // Presence opts this format into the crypto family.
     pub const credential_component = "age";
 
     pub fn fill(entry: *Entry, node: *Node, running: *Run) Exception!void {
@@ -396,32 +390,17 @@ pub const age = struct {
         return fillPlain(entry, node);
     }
 
-    // The store holds one entry; the parameters name its recipient.
     fn parseOptions(credentials: ?request.Credentials, nodes: ?*Node) Exception!age_seam.Options {
         var selected = age_seam.Options{ .password = request.Credentials.passwordOrEmpty(credentials) };
         if (try request.componentBytes(nodes, "age", "identity")) |bytes| selected.identity = bytes;
         if (try request.componentBytes(nodes, "age", "recipient")) |bytes| selected.recipient = bytes;
         if (request.componentField(nodes, "age", "work_factor")) |field| {
             const value = try request.narrow(u8, field.value_low);
-            // The scratch carve shifts by the factor before the seam can refuse;
-            // a value past the scrypt ceiling answers unsupported here.
             if (value > age_seam.scrypt_work_factor_max) return error.UnsupportedException;
             selected.work_factor = value;
         }
         if (request.componentField(nodes, "age", "armor")) |field| selected.armor = field.value_low != 0;
         return selected;
-    }
-
-    // The scrypt peak is 1024 * N bytes in the split buffer's back half;
-    // dearmor and armored encode stage whole archives in the front half.
-    fn scratchTake(workspace: *resource.Workspace, selected: age_seam.Options, staging: usize) Exception![]u8 {
-        const peak = if (selected.password.len != 0)
-            @as(usize, 4096) + (@as(usize, 1024) << @intCast(selected.work_factor))
-        else
-            0;
-        const base = @max(@max(age_seam.scratch_size, peak), staging);
-        const total = std.math.mul(usize, base, 2) catch return error.ResourceException;
-        return workspace.take(u8, total);
     }
 
     pub const Read = struct {
@@ -433,22 +412,14 @@ pub const age = struct {
         pub fn init(running: *Run, archive: []const u8, tail: []const []const u8) Exception!Read {
             _ = tail;
             const selected = try parseOptions(running.credentials, running.requestNode());
-            // Armored input stages the cleaned and decoded archive in the
-            // front half during dearmor; the carve doubles the ask so the
-            // front half alone covers it.
-            const staging: usize = if (age_seam.isArmored(archive))
-                std.math.mul(usize, 2, archive.len) catch return error.ResourceException
-            else
-                0;
             return .{
                 .run = running,
                 .archive = archive,
                 .options = selected,
-                .scratch = try scratchTake(running.core.workspace, selected, staging),
+                .scratch = try running.core.workspace.take(u8, try age_seam.readScratchSize(selected, archive)),
             };
         }
 
-        // The walk validates the frame; the store holds exactly one entry.
         pub fn count(self: *Read) Exception!u64 {
             _ = age_seam.inspectCount(self.run.provider(), self.archive, self.scratch) catch |err| switch (err) {
                 error.UnsupportedException => return error.UnsupportedException,
@@ -492,23 +463,16 @@ pub const age = struct {
 
         pub fn init(running: *Run, entries: []const Entry) Exception!Write {
             const selected = try parseOptions(running.credentials, running.requestNode());
-            // Armored encode stages the binary archive in the front half
-            // before wrapping it.
-            var staging: usize = 0;
-            if (selected.armor and entries.len != 0) {
-                const head = std.math.add(usize, entries[0].data.len, 4096) catch return error.ResourceException;
-                staging = std.math.mul(usize, 2, head) catch return error.ResourceException;
-            }
             return .{
                 .run = running,
                 .entries = entries,
                 .options = selected,
-                .scratch = try scratchTake(running.core.workspace, selected, staging),
+                .scratch = try running.core.workspace.take(u8, try age_seam.writeScratchSize(selected)),
             };
         }
 
         pub fn size(self: *Write) Exception!u64 {
-            return age_seam.archiveSize(self.run.provider(), self.entries, self.options, self.scratch);
+            return age_seam.archiveSize(self.run.provider(), self.entries, self.options);
         }
 
         pub fn encode(self: *Write, output: []u8) Exception!usize {
@@ -517,7 +481,6 @@ pub const age = struct {
     };
 };
 
-// The wim format keeps both shapes: a set joins into the equivalent archive.
 pub const wim = struct {
     pub const Entry = wim_seam.Entry;
 
@@ -534,16 +497,11 @@ pub const wim = struct {
 
         pub fn init(running: *Run, archive: []const u8, tail: []const []const u8) Exception!Read {
             const parts: []const []const u8 = if (tail.len == 0) &.{} else try volumes.list(archive, tail, running.core.workspace);
-            // The sizing walk sees the same parts the parse walk will, so
-            // a solid run may name the part that holds its chunk header.
             var one = [_][]const u8{archive};
             return .{
                 .run = running,
                 .archive = archive,
                 .parts = parts,
-                // The parse carve scales with the blob count, the metadata
-                // image, and the largest solid chunk; the tracked take
-                // reports the need.
                 .scratch = try running.core.workspace.take(u8, try wim_seam.parseScratchLen(if (parts.len == 0) one[0..] else parts)),
             };
         }
@@ -579,8 +537,6 @@ pub const wim = struct {
             return .{
                 .run = running,
                 .entries = entries,
-                // The tree and metadata image scale with the entry set;
-                // the tracked take reports the shortfall.
                 .scratch = try running.core.workspace.take(u8, try wim_seam.writeScratchLen(entries)),
             };
         }
@@ -593,18 +549,16 @@ pub const wim = struct {
             return wim_seam.encode(self.run.provider(), self.entries, output, self.scratch);
         }
 
-        // A split plans over an encoded image, so the write stages one first.
-        pub fn volumePlan(self: *Write, volume_size: u64) Exception!write.Extent {
+        pub fn volumePlan(self: *Write, volume_size: u64) Exception!run.Extent {
             const required = std.math.cast(usize, try self.size()) orelse return error.ResourceException;
             self.encoded = try self.run.core.workspace.take(u8, required);
             if (try self.encode(self.encoded) != required) return error.InternalException;
-            // The span table scales with the blob count, past the fixed read scratch.
             self.split_scratch = try self.run.core.workspace.take(u8, try wim_seam.splitScratchLen(self.encoded));
             const plan = try wim_seam.splitPlan(self.run.provider(), self.encoded, volume_size, self.split_scratch);
             return .{ .total = plan.total, .count = plan.count };
         }
 
-        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: write.Extent) Exception![]const []const u8 {
+        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: run.Extent) Exception![]const []const u8 {
             const lengths = try self.run.core.workspace.take(u64, extent.count);
             const emitted = try wim_seam.splitEmit(self.run.provider(), self.encoded, volume_size, output, lengths, self.split_scratch);
             if (emitted.total != extent.total or emitted.count != extent.count) return error.InternalException;
@@ -651,18 +605,28 @@ pub const tar = struct {
 
         pub fn locate(self: *Read, ordinal: u64) Exception!Info {
             if (self.parts.len != 0) {
-                return Info.from(try tar_seam.volumeInspectOrdinal(self.run.provider(), self.parts, ordinal));
+                const raw = try tar_seam.volumeInspectOrdinal(self.run.provider(), self.parts, ordinal);
+                return self.nameInfo(Info.from(raw), raw.prefix, raw.name);
             }
             const raw = try tar_seam.inspectOrdinal(self.run.provider(), self.archive, ordinal);
             var info = Info.from(raw);
-            // A stored entry's bytes are contiguous in the archive already.
-            if (raw.sparse == null) info.ready = .{ .offset = raw.data_offset, .len = raw.size };
-            return info;
+            if (raw.sparse == null and tar_seam.mayPublishSpan(self.run.provider())) info.ready = .{ .offset = raw.data_offset, .len = raw.size };
+            return self.nameInfo(info, raw.prefix, raw.name);
+        }
+
+        fn nameInfo(self: *Read, info: Info, prefix: []const u8, name: []const u8) Exception!Info {
+            if (prefix.len == 0) return info;
+            const joined = try self.run.core.workspace.take(u8, prefix.len + 1 + name.len);
+            @memcpy(joined[0..prefix.len], prefix);
+            joined[prefix.len] = '/';
+            @memcpy(joined[prefix.len + 1 ..], name);
+            var named = info;
+            named.name = joined;
+            return named;
         }
 
         pub fn read(self: *Read, ordinal: u64, output: []u8) Exception!usize {
             if (self.parts.len == 0) return tar_seam.decodeOrdinal(self.run.provider(), self.archive, ordinal, output);
-            // A member holds at most one segment per volume.
             const segments = try self.run.core.workspace.take(tar_archive.VolumeSegment, self.parts.len);
             return tar_seam.volumeDecodeOrdinal(self.run.provider(), self.parts, ordinal, output, segments);
         }
@@ -671,13 +635,11 @@ pub const tar = struct {
     pub const Write = struct {
         run: *Run,
         entries: []const Entry,
-        scratch: []u8,
 
         pub fn init(running: *Run, entries: []const Entry) Exception!Write {
             return .{
                 .run = running,
                 .entries = entries,
-                .scratch = try running.core.workspace.take(u8, tar_archive.scratch_size),
             };
         }
 
@@ -686,43 +648,37 @@ pub const tar = struct {
         }
 
         pub fn encode(self: *Write, output: []u8) Exception!usize {
-            return tar_seam.encode(self.run.provider(), self.entries, output, self.scratch);
+            return tar_seam.encode(self.run.provider(), self.entries, output);
         }
 
-        pub fn volumePlan(self: *Write, volume_size: u64) Exception!write.Extent {
+        pub fn volumePlan(self: *Write, volume_size: u64) Exception!run.Extent {
             const plan = try tar_seam.volumeSizeGnu(self.run.provider(), self.entries, volume_size);
             return .{ .total = plan.total, .count = plan.count };
         }
 
-        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: write.Extent) Exception![]const []const u8 {
+        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: run.Extent) Exception![]const []const u8 {
             const lengths = try self.run.core.workspace.take(u64, extent.count);
-            const emitted = try tar_seam.volumeEncodeGnu(self.run.provider(), self.entries, output, lengths, volume_size, self.scratch);
-            // The encoder must confirm the plan before the lengths slice.
+            const emitted = try tar_seam.volumeEncodeGnu(self.run.provider(), self.entries, output, lengths, volume_size);
             if (emitted.total != extent.total or emitted.count != extent.count) return error.InternalException;
             return volumes.byLength(output, lengths[0..emitted.count], self.run.core.workspace);
         }
     };
 };
 
-// Disk offsets are relative, so a spanned set needs join and disk starts.
 pub const zip = struct {
     pub const Entry = zip_archive.Entry;
 
-    // Presence opts this format into the crypto family.
     pub const credential_component = "zip";
 
     pub fn fill(entry: *Entry, node: *Node, running: *Run) Exception!void {
         const name = try request.bytes(node.child, "entry_name");
         const directory = zip_archive.isDirectoryName(name);
-        // The mode word carries permission bits alone; the file type and
-        // the MS-DOS marker derive from the entry's shape.
         const permissions: u32 = if (request.find(node.child, "entry_mode")) |field|
             try request.narrow(u32, field.value_low)
         else if (directory)
             0o755
         else
             0o644;
-        // A directory has no payload to compress, so it stores.
         const method: u16 = if (directory)
             0
         else if (request.find(node.child, "entry_method")) |field|
@@ -738,10 +694,7 @@ pub const zip = struct {
             .dos_date = stamp.date,
             .external_attributes = zip_archive.externalAttributes(permissions, directory),
         };
-        // A nonzero value streams: zeroed local sizes and a trailing descriptor.
-        // A directory has no payload to stream, so its sizes stay stated.
         if (request.componentScalar(node.child, "zip", "data_descriptor") != 0 and !directory) entry.flags |= 0x0008;
-        // A directory has no payload to hide, so it stays in the clear.
         if (directory) return;
         const credentials = running.credentials orelse return;
         entry.encrypted = true;
@@ -778,26 +731,30 @@ pub const zip = struct {
 
         pub fn count(self: *Read) Exception!u64 {
             const total = if (self.parts.len == 0)
-                try zip_archive.zipInspectCountEx(self.archive, self.run.limits())
+                try zip_seam.inspectCount(self.run.provider(), self.archive, self.run.limits())
             else
-                try zip_archive.zipInspectCountSpanned(self.parts, self.join, self.disk_starts, self.run.limits());
+                try zip_seam.spannedInspectCount(self.run.provider(), self.parts, self.join, self.disk_starts, self.run.limits());
             return total;
         }
 
         pub fn locate(self: *Read, ordinal: u64) Exception!Info {
             const index = std.math.cast(usize, ordinal) orelse return error.CallException;
             self.entry = if (self.parts.len == 0)
-                try zip_archive.zipInspectOrdinalEx(self.archive, index, self.run.limits())
+                try zip_seam.inspectOrdinal(self.run.provider(), self.archive, index, self.run.core.workspace, self.run.limits())
             else
-                try zip_archive.zipInspectOrdinalSpanned(self.parts, index, self.join, self.disk_starts, self.run.limits());
+                try zip_seam.spannedInspectOrdinal(self.run.provider(), self.parts, index, self.join, self.disk_starts, self.run.limits());
             return Info.from(self.entry);
         }
 
         pub fn read(self: *Read, ordinal: u64, output: []u8) Exception!usize {
             const index = std.math.cast(usize, ordinal) orelse return error.CallException;
-            // The target is open: staging and history first, the remainder last.
-            const staging: []u8 = if (self.entry.encrypted) try self.run.core.workspace.take(u8, self.entry.compressed_size) else &.{};
-            const history = try self.run.core.workspace.take(u8, if (self.entry.actual_method == 9) zip_archive.deflate64_decode_history_size else zip_archive.deflate_history_size);
+            if (zip_seam.isExternal(self.run.provider())) {
+                if (self.parts.len != 0) return error.UnsupportedException;
+                return zip_seam.decodeOrdinal(self.run.provider(), self.archive, index, output, .{ .failure_cause = &self.run.cause });
+            }
+            const buffers = zip_archive.decodeBuffers(self.entry);
+            const staging = try self.run.core.workspace.take(u8, buffers.staging);
+            const history = try self.run.core.workspace.take(u8, buffers.history);
             const options: zip_archive.ZipDecodeOptions = .{
                 .password = request.Credentials.optionalPassword(self.run.credentials),
                 .kdf_rounds_limit = request.Credentials.kdfLimit(self.run.credentials),
@@ -809,9 +766,9 @@ pub const zip = struct {
                 .provider = self.run.provider(),
             };
             return if (self.parts.len == 0)
-                zip_archive.zipDecodeOrdinal(self.archive, index, output, options)
+                zip_seam.decodeOrdinal(self.run.provider(), self.archive, index, output, options)
             else
-                zip_archive.zipDecodeOrdinalSpanned(self.parts, index, output, self.join, self.disk_starts, options);
+                zip_seam.spannedDecodeOrdinal(self.run.provider(), self.parts, index, output, self.join, self.disk_starts, options);
         }
     };
 
@@ -820,55 +777,46 @@ pub const zip = struct {
         entries: []const Entry,
         comment: []const u8,
         history: []u8,
-        measurement: []u8,
         scratch: []u8,
-        staging: []u8,
 
         pub fn init(running: *Run, entries: []const Entry) Exception!Write {
             const comment = try request.bytes(running.requestNode(), "comment");
-            var needs_deflate64 = false;
-            var scratch_required: usize = 0;
-            for (entries) |entry| {
-                if (entry.method == 9) needs_deflate64 = true;
-                scratch_required = @max(scratch_required, zip_archive.encodeScratchSize(entry));
+            if (zip_seam.isExternal(running.provider())) {
+                return .{
+                    .run = running,
+                    .entries = entries,
+                    .comment = comment,
+                    .history = &.{},
+                    .scratch = &.{},
+                };
             }
-            const history = try running.core.workspace.take(u8, if (needs_deflate64) zip_archive.deflate64_history_size else zip_archive.deflate_history_size);
-            const measurement = try running.core.workspace.take(u8, zip_archive.deflate_measurement_buffer_size);
-            const scratch = try running.core.workspace.take(u8, scratch_required);
-            var widest: usize = 0;
-            for (entries) |entry| {
-                if (!entry.encrypted) continue;
-                widest = @max(widest, try zip_archive.compressedSize(entry, history, measurement, scratch));
-            }
-            const staging: []u8 = if (widest != 0) try running.core.workspace.take(u8, @max(widest, zip_archive.deflate_measurement_buffer_size)) else &.{};
+            const history = try running.core.workspace.take(u8, zip_archive.writeHistorySize(entries));
+            const scratch = try running.core.workspace.take(u8, try zip_archive.writeScratchSize(entries));
             return .{
                 .run = running,
                 .entries = entries,
                 .comment = comment,
                 .history = history,
-                .measurement = measurement,
                 .scratch = scratch,
-                .staging = staging,
             };
         }
 
         pub fn size(self: *Write) Exception!u64 {
-            return try zip_archive.requiredSize(self.entries, self.comment, self.history, self.measurement, self.scratch, &self.run.cause);
+            return try zip_seam.requiredSize(self.run.provider(), self.entries, self.comment, self.history, self.scratch, &self.run.cause);
         }
 
         pub fn encode(self: *Write, output: []u8) Exception!usize {
-            return zip_archive.encode(self.entries, self.comment, output, self.run.provider(), self.history, self.measurement, self.staging, self.scratch, &self.run.cause);
+            return zip_seam.encode(self.run.provider(), self.entries, self.comment, output, self.history, self.scratch, &self.run.cause);
         }
 
-        pub fn volumePlan(self: *Write, volume_size: u64) Exception!write.Extent {
-            const required = std.math.cast(usize, try self.size()) orelse return error.ResourceException;
-            const total = try bounds.addUsize(required, 4);
-            const plan = try zip_archive.spannedVolumeExtents(total, volume_size);
+        pub fn volumePlan(self: *Write, volume_size: u64) Exception!run.Extent {
+            const total = try zip_seam.spannedRequiredSize(self.run.provider(), self.entries, self.comment, self.history, self.scratch, &self.run.cause);
+            const plan = try zip_seam.spannedVolumeExtents(self.run.provider(), total, volume_size);
             return .{ .total = total, .count = std.math.cast(usize, plan.volumes) orelse return error.ResourceException };
         }
 
-        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: write.Extent) Exception![]const []const u8 {
-            const result = try zip_archive.encodeSpanned(self.entries, self.comment, output, volume_size, self.run.provider(), self.history, self.measurement, self.staging, self.scratch, &self.run.cause);
+        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: run.Extent) Exception![]const []const u8 {
+            const result = try zip_seam.encodeSpanned(self.run.provider(), self.entries, self.comment, output, volume_size, self.history, self.scratch, &self.run.cause);
             if (result.total_len != extent.total) return error.InternalException;
             return volumes.byChunk(output[0..result.total_len], volume_size, self.run.core.workspace);
         }
@@ -878,32 +826,29 @@ pub const zip = struct {
 pub const sevenzip = struct {
     pub const Entry = sevenzip_archive.Entry;
 
-    // Presence opts this format into the crypto family.
     pub const credential_component = "sevenzip";
 
-    // A streaming source may declare no size; replay measures the bytes.
-    pub const materialization: common.SourceSizing = .replay;
+    pub const materialization: execution.SourceSizing = .replay;
 
     pub fn fill(entry: *Entry, node: *Node, running: *Run) Exception!void {
         entry.* = .{
             .name = try request.bytes(node.child, "entry_name"),
             .data = try request.bytes(node.child, "entry_data"),
-            .method = if (request.find(node.child, "entry_method")) |field| try method(field.value_low) else .copy,
+            .coder = if (request.find(node.child, "entry_method")) |field| try method(field.value_low) else .copy,
+            .seal = if (running.credentials) |credentials| .{
+                .password = credentials.password,
+                .kdf_rounds_limit = credentials.kdf_rounds_limit,
+                .password_lifetime = credentials.password_lifetime,
+            } else null,
         };
         if (request.find(node.child, "entry_filter")) |field| {
-            // Filters are rare, so each claims its own slot as it arrives.
-            const slot = try running.core.workspace.take(sevenzip_archive.CoderMethod, 1);
+            const slot = try running.core.workspace.take(sevenzip_archive.Coder, 1);
             slot[0] = try method(field.value_low);
             entry.filters = slot;
         }
-        const credentials = running.credentials orelse return;
-        entry.encrypted = true;
-        entry.password = credentials.password;
-        entry.kdf_rounds_limit = credentials.kdf_rounds_limit;
-        entry.password_lifetime = credentials.password_lifetime;
     }
 
-    fn method(selector: u64) Exception!sevenzip_archive.CoderMethod {
+    fn method(selector: u64) Exception!sevenzip_archive.Coder {
         return switch (selector) {
             0 => .copy,
             1 => .deflate,
@@ -929,18 +874,17 @@ pub const sevenzip = struct {
         archive: []const u8,
 
         pub fn init(running: *Run, archive: []const u8, tail: []const []const u8) Exception!Read {
-            // A joined set inspects exactly as a single archive does.
             const joined = if (tail.len == 0)
                 archive
             else
-                try sevenzip_archive.sevenZipJoinVolumes(try volumes.list(archive, tail, running.core.workspace), running.core.workspace, running.limits());
+                try sevenzip_seam.joinVolumes(running.provider(), try volumes.list(archive, tail, running.core.workspace), running.core.workspace, running.limits());
             return .{
                 .run = running,
                 .archive = joined,
             };
         }
 
-        fn loadOptions(self: *Read) sevenzip_archive.SevenZipLoadOptions {
+        fn loadOptions(self: *Read) sevenzip_archive.Options {
             return .{
                 .password = request.Credentials.optionalPassword(self.run.credentials),
                 .kdf_rounds_limit = request.Credentials.kdfLimit(self.run.credentials),
@@ -952,22 +896,16 @@ pub const sevenzip = struct {
 
         pub fn count(self: *Read) Exception!u64 {
             const options = self.loadOptions();
-            return sevenzip_archive.sevenZipInspectCountEx(self.archive, self.run.core.workspace, self.run.limits(), &options);
+            return sevenzip_seam.inspectCount(self.run.provider(), self.archive, self.run.core.workspace, self.run.limits(), &options);
         }
 
         pub fn locate(self: *Read, ordinal: u64) Exception!Info {
             const options = self.loadOptions();
-            return Info.from(try sevenzip_archive.sevenZipInspectOrdinalEx(self.archive, self.run.core.workspace, self.run.limits(), ordinal, &options));
+            return Info.from(try sevenzip_seam.inspectOrdinal(self.run.provider(), self.archive, self.run.core.workspace, self.run.limits(), ordinal, &options));
         }
 
         pub fn read(self: *Read, ordinal: u64, output: []u8) Exception!usize {
-            return sevenzip_archive.sevenZipDecodeOrdinal(self.archive, self.run.core.workspace, self.run.limits(), ordinal, output, .{
-                .password = request.Credentials.optionalPassword(self.run.credentials),
-                .kdf_rounds_limit = request.Credentials.kdfLimit(self.run.credentials),
-                .password_lifetime = request.Credentials.lifetime(self.run.credentials),
-                .failure_cause = &self.run.cause,
-                .provider = self.run.provider(),
-            });
+            return sevenzip_seam.decodeOrdinal(self.run.provider(), self.archive, self.run.core.workspace, self.run.limits(), ordinal, output, self.loadOptions());
         }
     };
 
@@ -975,15 +913,18 @@ pub const sevenzip = struct {
         run: *Run,
         entries: []const Entry,
         packed_entries: []const sevenzip_archive.PackedEntry,
-        header: sevenzip_archive.SevenZipHeaderOptions,
+        header: sevenzip_archive.HeaderOptions,
 
         pub fn init(running: *Run, entries: []const Entry) Exception!Write {
             const header_encode = try request.headerEncode("sevenzip", running.requestNode());
+            const packed_entries: []const sevenzip_archive.PackedEntry = if (sevenzip_seam.isExternal(running.provider()))
+                &.{}
+            else
+                try sevenzip_archive.pack(entries, running.provider(), running.core.workspace, running.limits(), &running.cause);
             return .{
                 .run = running,
                 .entries = entries,
-                .packed_entries = try sevenzip_archive.sevenZipPack(entries, running.provider(), running.core.workspace, running.limits(), &running.cause),
-                // -mhe stores the header without compression, like the reference writer.
+                .packed_entries = packed_entries,
                 .header = .{
                     .compress = header_encode == 1,
                     .encrypt = header_encode == 2,
@@ -996,39 +937,49 @@ pub const sevenzip = struct {
         }
 
         pub fn size(self: *Write) Exception!u64 {
-            return try sevenzip_archive.sevenZipPackedSize(self.entries, self.packed_entries, self.run.core.workspace, self.run.provider(), self.run.limits(), self.header);
+            return try sevenzip_seam.packedSize(self.run.provider(), self.entries, self.packed_entries, self.run.core.workspace, self.run.limits(), self.header);
         }
 
         pub fn encode(self: *Write, output: []u8) Exception!usize {
-            return sevenzip_archive.sevenZipWritePacked(self.entries, self.packed_entries, output, self.run.core.workspace, self.run.provider(), self.run.limits(), self.header);
+            return sevenzip_seam.writePacked(self.run.provider(), self.entries, self.packed_entries, output, self.run.core.workspace, self.run.limits(), self.header);
         }
 
-        pub fn volumePlan(self: *Write, volume_size: u64) Exception!write.Extent {
+        pub fn volumePlan(self: *Write, volume_size: u64) Exception!run.Extent {
             const required = std.math.cast(usize, try self.size()) orelse return error.ResourceException;
-            const layout = try sevenzip_archive.sevenZipVolumeExtents(required, volume_size);
+            const layout = try sevenzip_seam.volumeExtents(self.run.provider(), required, volume_size);
             return .{ .total = layout.total_len, .count = std.math.cast(usize, layout.volumes) orelse return error.ResourceException };
         }
 
-        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: write.Extent) Exception![]const []const u8 {
-            const layout = try sevenzip_archive.sevenZipWritePackedVolumes(self.entries, self.packed_entries, output, volume_size, self.run.core.workspace, self.run.provider(), self.run.limits(), self.header);
+        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: run.Extent) Exception![]const []const u8 {
+            const layout = try sevenzip_seam.writeVolumes(self.run.provider(), self.entries, self.packed_entries, output, volume_size, self.run.core.workspace, self.run.limits(), self.header);
             if (layout.total_len != extent.total or layout.volumes != extent.count) return error.InternalException;
             return volumes.byChunk(output[0..layout.total_len], volume_size, self.run.core.workspace);
         }
     };
 };
 
-// Largest decrypted-header staging either RAR family needs.
-// RAR5 caps a header at 2 MiB; RAR4 headers are u16-sized and aligned.
 const rar_header_scratch_size = 2 * 1024 * 1024 + 16;
 
-// On x86 a u64 aligns to 4, and these buffers are re-read as u64 words.
 const StateOctet = extern struct { bytes: [8]u8 align(8) };
 
 pub const rar = struct {
     pub const Entry = rar_writer.RarEntry;
 
-    // Presence opts this format into the crypto family.
     pub const credential_component = "rar";
+
+    fn validateAlgorithm(running: *Run) Exception!void {
+        const credentials = running.credentials orelse return;
+        if (credentials.algorithm != request.Credentials.default_algorithm) {
+            running.cause = .unsupported_algorithm;
+            return error.UnsupportedException;
+        }
+    }
+
+    fn validateHeaderEncode(running: *Run) Exception!u64 {
+        const header_encode = try request.headerEncode("rar", running.requestNode());
+        if (header_encode == 1) return error.UnsupportedException;
+        return header_encode;
+    }
 
     pub fn fill(entry: *Entry, node: *Node, running: *Run) Exception!void {
         _ = running;
@@ -1050,7 +1001,8 @@ pub const rar = struct {
         entry: rar_archive.RarInfo = undefined,
 
         pub fn init(running: *Run, archive: []const u8, tail: []const []const u8) Exception!Read {
-            // -hp archives need decrypted-header staging, capped by the largest part.
+            try validateAlgorithm(running);
+            _ = try validateHeaderEncode(running);
             const header_scratch = if (running.credentials != null)
                 try running.core.workspace.take(u8, @min(rar_header_scratch_size, volumes.largest(archive, tail) + 16))
             else
@@ -1066,10 +1018,6 @@ pub const rar = struct {
                     .password_lifetime = request.Credentials.lifetime(running.credentials),
                     .failure_cause = &running.cause,
                     .provider = running.provider(),
-                    // RAR4 '\' separators convert into this stage; it must
-                    // outlive the call because the ordinal query returns a
-                    // name slice into it. A name lives in one header in one
-                    // part, so the largest part bounds it.
                     .name_scratch = try running.core.workspace.take(u8, @min(rar_archive.rar4_name_stage_max, volumes.largest(archive, tail))),
                 },
             };
@@ -1096,23 +1044,19 @@ pub const rar = struct {
             const index = std.math.cast(usize, ordinal) orelse return error.ResourceException;
             const entry = self.entry;
             const decrypting = self.options.password != null;
-            // A split set gathers parts, so its stage covers the whole set.
             const packed_stage = if (self.parts.len != 0)
                 try self.run.core.workspace.take(u8, try volumes.totalBytes(self.parts))
             else if (decrypting)
                 try self.run.core.workspace.take(u8, @min(self.archive.len, std.math.cast(usize, self.run.limits().encoded_bytes) orelse std.math.maxInt(usize)))
             else
                 try self.run.core.workspace.take(u8, 0);
-            // The volume walk records one part slot per entry it passes.
             const split_parts = try self.run.core.workspace.take(rar_archive.SplitPart, self.parts.len);
-            // One window serves the solid replay; the group maximum arrives with inspect.
             const window_len = std.math.cast(usize, @max(entry.window_bytes, entry.group_window_bytes)) orelse return error.ResourceException;
             var buffers: rar_archive.DecodeBuffers = .{
                 .state = &.{},
                 .window = &.{},
                 .table_pool = &.{},
-                .pending50 = &.{},
-                .pending29 = &.{},
+                .pending = &.{},
                 .filter_scratch = &.{},
                 .ppm_heap = &.{},
                 .packed_stage = packed_stage,
@@ -1124,8 +1068,7 @@ pub const rar = struct {
                     .state = std.mem.sliceAsBytes(state_octets),
                     .window = try self.run.core.workspace.take(u8, window_len),
                     .table_pool = try self.run.core.workspace.take(u16, rar_archive.table_pool_words),
-                    .pending50 = try self.run.core.workspace.take(rar_archive.PendingFilter50, rar_archive.max_pending50),
-                    .pending29 = try self.run.core.workspace.take(rar_archive.PendingFilter29, rar_archive.max_pending29),
+                    .pending = try self.run.core.workspace.take(rar_archive.PendingFilter, rar_archive.max_pending),
                     .filter_scratch = try self.run.core.workspace.take(u8, window_len + rar_archive.filter_scratch_extra),
                     .ppm_heap = try self.run.core.workspace.take(u8, self.run.core.workspace.remaining()),
                     .packed_stage = packed_stage,
@@ -1146,8 +1089,8 @@ pub const rar = struct {
         buffers: rar_writer.WriteBuffers,
 
         pub fn init(running: *Run, entries: []const Entry) Exception!Write {
-            const header_encode = try request.headerEncode("rar", running.requestNode());
-            // 1 encrypts file data, 2 also encrypts headers.
+            try validateAlgorithm(running);
+            const header_encode = try validateHeaderEncode(running);
             var write_options: rar_writer.WriteOptions = .{
                 .password = request.Credentials.passwordOrEmpty(running.credentials),
                 .encrypt_headers = header_encode == 2,
@@ -1155,10 +1098,8 @@ pub const rar = struct {
                 .failure_cause = &running.cause,
             };
             if (write_options.encrypt_headers and write_options.password.len == 0) return error.CallException;
-            // The split granularity opts the RAR5 volume writer in.
             const volume_size = try request.volumeSize(running.requestNode());
             if (volume_size != 0) write_options.volume_size = std.math.cast(usize, volume_size) orelse return error.ResourceException;
-            // Recovery redundancy is percent; the writer caps and cross-checks it.
             if (request.componentField(running.requestNode(), "rar", "recovery_percent")) |field| {
                 write_options.recovery_percent = try request.narrow(u16, field.value_low);
             }
@@ -1166,12 +1107,10 @@ pub const rar = struct {
             var packed_total: usize = 0;
             for (entries) |entry| {
                 widest = @max(widest, entry.data.len);
-                packed_total = try bounds.addUsize(packed_total, rar_writer.packedBoundEx(entry, write_options.password.len != 0 and !entry.is_directory));
+                packed_total = try bounds.addUsize(packed_total, try rar_writer.packedBoundEx(entry, write_options.password.len != 0 and !entry.is_directory));
             }
-            const sizes = rar_writer.pack50Sizes(widest);
+            const sizes = try rar_writer.pack50Sizes(widest);
             const packed_buf = try running.core.workspace.take(u8, packed_total);
-            // The recovery coder refuses empty tables, so a recovery
-            // request takes its GF(2^16) tables from the workspace.
             var buffers = rar_writer.WriteBuffers{
                 .hash = try running.core.workspace.take(u32, sizes.hash_words),
                 .hash2 = try running.core.workspace.take(u32, sizes.hash2_words),
@@ -1205,14 +1144,13 @@ pub const rar = struct {
             return rar_writer.rarEncodeEx(self.entries, output, &self.buffers, self.run.provider(), self.options);
         }
 
-        pub fn volumePlan(self: *Write, volume_size: u64) Exception!write.Extent {
-            // The granularity already rides the write options; the plan reads it there.
+        pub fn volumePlan(self: *Write, volume_size: u64) Exception!run.Extent {
             _ = volume_size;
             const plan = try rar_writer.rarVolumeSize(self.entries, &self.buffers, self.options);
             return .{ .total = plan.total, .count = plan.count };
         }
 
-        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: write.Extent) Exception![]const []const u8 {
+        pub fn volumeEmit(self: *Write, output: []u8, volume_size: u64, extent: run.Extent) Exception![]const []const u8 {
             _ = volume_size;
             const slices = try self.run.core.workspace.take([]u8, extent.count);
             if (try rar_writer.rarEncodeVolumes(self.entries, output, slices, &self.buffers, self.run.provider(), self.options) != extent.count) return error.InternalException;
@@ -1222,99 +1160,3 @@ pub const rar = struct {
         }
     };
 };
-
-test "age work factor selector past the scrypt ceiling refuses before the carve" {
-    const discovery = @import("../../kernel/discovery.zig");
-    const parameter = comptime discovery.parameter("age", "work_factor");
-    var node = abi.Node.init();
-    node.id = vocabulary.ids.parameter;
-    node.value_high = (@as(u64, parameter.family) << 48) | (@as(u64, parameter.ordinal) << 16);
-    // Sixty-four and above would shift the scratch peak past the u6 width;
-    // the ceiling refuses before the carve instead.
-    node.value_low = 64;
-    try std.testing.expectError(error.UnsupportedException, age.parseOptions(null, &node));
-    node.value_low = age_seam.scrypt_work_factor_max;
-    const selected = try age.parseOptions(null, &node);
-    try std.testing.expectEqual(age_seam.scrypt_work_factor_max, selected.work_factor);
-}
-
-test "age scratch take covers armor staging" {
-    // Plain input takes the fixed floor.
-    var plain_bytes: [1 * 1024 * 1024]u8 = undefined;
-    var plain_workspace = try resource.Workspace.init(&plain_bytes, plain_bytes.len);
-    const selected = try age.parseOptions(null, null);
-    const plain_take = try age.scratchTake(&plain_workspace, selected, 0);
-    try std.testing.expectEqual(@as(usize, age_seam.scratch_size * 2), plain_take.len);
-    // Armored input sizes the carve by the archive: dearmor stages the
-    // cleaned and decoded text in the front half, so the take doubles the
-    // staging ask rather than stopping at the scrypt peak or the floor.
-    const armor_bytes = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
-    defer std.testing.allocator.free(armor_bytes);
-    var armor_workspace = try resource.Workspace.init(armor_bytes.ptr, armor_bytes.len);
-    const staging: usize = 2 * 1024 * 1024;
-    const armor_take = try age.scratchTake(&armor_workspace, selected, staging);
-    try std.testing.expectEqual(staging * 2, armor_take.len);
-}
-
-test "entry encryption maps from every archive info" {
-    const testing = std.testing;
-    // zip: the general-purpose flag bit 0 record.
-    const zip_info = zip_archive.Info{
-        .name = "a",
-        .method = 0,
-        .flags = 1,
-        .dos_time = 0,
-        .crc = 0,
-        .compressed_size = 0,
-        .uncompressed_size = 0,
-        .local_offset = 0,
-        .ordinal = 0,
-        .version_made_by = 0,
-        .internal_attributes = 0,
-        .external_attributes = 0,
-        .encrypted = true,
-    };
-    try testing.expect(response.Info.from(zip_info).encrypted.?);
-    // RAR: the walk-carried record.
-    const rar_info = rar_archive.RarInfo{
-        .name = "b",
-        .size = 1,
-        .data_offset = 0,
-        .packed_size = 1,
-        .crc = 0,
-        .ordinal = 0,
-        .encrypted = true,
-    };
-    try testing.expect(response.Info.from(rar_info).encrypted.?);
-    // 7z: the property record.
-    const sevenzip_info = sevenzip_archive.Info{
-        .name = "c",
-        .size = 1,
-        .is_directory = false,
-        .data_offset = 0,
-        .pack_size = 1,
-        .crc = null,
-        .method = .copy,
-        .attributes = "",
-        .encrypted = true,
-    };
-    try testing.expect(response.Info.from(sevenzip_info).encrypted.?);
-    // A record without the field leaves the state unset.
-    const tar_info = tar_archive.EntryInfo{
-        .name = "d",
-        .prefix = "",
-        .link_name = "",
-        .mode = 0,
-        .uid = 0,
-        .gid = 0,
-        .size = 1,
-        .modification_time = 0,
-        .typeflag = 0,
-        .devmajor = 0,
-        .devminor = 0,
-        .ordinal = 0,
-        .header_offset = 0,
-        .data_offset = 0,
-    };
-    try testing.expect(response.Info.from(tar_info).encrypted == null);
-}

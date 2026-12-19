@@ -1,6 +1,5 @@
 const std = @import("std");
 
-// Reader machinery only refills buffered readers, so chunks stage through a small buffer.
 pub const ChunkInput = struct {
     reader: std.Io.Reader,
     chunk: []const u8 = &.{},

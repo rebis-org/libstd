@@ -1,0 +1,61 @@
+name: Prepare runner
+
+description: Reclaim disk space on macOS hosts and install the pinned toolchain.
+
+inputs:
+  reclaim-disk:
+    description: Delete simulator runtimes and unused Xcode copies before the job.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Reclaim runner disk
+      if: inputs.reclaim-disk == 'true'
+      shell: bash
+      run: |
+        df -h /
+        keep=""
+        case "$(xcode-select -p)" in
+          /Applications/Xcode*.app/Contents/Developer) keep="$(cd "$(dirname "$(xcode-select -p)")/.." && pwd -P)" ;;
+        esac
+        xcrun simctl runtime delete all || true
+        xcrun simctl delete all || true
+        for app in /Applications/Xcode*.app; do
+          real="$(cd "$app" 2>/dev/null && pwd -P || true)"
+          [ "$real" = "$keep" ] || sudo rm -rf "$app"
+        done
+        sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
+        sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* || true
+        rm -rf ~/Library/Developer/CoreSimulator/Devices \
+          ~/Library/Developer/Xcode/DerivedData \
+          ~/Library/Developer/Xcode/iOS\ DeviceSupport \
+          ~/Library/Developer/Xcode/tvOS\ DeviceSupport \
+          ~/Library/Developer/Xcode/watchOS\ DeviceSupport \
+          ~/Library/Developer/Xcode/visionOS\ DeviceSupport \
+          ~/Library/Developer/Xcode/UserData/Previews \
+          ~/Library/Caches/com.apple.dt.Xcode
+        df -h /
+    - name: Install the toolchain
+      uses: jdx/mise-action@9b200bcecbfd6303e69a4a261b2e09e3757440a7 # v5.2.0
+      with:
+        install: true
+        cache: ${{ github.ref == 'refs/heads/main' }}
+    - name: Install the host LLVM tools
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        for formula in llvm llvm@20; do
+          prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+          if [ -x "$prefix/bin/llvm-objcopy" ] && [ -x "$prefix/bin/llvm-nm" ]; then
+            echo "Using the image LLVM at $prefix."
+            "$prefix/bin/llvm-objcopy" --version
+            "$prefix/bin/llvm-nm" --version
+            exit 0
+          fi
+        done
+        echo "The image carries no LLVM keg; installing the formula." >&2
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+        "$(brew --prefix llvm)/bin/llvm-objcopy" --version
+        "$(brew --prefix llvm)/bin/llvm-nm" --version

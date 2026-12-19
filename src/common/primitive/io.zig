@@ -2,14 +2,6 @@ const std = @import("std");
 
 const Exception = @import("exception.zig").Exception;
 
-pub fn readByte(reader: *std.Io.Reader) Exception!u8 {
-    var buffer: [1]u8 = undefined;
-    var iovecs = [_][]u8{buffer[0..]};
-    const bytes_read = reader.readVec(&iovecs) catch return error.IoException;
-    if (bytes_read == 0) return error.IoException;
-    return buffer[0];
-}
-
 pub fn writeBytes(writer: *std.Io.Writer, chunk: []const u8) Exception!void {
     writer.writeAll(chunk) catch return error.IoException;
 }
@@ -18,23 +10,6 @@ pub fn writeByte(writer: *std.Io.Writer, byte: u8) Exception!void {
     writer.writeAll(&.{byte}) catch return error.IoException;
 }
 
-pub const Sink = struct {
-    bytes: []u8,
-    offset: usize = 0,
-
-    pub fn write(self: *Sink, chunk: []const u8) Exception!void {
-        if (chunk.len > self.bytes.len - self.offset) return error.CapacityException;
-        @memcpy(self.bytes[self.offset..][0..chunk.len], chunk);
-        self.offset += chunk.len;
-    }
-
-    pub fn writeInt(self: *Sink, comptime T: type, int: T, endian: std.lang.Endian) Exception!void {
-        var storage: [@sizeOf(T)]u8 = undefined;
-        std.mem.writeInt(T, &storage, int, endian);
-        try self.write(&storage);
-    }
-};
-
 fn Slice(comptime Ptr: type) type {
     const info = @typeInfo(Ptr).pointer;
     return if (info.attrs.@"const") []const info.child else []info.child;
@@ -42,9 +17,11 @@ fn Slice(comptime Ptr: type) type {
 
 fn checkedSlice(comptime Ptr: type, pointer: ?Ptr, length: u64) Exception!Slice(Ptr) {
     const count = std.math.cast(usize, length) orelse return error.ResourceException;
-    if (count == 0) return &.{};
+    if (count == 0) {
+        if (pointer) |base| return base[0..0];
+        return &.{};
+    }
     const base = pointer orelse return error.CallException;
-    // Slicing a comptime-known pointer yields a const slice, so the mutable case casts back onto caller-owned memory.
     const slice = base[0..count];
     if (comptime @typeInfo(Ptr).pointer.attrs.@"const") return slice;
     return @constCast(slice);
@@ -74,6 +51,7 @@ pub const Workspace = struct {
     }
 
     pub fn take(self: *Workspace, comptime T: type, count: usize) Exception![]T {
+        if (count == 0) return &.{};
         const range = try extent(@intFromPtr(self.bytes.ptr), self.cursor, T, count);
         const aligned = range.start;
         const end = range.end;
@@ -94,16 +72,21 @@ pub const Workspace = struct {
 pub const WorkspacePlan = struct {
     base: usize,
     cursor: usize = 0,
+    max_alignment: usize = 1,
 
     pub fn init(pointer: ?[*]u8) WorkspacePlan {
         return .{ .base = if (pointer) |value| @intFromPtr(value) else 0 };
     }
 
     pub fn take(self: *WorkspacePlan, comptime T: type, count: usize) Exception!void {
+        if (count == 0) return;
+        const alignment = @alignOf(T);
+        if (alignment > self.max_alignment) self.max_alignment = alignment;
         self.cursor = (try extent(self.base, self.cursor, T, count)).end;
     }
 
     pub fn required(self: WorkspacePlan) usize {
+        if (self.base == 0) return self.cursor + (self.max_alignment - 1);
         return self.cursor;
     }
 };
