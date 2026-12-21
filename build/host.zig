@@ -2,7 +2,6 @@ const std = @import("std");
 
 const audit = @import("tool/audit.zig");
 const check = @import("tool/check.zig");
-const component = @import("tool/component.zig");
 const gen = @import("tool/gen.zig");
 const prebuilt = @import("tool/prebuilt.zig");
 const prefix = @import("tool/prefix.zig");
@@ -18,7 +17,6 @@ pub fn main(init: std.process.Init) !void {
     const skip = 2;
     if (std.mem.eql(u8, command, "audit")) return audit.hostMain(init, skip);
     if (std.mem.eql(u8, command, "check")) return check.hostMain(init, skip);
-    if (std.mem.eql(u8, command, "component")) return component.hostMain(init, skip);
     if (std.mem.eql(u8, command, "gen")) return gen.hostMain(init, skip);
     if (std.mem.eql(u8, command, "prefix")) return prefix.hostMain(init, skip);
     if (std.mem.eql(u8, command, "prebuilt")) return prebuilt.hostMain(init, skip);

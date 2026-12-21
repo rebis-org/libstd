@@ -6,7 +6,13 @@ const availability = @import("../kernel/availability.zig");
 const envelope = @import("../kernel/envelope.zig");
 const vocabulary = @import("../kernel/vocabulary.zig");
 const dispatch = @import("dispatch.zig");
-const drivers = @import("drivers.zig");
+const brotli_driver = @import("drivers/brotli.zig");
+const deflate_driver = @import("drivers/deflate.zig");
+const gzip_driver = @import("drivers/gzip.zig");
+const lz4_driver = @import("drivers/lz4.zig");
+const lz4_legacy_driver = @import("drivers/lz4_legacy.zig");
+const tar_driver = @import("drivers/tar.zig");
+const zlib_driver = @import("drivers/zlib.zig");
 const executor = @import("executor.zig");
 const sessions = @import("sessions.zig");
 const Exception = @import("../common/primitive/exception.zig").Exception;
@@ -38,17 +44,17 @@ const SessionDef = struct {
     served: *const fn (Provider) bool,
 };
 const session_defs = [_]SessionDef{
-    .{ .component = "gzip", .verb = "decode", .driver = drivers.gzipDecodeDriver, .served = drivers.gzipDecodeServed },
-    .{ .component = "deflate", .verb = "decode", .driver = drivers.deflateDecodeDriver, .served = drivers.deflateDecodeServed },
-    .{ .component = "zlib", .verb = "decode", .driver = drivers.zlibDecodeDriver, .served = drivers.zlibDecodeServed },
-    .{ .component = "deflate", .verb = "encode", .driver = drivers.deflateEncodeDriver, .served = drivers.deflateEncodeServed },
-    .{ .component = "gzip", .verb = "encode", .driver = drivers.gzipEncodeDriver, .served = drivers.gzipEncodeServed },
-    .{ .component = "zlib", .verb = "encode", .driver = drivers.zlibEncodeDriver, .served = drivers.zlibEncodeServed },
-    .{ .component = "lz4", .verb = "decode", .driver = drivers.lz4DecodeDriver, .served = drivers.lz4DecodeServed },
-    .{ .component = "lz4", .verb = "encode", .driver = drivers.lz4EncodeDriver, .served = drivers.lz4EncodeServed },
-    .{ .component = "brotli", .verb = "decode", .driver = drivers.brotliDecodeDriver, .served = sessions.onpremOnly },
-    .{ .component = "lz4-legacy", .verb = "decode", .driver = drivers.lz4LegacyDecodeDriver, .served = sessions.onpremOnly },
-    .{ .component = "tar", .verb = "encode", .driver = drivers.tarEncodeDriver, .served = sessions.onpremOnly },
+    .{ .component = "gzip", .verb = "decode", .driver = gzip_driver.gzipDecodeDriver, .served = gzip_driver.gzipDecodeServed },
+    .{ .component = "deflate", .verb = "decode", .driver = deflate_driver.deflateDecodeDriver, .served = deflate_driver.deflateDecodeServed },
+    .{ .component = "zlib", .verb = "decode", .driver = zlib_driver.zlibDecodeDriver, .served = zlib_driver.zlibDecodeServed },
+    .{ .component = "deflate", .verb = "encode", .driver = deflate_driver.deflateEncodeDriver, .served = deflate_driver.deflateEncodeServed },
+    .{ .component = "gzip", .verb = "encode", .driver = deflate_driver.gzipEncodeDriver, .served = deflate_driver.gzipEncodeServed },
+    .{ .component = "zlib", .verb = "encode", .driver = deflate_driver.zlibEncodeDriver, .served = deflate_driver.zlibEncodeServed },
+    .{ .component = "lz4", .verb = "decode", .driver = lz4_driver.lz4DecodeDriver, .served = lz4_driver.lz4DecodeServed },
+    .{ .component = "lz4", .verb = "encode", .driver = lz4_driver.lz4EncodeDriver, .served = lz4_driver.lz4EncodeServed },
+    .{ .component = "brotli", .verb = "decode", .driver = brotli_driver.brotliDecodeDriver, .served = sessions.onpremOnly },
+    .{ .component = "lz4-legacy", .verb = "decode", .driver = lz4_legacy_driver.lz4LegacyDecodeDriver, .served = sessions.onpremOnly },
+    .{ .component = "tar", .verb = "encode", .driver = tar_driver.tarEncodeDriver, .served = sessions.onpremOnly },
 };
 
 fn matchSessionIndex(component: ?[*:0]const u8, verb: ?[*:0]const u8) ?usize {

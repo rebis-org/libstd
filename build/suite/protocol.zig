@@ -352,6 +352,22 @@ fn workspaceCapacity(r: *Runner) !void {
         harness.sizingModeParam(harness.size_measured),
         harness.commitModeParam(harness.commit_tentative),
     }, .{ .profile = false, .workspace = &small_workspace }, null, 1, &output);
+    const big_workspace = try r.gpa.alloc(u8, 1 << 20);
+    defer r.gpa.free(big_workspace);
+    var success_output: [64]u8 = @splat(0);
+    var required_ok: harness.Node = undefined;
+    var available_ok: harness.Node = undefined;
+    var diagnostic_ok = harness.capacityDiagnostic(harness.ids.workspace_required_capacity, harness.ids.workspace_available_capacity, &required_ok, &available_ok);
+    _ = harness.call(r, harness.ids.write, &.{
+        harness.paramProfile(harness.ids.deflate),
+        harness.sourceSpan(input),
+        harness.sinkSpan(&success_output),
+        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay),
+        harness.sizingModeParam(harness.size_measured),
+        harness.commitModeParam(harness.commit_tentative),
+    }, .{ .profile = false, .workspace = big_workspace, .diagnostic = &diagnostic_ok });
+    try harness.requireStatus(r, abi.Status.ok);
+    if (required_ok.value_low != 0 or available_ok.value_low != 0) return error.WorkspaceDiagnosticOnSuccess;
 }
 
 pub fn run(r: *Runner) anyerror!void {

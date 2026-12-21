@@ -1,5 +1,9 @@
+const std = @import("std");
+
+const profile_data = @import("components");
 const options = @import("options");
 const seam = @import("seam");
+const contract = @import("interface").contract;
 
 const catalog = @import("catalog.zig");
 const envelope = @import("envelope.zig");
@@ -26,41 +30,48 @@ pub fn providerForWire(value: u64) ?seam.Provider {
 }
 
 const Layer = enum { leaf, primitive, grammar, volume };
-const Target = enum { none, zlib, bzip2, liblzma, zstd, lz4, libzip, libarchive, openssl };
-const Capability = enum { none, adler32, crc32, sha1, sha256, hmac, aes, pbkdf2 };
 
 const ProfilePolicy = struct {
     id: Id,
     layer: Layer,
-    target: Target = .none,
-    capability: Capability = .none,
+    target: profile_data.ProviderTarget = .none,
+    capability: profile_data.ProviderCapability = .none,
+    onprem_only: bool = false,
 };
 
-const profiles = [_]ProfilePolicy{
-    .{ .id = catalog.named.deflate, .layer = .leaf, .target = .zlib },
-    .{ .id = catalog.named.gzip, .layer = .leaf, .target = .zlib },
-    .{ .id = catalog.named.zstd, .layer = .leaf, .target = .zstd },
-    .{ .id = catalog.named.bzip2, .layer = .leaf, .target = .bzip2 },
-    .{ .id = catalog.named.lzma, .layer = .leaf, .target = .liblzma },
-    .{ .id = catalog.named.lzma2, .layer = .leaf, .target = .liblzma },
-    .{ .id = catalog.named.zlib, .layer = .leaf, .target = .zlib },
-    .{ .id = catalog.named.lz4, .layer = .leaf, .target = .lz4 },
-    .{ .id = catalog.named.crc32, .layer = .primitive, .target = .zlib, .capability = .crc32 },
-    .{ .id = catalog.named.adler32, .layer = .primitive, .target = .zlib, .capability = .adler32 },
-    .{ .id = catalog.named.xxh32, .layer = .primitive },
-    .{ .id = catalog.named.xxh64, .layer = .primitive },
-    .{ .id = catalog.named.sha1, .layer = .primitive, .target = .openssl, .capability = .sha1 },
-    .{ .id = catalog.named.sha256, .layer = .primitive, .target = .openssl, .capability = .sha256 },
-    .{ .id = catalog.named.hmac_sha1, .layer = .primitive, .target = .openssl, .capability = .hmac },
-    .{ .id = catalog.named.hmac_sha256, .layer = .primitive, .target = .openssl, .capability = .hmac },
-    .{ .id = catalog.named.aes, .layer = .primitive, .target = .openssl, .capability = .aes },
-    .{ .id = catalog.named.pbkdf2, .layer = .primitive, .target = .openssl, .capability = .pbkdf2 },
-    .{ .id = catalog.named.zip, .layer = .grammar, .target = .libzip },
-    .{ .id = catalog.named.sevenzip, .layer = .grammar, .target = .libarchive },
-    .{ .id = catalog.named.squashfs, .layer = .volume },
+fn layerFor(descriptor: contract.Descriptor) Layer {
+    return switch (descriptor.class) {
+        .slice, .streaming, .filter => .leaf,
+        .grammar => if (std.mem.eql(u8, descriptor.name, "gzip") or std.mem.eql(u8, descriptor.name, "zlib")) .leaf else .grammar,
+        .volume => .volume,
+        .digest => .primitive,
+    };
+}
+
+const profiles = blk: {
+    @setEvalBranchQuota(100_000);
+    var count: usize = 0;
+    for (profile_data.descriptors) |descriptor| {
+        if (profile_data.providerPolicy(descriptor.name) != null) count += 1;
+    }
+    var result: [count]ProfilePolicy = undefined;
+    var index: usize = 0;
+    for (profile_data.descriptors) |descriptor| {
+        const policy = profile_data.providerPolicy(descriptor.name) orelse continue;
+        result[index] = .{
+            .id = descriptor.id,
+            .layer = layerFor(descriptor),
+            .target = policy.target,
+            .capability = policy.capability,
+            .onprem_only = policy.onprem_only,
+        };
+        index += 1;
+    }
+    break :blk result;
 };
 
 comptime {
+    @setEvalBranchQuota(100_000);
     for (profiles, 0..) |policy, index| {
         const descriptor = catalog.descriptorFor(policy.id) orelse
             @compileError("availability policy names an unknown descriptor.");
@@ -69,10 +80,11 @@ comptime {
             if (other.id.eql(policy.id)) @compileError("availability policies must name unique profiles.");
         }
         switch (policy.layer) {
-            .leaf, .grammar => if (policy.target == .none) @compileError("leaf and grammar policies need a target."),
+            .leaf, .grammar => if (policy.target == .none and !policy.onprem_only) @compileError("leaf and grammar policies need a target."),
             .volume => if (policy.target != .none) @compileError("volume policies have no system target."),
             .primitive => if (policy.capability != .none and policy.target == .none) @compileError("primitive capabilities need a target."),
         }
+        if (policy.onprem_only and (policy.target != .none or policy.capability != .none)) @compileError("onprem-only policies have no target or capability.");
     }
 }
 
@@ -182,7 +194,7 @@ fn pbkdf2SystemPrf(config: Build) bool {
     return config.system.openssl and (config.capabilities.hmac == .system or config.capabilities.hmac == .mergeable);
 }
 
-fn targetDeclared(config: Build, target: Target) bool {
+fn targetDeclared(config: Build, target: profile_data.ProviderTarget) bool {
     return switch (target) {
         .none => false,
         .zlib => config.system.zlib,
@@ -196,7 +208,7 @@ fn targetDeclared(config: Build, target: Target) bool {
     };
 }
 
-fn capabilityImpl(config: Build, capability: Capability) Implementation {
+fn capabilityImpl(config: Build, capability: profile_data.ProviderCapability) Implementation {
     return switch (capability) {
         .adler32 => config.capabilities.adler32,
         .crc32 => config.capabilities.crc32,
@@ -230,7 +242,9 @@ fn systemGrammar(config: Build, policy: *const ProfilePolicy) bool {
 }
 
 fn vendorServes(config: Build, policy: *const ProfilePolicy, layer: Layer) bool {
-    return isLayer(policy, layer) and vendorLinked(layerImpl(config, layer));
+    if (!isLayer(policy, layer)) return false;
+    if (layer == .primitive and policy.capability != .none) return vendorLinked(capabilityImpl(config, policy.capability));
+    return vendorLinked(layerImpl(config, layer));
 }
 
 fn layerProvider(impl: Implementation) seam.Provider {
@@ -243,6 +257,7 @@ fn layerProvider(impl: Implementation) seam.Provider {
 
 fn defaultProviderIn(config: Build, profile: Id, fallback: seam.Provider) seam.Provider {
     const policy = policyOf(profile) orelse return if (fallback == .vendor) .onprem else fallback;
+    if (policy.onprem_only) return .onprem;
     if (systemPrimitive(config, policy)) {
         if (config.primitives_system) return .system;
         if (capabilityImpl(config, policy.capability) == .system) return .system;
@@ -271,6 +286,11 @@ fn servesIn(config: Build, provider: seam.Provider, request: Request) bool {
     const policy = policyOf(request.profile) orelse {
         return provider == .onprem or provider == .offprem;
     };
+    if (policy.onprem_only) {
+        if (provider != .onprem) return false;
+        const impl = layerImpl(config, policy.layer);
+        return impl == .onprem or impl == .mergeable;
+    }
     return switch (provider) {
         .onprem, .offprem => true,
         .vendor => vendorServes(config, policy, .leaf) or

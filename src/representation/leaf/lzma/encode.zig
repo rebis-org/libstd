@@ -57,13 +57,7 @@ pub fn workspaceSizeBt(properties: Properties) usize {
 
 fn workspaceSizeFor(properties: Properties, kind: MatchFinder) usize {
     var plan = io.WorkspacePlan.init(null);
-    plan.take(u8, properties.dictionary_size) catch return 0;
-    Finder.plan(&plan, properties, kind) catch return 0;
-    model.Probabilities.plan(&plan) catch return 0;
-    plan.take(Opt, opt_window + 1) catch return 0;
-    plan.take(Decision, opt_window) catch return 0;
-    plan.take(PriceTables, 1) catch return 0;
-    plan.take(u32, properties.literalContextCount() << 8) catch return 0;
+    carveEncoder(&plan, properties, kind) catch return 0;
     return plan.required();
 }
 
@@ -197,6 +191,40 @@ const PriceCounter = struct {
     }
 };
 
+const EncoderCarve = struct {
+    dictionary: []u8,
+    finder: Finder,
+    probabilities: model.Probabilities,
+    opt: []Opt,
+    decisions: []Decision,
+    prices: *PriceTables,
+    literal_prices: []u32,
+};
+
+fn carveEncoder(arena: anytype, properties: Properties, kind: MatchFinder) Exception!model.Carved(@TypeOf(arena), EncoderCarve) {
+    const dictionary = try arena.take(u8, properties.dictionary_size);
+    const finder = try Finder.carve(arena, properties, kind);
+    const probabilities = try model.Probabilities.carve(arena);
+    const opt = try arena.take(Opt, opt_window + 1);
+    const decisions = try arena.take(Decision, opt_window);
+    const price_tables = try arena.take(PriceTables, 1);
+    const literal_prices = try arena.take(u32, properties.literalContextCount() << 8);
+    if (comptime @TypeOf(arena) == *io.Workspace) {
+        return .{
+            .dictionary = dictionary,
+            .finder = finder,
+            .probabilities = probabilities,
+            .opt = opt,
+            .decisions = decisions,
+            .prices = &price_tables[0],
+            .literal_prices = literal_prices,
+        };
+    } else {
+        model.markUsed(.{ dictionary, finder, probabilities, opt, decisions, price_tables, literal_prices });
+        return;
+    }
+}
+
 pub const Encoder = struct {
     properties: Properties,
     dictionary: []u8,
@@ -223,26 +251,20 @@ pub const Encoder = struct {
     pub fn init(properties: Properties, writer: *std.Io.Writer, scratch: []u8, options: Options) Exception!Encoder {
         try properties.validate();
         var workspace = try io.Workspace.init(scratch.ptr, scratch.len);
-        const dictionary = try workspace.take(u8, properties.dictionary_size);
-        const finder = try Finder.carve(&workspace, properties, options.match_finder);
-        const probabilities = try model.Probabilities.carve(&workspace);
-        const opt = try workspace.take(Opt, opt_window + 1);
-        const decisions = try workspace.take(Decision, opt_window);
-        const prices = &(try workspace.take(PriceTables, 1))[0];
-        const literal_prices = try workspace.take(u32, properties.literalContextCount() << 8);
+        const carved = try carveEncoder(&workspace, properties, options.match_finder);
         var self = Encoder{
             .properties = properties,
-            .dictionary = dictionary,
-            .finder = finder,
+            .dictionary = carved.dictionary,
+            .finder = carved.finder,
             .range_coder = range.Encoder.init(writer),
-            .probabilities = probabilities,
+            .probabilities = carved.probabilities,
             .match_finder_depth = options.match_finder_depth,
             .nice_len = options.nice_len,
             .match_finder = options.match_finder,
-            .opt = opt,
-            .decisions = decisions,
-            .prices = prices,
-            .literal_prices = literal_prices,
+            .opt = carved.opt,
+            .decisions = carved.decisions,
+            .prices = carved.prices,
+            .literal_prices = carved.literal_prices,
             .dictionary_mask = if (properties.dictionary_size & (properties.dictionary_size - 1) == 0) properties.dictionary_size - 1 else 0,
         };
         self.probabilities.reset();

@@ -35,7 +35,6 @@ suite	src/representation/leaf/lzma/	lzma,xz,sevenzip,tar,archive,zip
 suite	src/representation/leaf/lzma2/	lzma,xz,sevenzip,tar,archive
 suite	src/representation/leaf/lzo/	archive,sevenzip
 suite	src/representation/leaf/ppmd/	sevenzip,archive
-suite	src/representation/leaf/zdict/	zstd
 suite	src/representation/leaf/zstd/	zstd,tar,archive,zip
 suite	src/representation/grammar/age/	interop,archive
 suite	src/representation/grammar/cpio/	archive

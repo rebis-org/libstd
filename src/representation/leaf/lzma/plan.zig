@@ -67,29 +67,26 @@ pub const Finder = struct {
     hash_mask: u32,
     chain_window: usize,
 
-    pub fn carve(workspace: *io.Workspace, properties: Properties, kind: MatchFinder) Exception!Finder {
-        const chain = try workspace.take(u32, matchFinderChainSize(properties.dictionary_size));
-        const son = if (kind == .bt4) try workspace.take(u32, 2 * matchFinderChainSize(properties.dictionary_size)) else @constCast(&.{});
-        const head = try workspace.take(u32, matchFinderHashSize(properties.dictionary_size));
-        const hash2 = try workspace.take(u32, @as(usize, 1) << match_finder_hash2_bits);
-        const hash3 = try workspace.take(u32, @as(usize, 1) << match_finder_hash3_bits);
-        return .{
-            .head = head,
-            .chain = chain,
-            .son = son,
-            .hash2 = hash2,
-            .hash3 = hash3,
-            .hash_mask = @intCast(matchFinderHashSize(properties.dictionary_size) - 1),
-            .chain_window = matchFinderChainSize(properties.dictionary_size),
-        };
-    }
-
-    pub fn plan(workspace_plan: *io.WorkspacePlan, properties: Properties, kind: MatchFinder) Exception!void {
-        try workspace_plan.take(u32, matchFinderChainSize(properties.dictionary_size));
-        if (kind == .bt4) try workspace_plan.take(u32, 2 * matchFinderChainSize(properties.dictionary_size));
-        try workspace_plan.take(u32, matchFinderHashSize(properties.dictionary_size));
-        try workspace_plan.take(u32, @as(usize, 1) << match_finder_hash2_bits);
-        try workspace_plan.take(u32, @as(usize, 1) << match_finder_hash3_bits);
+    pub fn carve(arena: anytype, properties: Properties, kind: MatchFinder) Exception!model.Carved(@TypeOf(arena), Finder) {
+        const chain = try arena.take(u32, matchFinderChainSize(properties.dictionary_size));
+        const son = try arena.take(u32, if (kind == .bt4) 2 * matchFinderChainSize(properties.dictionary_size) else 0);
+        const head = try arena.take(u32, matchFinderHashSize(properties.dictionary_size));
+        const hash2 = try arena.take(u32, @as(usize, 1) << match_finder_hash2_bits);
+        const hash3 = try arena.take(u32, @as(usize, 1) << match_finder_hash3_bits);
+        if (comptime @TypeOf(arena) == *io.Workspace) {
+            return .{
+                .head = head,
+                .chain = chain,
+                .son = son,
+                .hash2 = hash2,
+                .hash3 = hash3,
+                .hash_mask = @intCast(matchFinderHashSize(properties.dictionary_size) - 1),
+                .chain_window = matchFinderChainSize(properties.dictionary_size),
+            };
+        } else {
+            model.markUsed(.{ chain, son, head, hash2, hash3 });
+            return;
+        }
     }
 
     pub fn reset(self: *Finder) void {

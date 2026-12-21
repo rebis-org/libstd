@@ -84,17 +84,8 @@ pub const seam = struct {
     pub const zstd = @import("representation/leaf/zstd/seam.zig");
     pub const lzma = @import("representation/leaf/lzma/seam.zig");
     pub const lzma2 = @import("representation/leaf/lzma2/seam.zig");
-    pub const brotli = @import("representation/leaf/brotli/seam.zig");
     pub const deflate = @import("representation/leaf/deflate/seam.zig");
-    pub const age = @import("representation/grammar/age/seam.zig");
-    pub const cpio = @import("representation/grammar/cpio/seam.zig");
     pub const tar = @import("representation/grammar/tar/seam.zig");
-    pub const wim = @import("representation/grammar/wim/seam.zig");
-    pub const xar = @import("representation/grammar/xar/seam.zig");
-    pub const xip = @import("representation/grammar/xip/seam.zig");
-    pub const apfs = @import("representation/volume/apfs/seam.zig");
-    pub const dwarfs = @import("representation/volume/dwarfs/seam.zig");
-    pub const iso = @import("representation/volume/iso/seam.zig");
     pub const squashfs = @import("representation/volume/squashfs/seam.zig");
 };
 

@@ -51,14 +51,7 @@ pub const trap = Module{
         .{ .name = "interface", .module = "interface" },
     },
 };
-pub const component = Module{
-    .name = "component",
-    .root = "build/tool/component.zig",
-    .imports = &.{
-        .{ .name = "interface", .module = "interface" },
-    },
-};
-const importable = [_]Module{ seam, checksum, crypto, library, manifest, notice, warnings, system, oracles, interface, fuzz, trap, component };
+const importable = [_]Module{ seam, checksum, crypto, library, manifest, notice, warnings, system, oracles, interface, fuzz, trap };
 
 fn moduleForName(name: []const u8) Module {
     for (importable) |module| {

@@ -1,3 +1,4 @@
+*.bin binary
 *.zig text eol=lf
 *.zon text eol=lf
 *.md text eol=lf

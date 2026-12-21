@@ -23,11 +23,11 @@ pub fn serve(comptime F: type, invoked: *invocation.Invocation) Exception!void {
         call.workspace_capacity,
         &invoked.plan.workspace_required,
     );
-    var archive_run = Run{ .core = .{ .invocation = invoked, .workspace = &workspace } };
+    var archive_run = Run{ .core = .{ .invocation = invoked, .workspace_state = &workspace } };
     errdefer response.reportFailure(call, archive_run.cause);
-    if (@hasDecl(F, "credential_component")) {
+    if (F.capabilities.credential_component) |component| {
         archive_run.credentials = try request.credentials(
-            F.credential_component,
+            component,
             call.request,
             &archive_run.cause,
         );
@@ -40,16 +40,16 @@ pub fn serve(comptime F: type, invoked: *invocation.Invocation) Exception!void {
 }
 
 fn materialization(comptime F: type) execution.SourceSizing {
-    return if (@hasDecl(F, "materialization")) F.materialization else .size_or_budget;
+    return F.capabilities.materialization;
 }
 
 fn readEngine(comptime F: type, running: *Run) Exception!void {
     const tail = try request.volumeParts(
         running.requestNode(),
         running.limits(),
-        running.core.workspace,
+        running.core.workspace_state,
     );
-    try volumes.checkOverlap(running.core.workspace, running.sink(), tail);
+    try volumes.checkOverlap(running.core.workspace_state, running.sink(), tail);
     if (running.sink() == null) return inspect(F, running, tail);
     return decode(F, running, tail);
 }
@@ -70,7 +70,7 @@ fn inspect(comptime F: type, running: *Run, tail: []const []const u8) Exception!
 }
 
 fn manifest(comptime F: type, source: *F.Read, running: *Run) Exception!u64 {
-    if (!comptime @hasDecl(F.Read, "manifest")) return error.UnsupportedException;
+    if (!comptime F.capabilities.manifest) return error.UnsupportedException;
     return source.manifest(running.core.invocation.call, running.response());
 }
 
@@ -90,7 +90,7 @@ fn decode(comptime F: type, running: *Run, tail: []const []const u8) Exception!v
     } else {
         const target = try resource.SinkTarget.open(
             sink,
-            running.core.workspace,
+            running.core.workspace_state,
             size,
             running.provider(),
             false,
@@ -105,7 +105,7 @@ fn materialize(comptime F: type, running: *Run) Exception![]const u8 {
     return resource.materializeSource(
         materialization(F),
         running.core.invocation.source,
-        running.core.workspace,
+        running.core.workspace_state,
         running.limits().encoded_bytes,
     );
 }
@@ -118,8 +118,10 @@ fn Opened(comptime F: type) type {
 }
 
 fn open(comptime F: type, running: *Run, tail: []const []const u8) Exception!Opened(F) {
-    if (@hasDecl(F.Read, "initView") and running.core.invocation.source.kind == .callback_read) {
-        return .{ .archive = &.{}, .source = try F.Read.initView(running, tail) };
+    if (comptime F.capabilities.init_view) {
+        if (running.core.invocation.source.kind == .callback_read) {
+            return .{ .archive = &.{}, .source = try F.Read.initView(running, tail) };
+        }
     }
     const archive = try materialize(F, running);
     return .{ .archive = archive, .source = try F.Read.init(running, archive, tail) };
@@ -140,7 +142,7 @@ fn writeEngine(comptime F: type, running: *Run) Exception!void {
     var writer = try F.Write.init(running, entries);
     const volume_size = try request.volumeSize(call.request);
     if (volume_size != 0) {
-        if (comptime @hasDecl(F.Write, "volumePlan")) {
+        if (comptime F.capabilities.volume) {
             return split(F, running, &writer, volume_size);
         }
         return error.UnsupportedException;
@@ -154,12 +156,12 @@ fn writeEngine(comptime F: type, running: *Run) Exception!void {
     try resource.requireSink(sink, call, required);
     const target = try resource.SinkTarget.open(
         sink,
-        running.core.workspace,
+        running.core.workspace_state,
         required,
         running.provider(),
         true,
     );
-    const written = if (@hasDecl(F.Write, "encodeSized"))
+    const written = if (comptime F.capabilities.encode_sized)
         try writer.encodeSized(target.output, required)
     else
         try writer.encode(target.output);
@@ -178,7 +180,7 @@ fn split(comptime F: type, running: *Run, writer: *F.Write, volume_size: u64) Ex
     try resource.requireSink(sink, call, total);
     const target = try resource.SinkTarget.open(
         sink,
-        running.core.workspace,
+        running.core.workspace_state,
         total,
         running.provider(),
         true,

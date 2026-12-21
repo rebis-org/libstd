@@ -22,7 +22,7 @@ pub const Hook = *const fn (*Invocation) Exception!void;
 
 pub const Core = struct {
     invocation: *Invocation,
-    workspace: *Workspace,
+    workspace_state: *Workspace,
 
     pub fn requestNode(self: Core) ?*Node {
         return self.invocation.call.request;
@@ -66,5 +66,9 @@ pub const Core = struct {
 
     pub fn commandMask(self: Core) u32 {
         return self.invocation.plan.command_mask;
+    }
+
+    pub fn workspace(self: Core) *Workspace {
+        return self.workspace_state;
     }
 };

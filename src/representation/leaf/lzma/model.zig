@@ -5,6 +5,14 @@ const io = @import("../../../common/primitive/io.zig");
 
 pub const Exception = exception_prim.Exception;
 
+pub fn Carved(comptime Arena: type, comptime T: type) type {
+    return if (Arena == *io.Workspace) T else void;
+}
+
+pub fn markUsed(values: anytype) void {
+    inline for (values) |value| _ = value;
+}
+
 pub const dictionary_min = 1 << 12;
 pub const dictionary_max = 1 << 30;
 
@@ -249,12 +257,14 @@ pub const Probabilities = struct {
         return total;
     }
 
-    pub fn carve(workspace: *io.Workspace) Exception!Probabilities {
-        return .{ .store = try workspace.take(Prob, count()) };
-    }
-
-    pub fn plan(workspace_plan: *io.WorkspacePlan) Exception!void {
-        try workspace_plan.take(Prob, count());
+    pub fn carve(arena: anytype) Exception!Carved(@TypeOf(arena), Probabilities) {
+        const store = try arena.take(Prob, count());
+        if (comptime @TypeOf(arena) == *io.Workspace) {
+            return .{ .store = store };
+        } else {
+            markUsed(.{store});
+            return;
+        }
     }
 
     pub fn reset(self: *Probabilities) void {

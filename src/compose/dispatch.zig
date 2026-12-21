@@ -99,9 +99,13 @@ fn dispatch(envelope: *Call, response: *Node) Exception!void {
         .call = envelope,
         .response = response,
     };
-    defer if (running.plan.workspace_required != 0)
+    surface.dispatchToProfileHook(resolution.profile_id, &running) catch |err| {
+        if (running.plan.workspace_required != 0)
+            diagnostic.workspaceCapacity(envelope, running.plan.workspace_required, running.plan.workspace_available);
+        return err;
+    };
+    if (resolution.is_query and running.plan.workspace_required != 0)
         diagnostic.workspaceCapacity(envelope, running.plan.workspace_required, running.plan.workspace_available);
-    try surface.dispatchToProfileHook(resolution.profile_id, &running);
 }
 
 fn unknownRequiredId(first: ?*Node) ?Id {

@@ -14,6 +14,15 @@ const Limits = kernel_resource.Limits;
 const Resource = kernel_resource.Resource;
 const Exception = vocabulary.Exception;
 
+pub const Capabilities = struct {
+    credential_component: ?[]const u8 = null,
+    materialization: execution.SourceSizing = .size_or_budget,
+    manifest: bool = false,
+    init_view: bool = false,
+    volume: bool = false,
+    encode_sized: bool = false,
+};
+
 pub const Run = struct {
     core: invocation.Core,
     credentials: ?request.Credentials = null,
@@ -55,7 +64,7 @@ fn entryCount(run: Run) usize {
 }
 
 pub fn collect(comptime E: type, comptime fill: anytype, run: *Run) Exception![]const E {
-    const list = try run.core.workspace.take(E, entryCount(run.*));
+    const list = try run.core.workspace_state.take(E, entryCount(run.*));
     var index: usize = 0;
     var cursor = run.requestNode();
     while (cursor) |node| : (cursor = node.next) {

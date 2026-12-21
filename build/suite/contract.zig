@@ -274,7 +274,7 @@ fn checkKernelAuthorities(catalog: Catalog) void {
             check(false, name);
         }
     }
-    check(!kernel.availability.hasPolicy(kernel.catalog.named.tar), "internal-only profile has no availability policy");
+    check(!kernel.availability.hasPolicy(comptime kernel.catalog.idNamed("tar")), "internal-only profile has no availability policy");
 }
 
 fn checkCallbackTokenContract() void {
@@ -367,6 +367,18 @@ pub fn main(init: std.process.Init) !void {
             if (!present and !encode_direction) missing_non_encode = true;
         }
         check(!missing_non_encode, descriptor.name);
+    }
+
+    for (all) |*descriptor| {
+        if (descriptor.volumes == 0) continue;
+        var volumes_param = false;
+        var volume_size_param = false;
+        for (descriptor.parameters) |entry| {
+            if (entry.family == 2 and entry.ordinal == 14) volumes_param = true;
+            if (entry.family == 2 and entry.ordinal == 15) volume_size_param = true;
+        }
+        check(volumes_param, descriptor.name);
+        check(volume_size_param, descriptor.name);
     }
 
     check(kernel.catalog.findByName("absent-component") == null, "absent lookup omitted");

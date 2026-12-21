@@ -259,34 +259,6 @@ pub fn idNamed(comptime name: []const u8) Id {
     return component.id;
 }
 
-pub const named = struct {
-    pub const deflate = idNamed("deflate");
-    pub const gzip = idNamed("gzip");
-    pub const zstd = idNamed("zstd");
-    pub const bzip2 = idNamed("bzip2");
-    pub const lzma = idNamed("lzma");
-    pub const lzma2 = idNamed("lzma2");
-    pub const zlib = idNamed("zlib");
-    pub const lz4 = idNamed("lz4");
-    pub const crc32 = idNamed("crc32");
-    pub const adler32 = idNamed("adler32");
-    pub const xxh32 = idNamed("xxh32");
-    pub const xxh64 = idNamed("xxh64");
-    pub const sha1 = idNamed("sha1");
-    pub const sha256 = idNamed("sha256");
-    pub const hmac_sha1 = idNamed("hmac_sha1");
-    pub const hmac_sha256 = idNamed("hmac_sha256");
-    pub const aes = idNamed("aes");
-    pub const pbkdf2 = idNamed("pbkdf2");
-    pub const zip = idNamed("zip");
-    pub const sevenzip = idNamed("sevenzip");
-    pub const squashfs = idNamed("squashfs");
-    pub const tar = idNamed("tar");
-    pub const test_echo = idNamed("test_echo");
-    pub const test_read = idNamed("test_read");
-    pub const crypto = idNamed("crypto");
-};
-
 const SelectorPair = struct { family: u16, ordinal: u32 };
 
 const selector_pairs = blk: {

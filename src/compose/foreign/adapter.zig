@@ -248,8 +248,10 @@ pub fn make(comptime c: type, comptime symbol: []const u8) Invoke {
 
 fn run(comptime c: type, comptime symbol: []const u8, context: *Invocation) !u32 {
     const previous = active_invocation;
+    const previous_registry = callback_registry;
     active_invocation = context;
     defer active_invocation = previous;
+    defer callback_registry = previous_registry;
     const func = @field(c, symbol);
     const Fn = @TypeOf(func);
     const info = @typeInfo(Fn).@"fn";

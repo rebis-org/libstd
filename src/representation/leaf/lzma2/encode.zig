@@ -3,6 +3,7 @@ const std = @import("std");
 const exception_prim = @import("../../../common/primitive/exception.zig");
 const io = @import("../../../common/primitive/io.zig");
 const measurement = @import("../../../common/primitive/measurement.zig");
+const lzma_model = @import("../lzma/model.zig");
 const lzma = @import("../lzma/onprem.zig");
 const model = @import("model.zig");
 const wire = @import("wire.zig");
@@ -19,11 +20,32 @@ pub fn workspaceSizeBt(dictionary_size: u32) usize {
 
 fn workspaceSizeFor(dictionary_size: u32, match_finder: lzma.MatchFinder) usize {
     const properties = model.widestProperties(dictionary_size);
-    const encoder = if (match_finder == .bt4)
+    var plan = io.WorkspacePlan.init(null);
+    carveWorkspace(&plan, properties) catch return 0;
+    return 2 * encoderScratchSize(properties, match_finder) + plan.cursor + 2 * @alignOf(u16);
+}
+
+const WorkspaceCarve = struct {
+    model_snapshot: []u16,
+    pack_buffer: []u8,
+};
+
+fn carveWorkspace(arena: anytype, properties: lzma.Properties) Exception!lzma_model.Carved(@TypeOf(arena), WorkspaceCarve) {
+    const model_snapshot = try arena.take(u16, lzma.modelProbCount(properties));
+    const pack_buffer = try arena.take(u8, 4 * wire.max_packed);
+    if (comptime @TypeOf(arena) == *io.Workspace) {
+        return .{ .model_snapshot = model_snapshot, .pack_buffer = pack_buffer };
+    } else {
+        lzma_model.markUsed(.{ model_snapshot, pack_buffer });
+        return;
+    }
+}
+
+fn encoderScratchSize(properties: lzma.Properties, match_finder: lzma.MatchFinder) usize {
+    return if (match_finder == .bt4)
         lzma.encodeWorkspaceSizeBt(properties)
     else
         lzma.encodeWorkspaceSize(properties);
-    return 2 * encoder + lzma.modelSize(properties) + 4 * wire.max_packed + 2 * @alignOf(u16);
 }
 
 pub fn encode(input: []const u8, output: []u8, scratch: []u8, options: model.Options) Exception!usize {
@@ -45,17 +67,13 @@ pub fn requiredSize(input: []const u8, scratch: []u8, options: model.Options) Ex
 fn encodeCore(input: []const u8, writer: *std.Io.Writer, scratch: []u8, options: model.Options) Exception!void {
     if (input.len > options.max_work) return error.ResourceException;
     const properties = try model.canonicalProperties(options);
-    const encoder_scratch_size = if (options.match_finder == .bt4)
-        lzma.encodeWorkspaceSizeBt(properties)
-    else
-        lzma.encodeWorkspaceSize(properties);
+    const encoder_scratch_size = encoderScratchSize(properties, options.match_finder);
     if (scratch.len < 2 * encoder_scratch_size) return error.CapacityException;
     const encoder_scratch = scratch[0..encoder_scratch_size];
     const estimate_scratch = scratch[encoder_scratch_size..][0..encoder_scratch_size];
     const remainder = scratch[2 * encoder_scratch_size ..];
     var workspace = try io.Workspace.init(remainder.ptr, remainder.len);
-    const model_snapshot = try workspace.take(u16, lzma.modelProbCount(properties));
-    const pack_buffer = try workspace.take(u8, 4 * wire.max_packed);
+    const carved = try carveWorkspace(&workspace, properties);
 
     var encoder = try lzma.Encoder.init(properties, writer, encoder_scratch, .{
         .properties = properties,
@@ -83,10 +101,10 @@ fn encodeCore(input: []const u8, writer: *std.Io.Writer, scratch: []u8, options:
         const chunk = input[offset..][0..chunk_len];
 
         if (compressible) {
-            var pack_writer = std.Io.Writer.fixed(pack_buffer);
+            var pack_writer = std.Io.Writer.fixed(carved.pack_buffer);
             const snap_state = encoder.state;
             const snap_reps = encoder.reps;
-            encoder.snapshotModel(model_snapshot);
+            encoder.snapshotModel(carved.model_snapshot);
             encoder.setRangeEncoder(lzma.RangeEncoder.init(&pack_writer));
             const send_props = !props_sent;
             if (send_props and !is_first_chunk) encoder.resetModelKeepDictionary();
@@ -106,10 +124,10 @@ fn encodeCore(input: []const u8, writer: *std.Io.Writer, scratch: []u8, options:
                     .packed_size = @intCast(packed_size),
                     .properties = if (send_props) model.shapeOf(properties) else null,
                 });
-                try wire.writeBytes(writer, pack_buffer[0..packed_size]);
+                try wire.writeBytes(writer, carved.pack_buffer[0..packed_size]);
                 props_sent = true;
             } else {
-                encoder.restoreModel(model_snapshot);
+                encoder.restoreModel(carved.model_snapshot);
                 encoder.state = snap_state;
                 encoder.reps = snap_reps;
                 try writeCopyChunk(writer, chunk, is_first_chunk);

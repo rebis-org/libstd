@@ -11,17 +11,31 @@ const Options = model.Options;
 const Prob = model.Prob;
 const Properties = model.Properties;
 
+const DecoderCarve = struct {
+    dictionary: []u8,
+    probabilities: model.Probabilities,
+};
+
+fn carveDecoder(comptime in_place: bool, arena: anytype, properties: Properties, output: []u8) Exception!model.Carved(@TypeOf(arena), DecoderCarve) {
+    const dictionary = if (in_place) output else try arena.take(u8, properties.dictionary_size);
+    const probabilities = try model.Probabilities.carve(arena);
+    if (comptime @TypeOf(arena) == *io.Workspace) {
+        return .{ .dictionary = dictionary, .probabilities = probabilities };
+    } else {
+        model.markUsed(.{ dictionary, probabilities });
+        return;
+    }
+}
+
 pub fn workspaceSize(properties: Properties) usize {
     var plan = io.WorkspacePlan.init(null);
-    plan.take(u8, properties.dictionary_size) catch return 0;
-    model.Probabilities.plan(&plan) catch return 0;
+    carveDecoder(false, &plan, properties, &.{}) catch return 0;
     return plan.required();
 }
 
 pub fn inPlaceWorkspaceSize(properties: Properties) usize {
-    _ = properties;
     var plan = io.WorkspacePlan.init(null);
-    model.Probabilities.plan(&plan) catch return 0;
+    carveDecoder(true, &plan, properties, &.{}) catch return 0;
     return plan.required();
 }
 
@@ -50,12 +64,12 @@ pub fn DecoderOf(comptime slice_input: bool) type {
 
         fn create(comptime in_place: bool, properties: Properties, output: []u8, scratch: []u8) Exception!Self {
             var workspace = try io.Workspace.init(scratch.ptr, scratch.len);
-            const dictionary = if (in_place) output else try workspace.take(u8, properties.dictionary_size);
+            const carved = try carveDecoder(in_place, &workspace, properties, output);
             var self = Self{
                 .properties = properties,
-                .dictionary = dictionary,
+                .dictionary = carved.dictionary,
                 .range_coder = undefined,
-                .probabilities = try model.Probabilities.carve(&workspace),
+                .probabilities = carved.probabilities,
                 .staging_buffer = undefined,
                 .clear_dictionary = !in_place,
             };

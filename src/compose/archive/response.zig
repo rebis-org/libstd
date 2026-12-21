@@ -20,25 +20,6 @@ pub const Info = struct {
     link_name: ?[]const u8 = null,
     encrypted: ?bool = null,
     ready: ?Span = null,
-
-    pub fn from(raw: anytype) Info {
-        const Raw = @TypeOf(raw);
-        var info = Info{ .size = sizeOf(Raw, raw) };
-        if (@hasField(Raw, "name")) info.name = raw.name;
-        if (@hasField(Raw, "modification_time")) info.mtime = raw.modification_time;
-        if (@hasField(Raw, "mtime")) info.mtime = raw.mtime;
-        if (@hasField(Raw, "uid")) info.uid = raw.uid;
-        if (@hasField(Raw, "typeflag")) info.typeflag = raw.typeflag;
-        if (@hasField(Raw, "link_name")) info.link_name = raw.link_name;
-        if (@hasField(Raw, "encrypted")) info.encrypted = raw.encrypted;
-        return info;
-    }
-
-    fn sizeOf(comptime Raw: type, raw: Raw) u64 {
-        if (@hasField(Raw, "size")) return raw.size;
-        if (@hasField(Raw, "uncompressed_size")) return raw.uncompressed_size;
-        @compileError("the entry record carries no size: " ++ @typeName(Raw));
-    }
 };
 
 pub const Span = struct { offset: u64, len: u64 };

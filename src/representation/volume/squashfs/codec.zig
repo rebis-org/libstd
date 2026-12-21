@@ -8,7 +8,7 @@ const xz_grammar = @import("../../grammar/xz/onprem.zig");
 const deflate_seam = @import("../../leaf/deflate/seam.zig");
 const lz4_seam = @import("../../leaf/lz4/seam.zig");
 const lzma_seam = @import("../../leaf/lzma/seam.zig");
-const lzo_seam = @import("../../leaf/lzo/seam.zig");
+const lzo_leaf = @import("../../leaf/lzo/onprem.zig");
 const zstd_seam = @import("../../leaf/zstd/seam.zig");
 const wire = @import("wire.zig");
 
@@ -57,7 +57,7 @@ pub fn inflateBlock(
     switch (compression) {
         compression_gzip => return inflateZlib(payload, out, history),
         compression_lzma => return lzma_grammar.decodeInPlace(payload, out, aux, lzma_seam.default_provider),
-        compression_lzo => return lzo_seam.decodeInPlace(lzo_seam.default_provider, payload, out, &.{}, .{}),
+        compression_lzo => return lzo_leaf.decodeInPlace(payload, out, &.{}, .{}),
         compression_xz => return xz_grammar.decode(payload, out, aux, xz_grammar.default_provider),
         compression_lz4 => return lz4_seam.decompressBlock(lz4_seam.default_provider, payload, out, &.{}) catch |err| return switch (err) {
             error.CapacityException => error.CapacityException,
