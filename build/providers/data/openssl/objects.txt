@@ -21,6 +21,7 @@ crypto/libcommon-lib-der_slh_dsa_key.o
 crypto/libcommon-lib-der_wrap_gen.o
 crypto/libcommon-lib-provider_ctx.o
 crypto/libcommon-lib-provider_err.o
+crypto/libcommon-lib-tls_pad.o
 crypto/libcrypto-lib-a_bitstr.o
 crypto/libcrypto-lib-a_d2i_fp.o
 crypto/libcrypto-lib-a_digest.o
@@ -42,13 +43,13 @@ crypto/libcrypto-lib-a_utctm.o
 crypto/libcrypto-lib-a_utf8.o
 crypto/libcrypto-lib-a_verify.o
 crypto/libcrypto-lib-aes_cbc.o
+crypto/libcrypto-lib-aes_cbc_vaes_intrinsic.o
 crypto/libcrypto-lib-aes_cfb.o
 crypto/libcrypto-lib-aes_core.o
 crypto/libcrypto-lib-aes_ecb.o
 crypto/libcrypto-lib-aes_ige.o
 crypto/libcrypto-lib-aes_misc.o
 crypto/libcrypto-lib-aes_ofb.o
-crypto/libcrypto-lib-aes_vaes512_intrinsics.o
 crypto/libcrypto-lib-aes_wrap.o
 crypto/libcrypto-lib-aligned_alloc.o
 crypto/libcrypto-lib-ameth_lib.o
@@ -56,7 +57,6 @@ crypto/libcrypto-lib-api.o
 crypto/libcrypto-lib-arch.o
 crypto/libcrypto-lib-aria.o
 crypto/libcrypto-lib-array_alloc.o
-crypto/libcrypto-lib-ascon_aead128.o
 crypto/libcrypto-lib-asn_mime.o
 crypto/libcrypto-lib-asn_moid.o
 crypto/libcrypto-lib-asn_mstbl.o
@@ -67,7 +67,6 @@ crypto/libcrypto-lib-asn1_gen.o
 crypto/libcrypto-lib-asn1_item_list.o
 crypto/libcrypto-lib-asn1_lib.o
 crypto/libcrypto-lib-asn1_parse.o
-crypto/libcrypto-lib-asprintf.o
 crypto/libcrypto-lib-asymcipher.o
 crypto/libcrypto-lib-async_err.o
 crypto/libcrypto-lib-async_null.o
@@ -227,7 +226,6 @@ crypto/libcrypto-lib-context.o
 crypto/libcrypto-lib-core_algorithm.o
 crypto/libcrypto-lib-core_fetch.o
 crypto/libcrypto-lib-core_namemap.o
-crypto/libcrypto-lib-core_names.o
 crypto/libcrypto-lib-cpt_err.o
 crypto/libcrypto-lib-cpuid.o
 crypto/libcrypto-lib-crmf_asn.o
@@ -256,7 +254,6 @@ crypto/libcrypto-lib-cversion.o
 crypto/libcrypto-lib-d2i_param.o
 crypto/libcrypto-lib-d2i_pr.o
 crypto/libcrypto-lib-d2i_pu.o
-crypto/libcrypto-lib-dec_b64_avx2.o
 crypto/libcrypto-lib-decoder_err.o
 crypto/libcrypto-lib-decoder_lib.o
 crypto/libcrypto-lib-decoder_meth.o
@@ -409,6 +406,7 @@ crypto/libcrypto-lib-ffc_params.o
 crypto/libcrypto-lib-gcm128.o
 crypto/libcrypto-lib-getenv.o
 crypto/libcrypto-lib-hashfunc.o
+crypto/libcrypto-lib-hashtable.o
 crypto/libcrypto-lib-hmac.o
 crypto/libcrypto-lib-hpke_util.o
 crypto/libcrypto-lib-hpke.o
@@ -579,7 +577,6 @@ crypto/libcrypto-lib-qud_cksm.o
 crypto/libcrypto-lib-quic_vlint.o
 crypto/libcrypto-lib-rand_deprecated.o
 crypto/libcrypto-lib-rand_err.o
-crypto/libcrypto-lib-rand_hash_salt.o
 crypto/libcrypto-lib-rand_key.o
 crypto/libcrypto-lib-rand_lib.o
 crypto/libcrypto-lib-rand_meth.o
@@ -860,7 +857,6 @@ crypto/libdefault-lib-cipher_aria_gcm_hw.o
 crypto/libdefault-lib-cipher_aria_gcm.o
 crypto/libdefault-lib-cipher_aria_hw.o
 crypto/libdefault-lib-cipher_aria.o
-crypto/libdefault-lib-cipher_ascon_aead128.o
 crypto/libdefault-lib-cipher_camellia_hw.o
 crypto/libdefault-lib-cipher_camellia.o
 crypto/libdefault-lib-cipher_chacha20_hw.o
@@ -936,7 +932,6 @@ crypto/libdefault-lib-kdf_legacy_kmgmt.o
 crypto/libdefault-lib-kem_util.o
 crypto/libdefault-lib-kmac_prov.o
 crypto/libdefault-lib-krb5kdf.o
-crypto/libdefault-lib-kt_prov.o
 crypto/libdefault-lib-mac_legacy_kmgmt.o
 crypto/libdefault-lib-mac_legacy_sig.o
 crypto/libdefault-lib-md5_prov.o
@@ -986,7 +981,6 @@ crypto/libdefault-lib-sskdf.o
 crypto/libdefault-lib-ssl3_cbc.o
 crypto/libdefault-lib-test_rng.o
 crypto/libdefault-lib-tls1_prf.o
-crypto/libdefault-lib-turboshake_prov.o
 crypto/libdefault-lib-x942kdf.o
 ssl/libssl-lib-bio_ssl.o
 ssl/libssl-lib-cc_newreno.o

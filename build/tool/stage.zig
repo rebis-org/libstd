@@ -12,6 +12,7 @@ const Specs = [_]support.Spec{
     .{ .flag = "map", .field = "map_path", .required = true },
     .{ .flag = "patch", .field = "patches", .arity = .many },
     .{ .flag = "generated", .field = "generated", .arity = .many },
+    .{ .flag = "exclude", .field = "excludes", .arity = .many },
 };
 
 const Args = struct {
@@ -23,6 +24,7 @@ const Args = struct {
     map_path: []const u8 = "",
     patches: std.ArrayList([]const u8) = .empty,
     generated: std.ArrayList([]const u8) = .empty,
+    excludes: std.ArrayList([]const u8) = .empty,
 };
 
 const Generated = struct { destination: []const u8, source: []const u8 };
@@ -43,7 +45,7 @@ pub fn hostMain(init: std.process.Init, skip: usize) !void {
 
     try verifyVendor(io, allocator, args);
     const archive_bytes = try archive(io, allocator, args);
-    try extract(io, allocator, archive_bytes, output);
+    try extract(io, allocator, archive_bytes, output, args.excludes.items);
     try applyPatches(io, allocator, args, output, init.environ_map);
     try prefixStagedSources(io, allocator, output, identity, &map);
     for (generated) |file| try support.writeFile(io, try support.join(allocator, &.{ output, file.destination }), try support.readFile(io, allocator, file.source, 1 << 20));
@@ -97,7 +99,7 @@ fn memberPath(allocator: std.mem.Allocator, root: []const u8, name: []const u8) 
     return std.Io.Dir.path.join(allocator, &.{ root, name });
 }
 
-fn extract(io: std.Io, allocator: std.mem.Allocator, archive_bytes: []const u8, output: []const u8) !void {
+fn extract(io: std.Io, allocator: std.mem.Allocator, archive_bytes: []const u8, output: []const u8, excludes: []const []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, output);
     var reader = std.Io.Reader.fixed(archive_bytes);
     var name_buffer: [support.max_path_bytes]u8 = undefined;
@@ -107,6 +109,16 @@ fn extract(io: std.Io, allocator: std.mem.Allocator, archive_bytes: []const u8, 
         .link_name_buffer = &link_buffer,
     });
     while (try iterator.next()) |entry| {
+        var excluded = false;
+        for (excludes) |skip| {
+            if (std.mem.eql(u8, entry.name, skip)) excluded = true;
+        }
+        if (excluded) {
+            var buffer: [4096]u8 = undefined;
+            var discarding: std.Io.Writer.Discarding = .init(&buffer);
+            try iterator.streamRemaining(entry, &discarding.writer);
+            continue;
+        }
         const path = try memberPath(allocator, output, entry.name);
         switch (entry.kind) {
             .directory => try std.Io.Dir.cwd().createDirPath(io, path),

@@ -30,7 +30,7 @@ enum {
 	STDK7Z_DATA = -3,
 	STDK7Z_CAPACITY = -4,
 	STDK7Z_FAIL = -5,
-	STDK7Z_CRC = -6
+	STDK7Z_CRC = -6,
 };
 
 Stdk7zArchive *Stdk7zOpen(const void *data, size_t size, int *error_code);

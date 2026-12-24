@@ -1,0 +1,669 @@
+protocol	protocol corpus_01
+protocol	protocol corpus_02
+protocol	protocol corpus_03
+protocol	protocol corpus_04
+protocol	foreign null handle rejected
+protocol	foreign const argument rejected
+protocol	foreign result bound
+protocol	foreign result bound exact
+bound	bound roundtrip corpus_01
+bound	bound roundtrip corpus_02
+bound	bound roundtrip corpus_03
+bound	bound roundtrip corpus_04
+bound	bound capacity corpus_01
+bound	bound capacity corpus_02
+bound	bound capacity corpus_03
+bound	bound capacity corpus_04
+bound	bound limit rejects corpus_01
+bound	bound limit rejects corpus_02
+bound	bound limit rejects corpus_03
+bound	bound limit rejects corpus_04
+bound	bound callback corpus_01
+bound	bound callback corpus_02
+bound	bound callback corpus_03
+bound	bound callback corpus_04
+bound	bound gzip headers corpus_01
+bound	bound gzip headers corpus_02
+bound	bound gzip headers corpus_03
+bound	bound gzip headers corpus_04
+bound	bound produced length corpus_01
+bound	bound produced length corpus_02
+bound	bound produced length corpus_03
+bound	bound produced length corpus_04
+bound	bound pathological
+bound	bound misuse
+boundary	boundary zstd failed in-place decode
+boundary	boundary empty sized callback source
+boundary	boundary empty sized archive source
+boundary	boundary abi type surface
+boundary	boundary foreign version refused
+boundary	boundary foreign unaligned pointer
+boundary	boundary foreign query unsupported rows
+boundary	boundary foreign frame validation
+abi	abi type surface
+boundary	boundary abi version and catalog
+boundary	boundary machine gzip roundtrip
+boundary	boundary machine short read write resume
+boundary	boundary machine malformed plan and handle
+boundary	boundary machine storage shortfall
+boundary	boundary machine plan prefix
+boundary	boundary machine allocator mode
+boundary	boundary machine control close and cancel
+boundary	boundary machine format matrix
+boundary	boundary machine empty source
+boundary	boundary machine resource ceilings
+boundary	boundary machine buffered zstd roundtrip
+boundary	boundary machine buffered matrix a
+boundary	boundary machine buffered matrix b
+boundary	boundary machine buffered special formats
+boundary	boundary machine buffered options probe
+boundary	boundary machine archive tar manifest
+boundary	boundary machine archive zip roundtrip
+boundary	boundary machine archive zip corrupt crc
+boundary	boundary machine archive tar split parts
+boundary	boundary machine archive probe negotiation
+catalog	catalog abi projection
+registry	registry derivation
+api	machine cancellation boundary
+api	machine sequential boundary
+api	session api boundary
+api	session api extended boundary
+api	session short resume boundary
+api	session pending boundary
+interop	stream bidirectional corpus_01
+interop	stream bidirectional corpus_02
+interop	stream bidirectional corpus_03
+interop	stream bidirectional corpus_04
+primitives	primitives vectors
+primitives	primitive digest boundary
+primitives	primitive aes boundary
+primitives	primitive rejection boundary
+primitives	primitive state boundary
+primitives	LEB128 boundary
+checksum	crc32 kernel equivalence corpus_01
+checksum	crc32 kernel equivalence corpus_02
+checksum	crc32 kernel equivalence corpus_03
+checksum	crc32 kernel equivalence corpus_04
+provider	gzip providers agree corpus_01
+provider	gzip providers agree corpus_02
+provider	gzip providers agree corpus_03
+provider	gzip providers agree corpus_04
+provider	zstd providers agree corpus_01
+provider	zstd providers agree corpus_02
+provider	zstd providers agree corpus_03
+provider	zstd providers agree corpus_04
+provider	xz sha256 providers agree corpus_01
+provider	xz sha256 providers agree corpus_02
+provider	xz sha256 providers agree corpus_03
+provider	xz sha256 providers agree corpus_04
+provider	bzip2 providers agree corpus_01
+provider	bzip2 providers agree corpus_02
+provider	bzip2 providers agree corpus_03
+provider	bzip2 providers agree corpus_04
+provider	lz4 providers agree corpus_01
+provider	lz4 providers agree corpus_02
+provider	lz4 providers agree corpus_03
+provider	lz4 providers agree corpus_04
+provider	unserved provider rejected corpus_01
+provider	unserved provider rejected corpus_02
+provider	unserved provider rejected corpus_03
+provider	unserved provider rejected corpus_04
+provider	invalid provider value corpus_01
+provider	invalid provider value corpus_02
+provider	invalid provider value corpus_03
+provider	invalid provider value corpus_04
+provider	vendor provider unavailable
+provider	system provider unavailable
+provider	provider policy matches served modules
+provider	onprem-only policy rejects external providers
+provider	provider session partial open closes once
+transform	deflate roundtrip corpus_01
+transform	deflate roundtrip corpus_02
+transform	deflate roundtrip corpus_03
+transform	deflate roundtrip corpus_04
+transform	deflate optimal corpus_01
+transform	deflate optimal corpus_02
+transform	deflate optimal corpus_03
+transform	deflate optimal corpus_04
+transform	gzip roundtrip corpus_01
+transform	gzip roundtrip corpus_02
+transform	gzip roundtrip corpus_03
+transform	gzip roundtrip corpus_04
+transform	gzip engine bounded corpus_01
+transform	gzip engine bounded corpus_02
+transform	gzip engine bounded corpus_03
+transform	gzip engine bounded corpus_04
+transform	gzip optimal corpus_01
+transform	gzip optimal corpus_02
+transform	gzip optimal corpus_03
+transform	gzip optimal corpus_04
+transform	bzip2 roundtrip corpus_01
+transform	bzip2 roundtrip corpus_02
+transform	bzip2 roundtrip corpus_03
+transform	bzip2 roundtrip corpus_04
+transform	bzip2 extras corpus_01
+transform	bzip2 extras corpus_02
+transform	bzip2 extras corpus_03
+transform	bzip2 extras corpus_04
+transform	bzip2 engine bounded corpus_01
+transform	bzip2 engine bounded corpus_02
+transform	bzip2 engine bounded corpus_03
+transform	bzip2 engine bounded corpus_04
+transform	brotli roundtrip corpus_01
+transform	brotli roundtrip corpus_02
+transform	brotli roundtrip corpus_03
+transform	brotli roundtrip corpus_04
+transform	brotli reference decode corpus_01
+transform	brotli reference decode corpus_02
+transform	brotli reference decode corpus_03
+transform	brotli reference decode corpus_04
+transform	brotli engine bounded corpus_01
+transform	brotli engine bounded corpus_02
+transform	brotli engine bounded corpus_03
+transform	brotli engine bounded corpus_04
+transform	gzip extras corpus_01
+transform	gzip extras corpus_02
+transform	gzip extras corpus_03
+transform	gzip extras corpus_04
+transform	gzip large corpus_01
+transform	gzip large corpus_02
+transform	gzip large corpus_03
+transform	gzip large corpus_04
+transform	gzip oracle corpus_01
+transform	gzip oracle corpus_02
+transform	gzip oracle corpus_03
+transform	gzip oracle corpus_04
+transform	gzip single-pass corpus_01
+transform	gzip single-pass corpus_02
+transform	gzip single-pass corpus_03
+transform	gzip single-pass corpus_04
+transform	lzo roundtrip corpus_01
+transform	lzo roundtrip corpus_02
+transform	lzo roundtrip corpus_03
+transform	lzo roundtrip corpus_04
+transform	lzo engine bounded corpus_01
+transform	lzo engine bounded corpus_02
+transform	lzo engine bounded corpus_03
+transform	lzo engine bounded corpus_04
+transform	zlib roundtrip corpus_01
+transform	zlib roundtrip corpus_02
+transform	zlib roundtrip corpus_03
+transform	zlib roundtrip corpus_04
+transform	zlib engine bounded corpus_01
+transform	zlib engine bounded corpus_02
+transform	zlib engine bounded corpus_03
+transform	zlib engine bounded corpus_04
+transform	lz4 roundtrip corpus_01
+transform	lz4 roundtrip corpus_02
+transform	lz4 roundtrip corpus_03
+transform	lz4 roundtrip corpus_04
+transform	lz4 engine bounded corpus_01
+transform	lz4 engine bounded corpus_02
+transform	lz4 engine bounded corpus_03
+transform	lz4 engine bounded corpus_04
+transform	zstd seekable roundtrip corpus_01
+transform	zstd seekable roundtrip corpus_02
+transform	zstd seekable roundtrip corpus_03
+transform	zstd seekable roundtrip corpus_04
+transform	lzma2 roundtrip corpus_01
+transform	lzma2 roundtrip corpus_02
+transform	lzma2 roundtrip corpus_03
+transform	lzma2 roundtrip corpus_04
+transform	lzma2 engine bounded corpus_01
+transform	lzma2 engine bounded corpus_02
+transform	lzma2 engine bounded corpus_03
+transform	lzma2 engine bounded corpus_04
+transform	lzma file roundtrip corpus_01
+transform	lzma file roundtrip corpus_02
+transform	lzma file roundtrip corpus_03
+transform	lzma file roundtrip corpus_04
+transform	lzma file engine bounded corpus_01
+transform	lzma file engine bounded corpus_02
+transform	lzma file engine bounded corpus_03
+transform	lzma file engine bounded corpus_04
+transform	lzma engine bounded corpus_01
+transform	lzma engine bounded corpus_02
+transform	lzma engine bounded corpus_03
+transform	lzma engine bounded corpus_04
+transform	zdict train corpus_01
+transform	zdict train corpus_02
+transform	zdict train corpus_03
+transform	zdict train corpus_04
+transform	ppmd roundtrip corpus_01
+transform	ppmd roundtrip corpus_02
+transform	ppmd roundtrip corpus_03
+transform	ppmd roundtrip corpus_04
+transform	ppmd engine bounded corpus_01
+transform	ppmd engine bounded corpus_02
+transform	ppmd engine bounded corpus_03
+transform	ppmd engine bounded corpus_04
+transform	bcj roundtrip corpus_01
+transform	bcj roundtrip corpus_02
+transform	bcj roundtrip corpus_03
+transform	bcj roundtrip corpus_04
+transform	delta roundtrip corpus_01
+transform	delta roundtrip corpus_02
+transform	delta roundtrip corpus_03
+transform	delta roundtrip corpus_04
+transform	bcj2 rejects corpus_01
+transform	bcj2 rejects corpus_02
+transform	bcj2 rejects corpus_03
+transform	bcj2 rejects corpus_04
+transform	bzip2 selector truncation
+transform	bzip2 block crc before publish
+transform	lz4 end repeat
+inflate	raw vs gzip
+inflate	single-pass vs two-pass
+inflate	literal boundaries
+lzma	lzma roundtrip corpus_01
+lzma	lzma roundtrip corpus_02
+lzma	lzma roundtrip corpus_03
+lzma	lzma roundtrip corpus_04
+lzma	lzma file corpus_01
+lzma	lzma file corpus_02
+lzma	lzma file corpus_03
+lzma	lzma file corpus_04
+lzma	lzma2 roundtrip corpus_01
+lzma	lzma2 roundtrip corpus_02
+lzma	lzma2 roundtrip corpus_03
+lzma	lzma2 roundtrip corpus_04
+lzma	lzma large dictionary corpus_01
+lzma	lzma large dictionary corpus_02
+lzma	lzma large dictionary corpus_03
+lzma	lzma large dictionary corpus_04
+lzma	lzma file declared equal
+lzma	lzma file declared equal marker
+lzma	lzma file declared greater
+lzma	lzma file declared sink larger
+lzma	lzma file declared less
+lzma	lzma file source once
+lzma	lzma file marker mode
+lzma	lzma2 empty
+lzma	lzma2 trailing garbage
+lzma	lzma2 single byte
+lzma	lzma2 pack bounds
+lzma	lzma2 bad pack size
+lzma	lzma2 truncated header
+lzma	lzma2 corrupt payload
+lzma	lzma2 incompressible
+lzma	lzma2 multichunk
+lzma	lzma2 midstream reset
+lzma	lzma2 mixed chunks
+lzma	lzma2 copy floor
+lzma	lzma2 oversize restore
+lzma	lzma dictionary cap provisional
+lzma	lzma2 dictionary cap provisional
+lzma	xz dictionary cap confirmed
+lzma	lzma2 scan timing
+lzma	lzma2 one mebibyte dictionary roundtrip
+lzma	lzma2 copy trailing garbage
+lzma	lzma2 copy small sink
+xz	xz roundtrip corpus_01
+xz	xz roundtrip corpus_02
+xz	xz roundtrip corpus_03
+xz	xz roundtrip corpus_04
+xz	xz filters corpus_01
+xz	xz filters corpus_02
+xz	xz filters corpus_03
+xz	xz filters corpus_04
+xz	xz optional corpus_01
+xz	xz optional corpus_02
+xz	xz optional corpus_03
+xz	xz optional corpus_04
+xz	xz encode advanced corpus_01
+xz	xz encode advanced corpus_02
+xz	xz encode advanced corpus_03
+xz	xz encode advanced corpus_04
+xz	xz filter truncation
+zstd	zstd roundtrip corpus_01
+zstd	zstd roundtrip corpus_02
+zstd	zstd roundtrip corpus_03
+zstd	zstd roundtrip corpus_04
+zstd	zstd large corpus_01
+zstd	zstd large corpus_02
+zstd	zstd large corpus_03
+zstd	zstd large corpus_04
+zstd	zstd foreign encode corpus_01
+zstd	zstd foreign encode corpus_02
+zstd	zstd foreign encode corpus_03
+zstd	zstd foreign encode corpus_04
+zstd	zstd foreign validate corpus_01
+zstd	zstd foreign validate corpus_02
+zstd	zstd foreign validate corpus_03
+zstd	zstd foreign validate corpus_04
+zstd	zstd row roundtrip corpus_01
+zstd	zstd row roundtrip corpus_02
+zstd	zstd row roundtrip corpus_03
+zstd	zstd row roundtrip corpus_04
+zstd	zstd row large corpus_01
+zstd	zstd row large corpus_02
+zstd	zstd row large corpus_03
+zstd	zstd row large corpus_04
+zstd	zstd row foreign validate corpus_01
+zstd	zstd row foreign validate corpus_02
+zstd	zstd row foreign validate corpus_03
+zstd	zstd row foreign validate corpus_04
+zstd	zstd corrupt
+zstd	zstd invalid window
+zstd	zstd row engages
+zstd	zstd greedy interop
+zstd	zstd lazy2 interop
+zstd	zstd dp interop
+zstd	zstd entropy early-outs interop
+zstd	zstd nonrepresentable window roundtrip
+zstd	zstd block end encode
+zstd	zstd encoder stack frame
+zstd	zstd window distance bound
+tar	tar entry mode corpus_01
+tar	tar entry mode corpus_02
+tar	tar entry mode corpus_03
+tar	tar entry mode corpus_04
+tar	tar encode advanced corpus_01
+tar	tar encode advanced corpus_02
+tar	tar encode advanced corpus_03
+tar	tar encode advanced corpus_04
+tar	tar sparse
+tar	tar write capability
+tar	tar typeflag default
+zip	zip encrypted corpus_01
+zip	zip encrypted corpus_02
+zip	zip encrypted corpus_03
+zip	zip encrypted corpus_04
+zip	zip data descriptor corpus_01
+zip	zip data descriptor corpus_02
+zip	zip data descriptor corpus_03
+zip	zip data descriptor corpus_04
+zip	zip encrypted provider corpus_01
+zip	zip encrypted provider corpus_02
+zip	zip encrypted provider corpus_03
+zip	zip encrypted provider corpus_04
+zip	zip traditional corpus_01
+zip	zip traditional corpus_02
+zip	zip traditional corpus_03
+zip	zip traditional corpus_04
+zip	zip methods corpus_01
+zip	zip methods corpus_02
+zip	zip methods corpus_03
+zip	zip methods corpus_04
+zip	zip encode methods corpus_01
+zip	zip encode methods corpus_02
+zip	zip encode methods corpus_03
+zip	zip encode methods corpus_04
+zip	zip robustness corpus_01
+zip	zip robustness corpus_02
+zip	zip robustness corpus_03
+zip	zip robustness corpus_04
+zip	zip checksum before publish corpus_01
+zip	zip checksum before publish corpus_02
+zip	zip checksum before publish corpus_03
+zip	zip checksum before publish corpus_04
+zip	zip spanned set corpus_01
+zip	zip spanned set corpus_02
+zip	zip spanned set corpus_03
+zip	zip spanned set corpus_04
+zip	zip metadata corpus_01
+zip	zip metadata corpus_02
+zip	zip metadata corpus_03
+zip	zip metadata corpus_04
+seven_zip	seven_zip decoded corpus_01
+seven_zip	seven_zip decoded corpus_02
+seven_zip	seven_zip decoded corpus_03
+seven_zip	seven_zip decoded corpus_04
+seven_zip	seven_zip checksum before publish corpus_01
+seven_zip	seven_zip checksum before publish corpus_02
+seven_zip	seven_zip checksum before publish corpus_03
+seven_zip	seven_zip checksum before publish corpus_04
+seven_zip	seven_zip coded corpus_01
+seven_zip	seven_zip coded corpus_02
+seven_zip	seven_zip coded corpus_03
+seven_zip	seven_zip coded corpus_04
+seven_zip	seven_zip encode advanced corpus_01
+seven_zip	seven_zip encode advanced corpus_02
+seven_zip	seven_zip encode advanced corpus_03
+seven_zip	seven_zip encode advanced corpus_04
+seven_zip	seven_zip encrypted corpus_01
+seven_zip	seven_zip encrypted corpus_02
+seven_zip	seven_zip encrypted corpus_03
+seven_zip	seven_zip encrypted corpus_04
+seven_zip	seven_zip encrypted provider corpus_01
+seven_zip	seven_zip encrypted provider corpus_02
+seven_zip	seven_zip encrypted provider corpus_03
+seven_zip	seven_zip encrypted provider corpus_04
+seven_zip	seven_zip encoded headers corpus_01
+seven_zip	seven_zip encoded headers corpus_02
+seven_zip	seven_zip encoded headers corpus_03
+seven_zip	seven_zip encoded headers corpus_04
+seven_zip	seven_zip filters corpus_01
+seven_zip	seven_zip filters corpus_02
+seven_zip	seven_zip filters corpus_03
+seven_zip	seven_zip filters corpus_04
+seven_zip	seven_zip solid corpus_01
+seven_zip	seven_zip solid corpus_02
+seven_zip	seven_zip solid corpus_03
+seven_zip	seven_zip solid corpus_04
+seven_zip	seven_zip ppmd corpus_01
+seven_zip	seven_zip ppmd corpus_02
+seven_zip	seven_zip ppmd corpus_03
+seven_zip	seven_zip ppmd corpus_04
+seven_zip	seven_zip strictness corpus_01
+seven_zip	seven_zip strictness corpus_02
+seven_zip	seven_zip strictness corpus_03
+seven_zip	seven_zip strictness corpus_04
+seven_zip	seven_zip ppmd errors
+archive	archive rar write recovery corpus_01
+archive	archive rar write recovery corpus_02
+archive	archive rar write recovery corpus_03
+archive	archive rar write recovery corpus_04
+archive	archive rar volume set corpus_01
+archive	archive rar volume set corpus_02
+archive	archive rar volume set corpus_03
+archive	archive rar volume set corpus_04
+archive	archive rar write encrypted corpus_01
+archive	archive rar write encrypted corpus_02
+archive	archive rar write encrypted corpus_03
+archive	archive rar write encrypted corpus_04
+archive	archive tar corpus_01
+archive	archive tar corpus_02
+archive	archive tar corpus_03
+archive	archive tar corpus_04
+archive	archive cpio corpus_01
+archive	archive cpio corpus_02
+archive	archive cpio corpus_03
+archive	archive cpio corpus_04
+archive	archive cpio foreign newc corpus_01
+archive	archive cpio foreign newc corpus_02
+archive	archive cpio foreign newc corpus_03
+archive	archive cpio foreign newc corpus_04
+archive	archive cpio foreign odc corpus_01
+archive	archive cpio foreign odc corpus_02
+archive	archive cpio foreign odc corpus_03
+archive	archive cpio foreign odc corpus_04
+archive	archive inspect metadata corpus_01
+archive	archive inspect metadata corpus_02
+archive	archive inspect metadata corpus_03
+archive	archive inspect metadata corpus_04
+archive	archive tar volume set corpus_01
+archive	archive tar volume set corpus_02
+archive	archive tar volume set corpus_03
+archive	archive tar volume set corpus_04
+archive	archive xar corpus_01
+archive	archive xar corpus_02
+archive	archive xar corpus_03
+archive	archive xar corpus_04
+archive	archive xar foreign corpus_01
+archive	archive xar foreign corpus_02
+archive	archive xar foreign corpus_03
+archive	archive xar foreign corpus_04
+archive	archive xip corpus_01
+archive	archive xip corpus_02
+archive	archive xip corpus_03
+archive	archive xip corpus_04
+archive	archive xip manifest corpus_01
+archive	archive xip manifest corpus_02
+archive	archive xip manifest corpus_03
+archive	archive xip manifest corpus_04
+archive	archive wim corpus_01
+archive	archive wim corpus_02
+archive	archive wim corpus_03
+archive	archive wim corpus_04
+archive	archive wim volume set corpus_01
+archive	archive wim volume set corpus_02
+archive	archive wim volume set corpus_03
+archive	archive wim volume set corpus_04
+archive	archive wim foreign corpus_01
+archive	archive wim foreign corpus_02
+archive	archive wim foreign corpus_03
+archive	archive wim foreign corpus_04
+archive	archive wim foreign xpress corpus_01
+archive	archive wim foreign xpress corpus_02
+archive	archive wim foreign xpress corpus_03
+archive	archive wim foreign xpress corpus_04
+archive	archive wim foreign lzx corpus_01
+archive	archive wim foreign lzx corpus_02
+archive	archive wim foreign lzx corpus_03
+archive	archive wim foreign lzx corpus_04
+archive	archive wim foreign lzms corpus_01
+archive	archive wim foreign lzms corpus_02
+archive	archive wim foreign lzms corpus_03
+archive	archive wim foreign lzms corpus_04
+archive	archive iso corpus_01
+archive	archive iso corpus_02
+archive	archive iso corpus_03
+archive	archive iso corpus_04
+archive	archive iso tree corpus_01
+archive	archive iso tree corpus_02
+archive	archive iso tree corpus_03
+archive	archive iso tree corpus_04
+archive	archive iso foreign corpus_01
+archive	archive iso foreign corpus_02
+archive	archive iso foreign corpus_03
+archive	archive iso foreign corpus_04
+archive	archive apfs corpus_01
+archive	archive apfs corpus_02
+archive	archive apfs corpus_03
+archive	archive apfs corpus_04
+archive	archive age corpus_01
+archive	archive age corpus_02
+archive	archive age corpus_03
+archive	archive age corpus_04
+archive	archive age interop corpus_01
+archive	archive age interop corpus_02
+archive	archive age interop corpus_03
+archive	archive age interop corpus_04
+archive	archive dwarfs corpus_01
+archive	archive dwarfs corpus_02
+archive	archive dwarfs corpus_03
+archive	archive dwarfs corpus_04
+archive	archive dwarfs tree corpus_01
+archive	archive dwarfs tree corpus_02
+archive	archive dwarfs tree corpus_03
+archive	archive dwarfs tree corpus_04
+archive	archive dwarfs foreign corpus_01
+archive	archive dwarfs foreign corpus_02
+archive	archive dwarfs foreign corpus_03
+archive	archive dwarfs foreign corpus_04
+archive	archive dwarfs foreign lz4 corpus_01
+archive	archive dwarfs foreign lz4 corpus_02
+archive	archive dwarfs foreign lz4 corpus_03
+archive	archive dwarfs foreign lz4 corpus_04
+archive	archive squashfs corpus_01
+archive	archive squashfs corpus_02
+archive	archive squashfs corpus_03
+archive	archive squashfs corpus_04
+archive	archive squashfs tree corpus_01
+archive	archive squashfs tree corpus_02
+archive	archive squashfs tree corpus_03
+archive	archive squashfs tree corpus_04
+archive	archive squashfs foreign corpus_01
+archive	archive squashfs foreign corpus_02
+archive	archive squashfs foreign corpus_03
+archive	archive squashfs foreign corpus_04
+archive	archive squashfs foreign xz corpus_01
+archive	archive squashfs foreign xz corpus_02
+archive	archive squashfs foreign xz corpus_03
+archive	archive squashfs foreign xz corpus_04
+archive	archive squashfs foreign lzma corpus_01
+archive	archive squashfs foreign lzma corpus_02
+archive	archive squashfs foreign lzma corpus_03
+archive	archive squashfs foreign lzma corpus_04
+archive	archive squashfs foreign lzo corpus_01
+archive	archive squashfs foreign lzo corpus_02
+archive	archive squashfs foreign lzo corpus_03
+archive	archive squashfs foreign lzo corpus_04
+archive	archive squashfs foreign lz4 corpus_01
+archive	archive squashfs foreign lz4 corpus_02
+archive	archive squashfs foreign lz4 corpus_03
+archive	archive squashfs foreign lz4 corpus_04
+archive	archive squashfs foreign zstd corpus_01
+archive	archive squashfs foreign zstd corpus_02
+archive	archive squashfs foreign zstd corpus_03
+archive	archive squashfs foreign zstd corpus_04
+archive	archive zip corpus_01
+archive	archive zip corpus_02
+archive	archive zip corpus_03
+archive	archive zip corpus_04
+archive	archive rar corpus_01
+archive	archive rar corpus_02
+archive	archive rar corpus_03
+archive	archive rar corpus_04
+rar	rar
+rar	rar official
+rar	rar encrypted
+rar	rar encrypted provider
+rar	rar ppm
+archive	archive apfs large omap
+archive	archive apfs reserved kind
+archive	archive dwarfs zstd payload
+archive	archive iso alias expansion
+archive	archive volumes depth boundary
+archive	archive volumes depth overflow
+archive	archive dwarfs consecutive reads
+archive	archive iso directory cycle
+archive	archive volume write tree
+archive	archive xar malformed names
+archive	archive xar checksum tamper
+archive	archive xip small callback
+archive	archive wim wrapped metadata
+archive	archive wim blob tamper
+archive	archive cpio checksum before publish
+archive	archive xar extracted checksum before publish
+archive	archive age count header mac
+archive	archive split empty part list
+archive	archive pkg gzip
+archive	archive pkg stored
+archive	archive pkg xz
+archive	archive rar ordinal
+archive	archive zip ordinal
+archive	archive read produced
+archive	archive located ordinal mismatch
+rar	rar extra underflow
+rar	rar extra length mismatch
+rar	rar stored size mismatch
+rar	rar5 short output rejected
+rar	rar29 short output rejected
+rar	rar window distance zero fill
+rar	rar option algorithm
+rar	rar option header encode
+rar	rar writer name validation
+rar	rar writer provider
+containers	zlib roundtrip corpus_01
+containers	zlib roundtrip corpus_02
+containers	zlib roundtrip corpus_03
+containers	zlib roundtrip corpus_04
+containers	lz4 roundtrip corpus_01
+containers	lz4 roundtrip corpus_02
+containers	lz4 roundtrip corpus_03
+containers	lz4 roundtrip corpus_04
+containers	lz4 hc roundtrip corpus_01
+containers	lz4 hc roundtrip corpus_02
+containers	lz4 hc roundtrip corpus_03
+containers	lz4 hc roundtrip corpus_04
+containers	zstd seekable corpus_01
+containers	zstd seekable corpus_02
+containers	zstd seekable corpus_03
+containers	zstd seekable corpus_04
+containers	zdict train corpus_01
+containers	zdict train corpus_02
+containers	zdict train corpus_03
+containers	zdict train corpus_04
+containers	lz4 output-too-small cause

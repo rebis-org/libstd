@@ -1,0 +1,61 @@
+#include "stdk.h"
+
+#ifdef __cplusplus
+#define STDK_PROBE_EMPTY {}
+#else
+#define STDK_PROBE_EMPTY { 0 }
+#endif
+
+static int probe_calls(void)
+{
+	stdk_abi version = STDK_PROBE_EMPTY;
+	stdk_index index = STDK_PROBE_EMPTY;
+	stdk_fault fault = STDK_PROBE_EMPTY;
+	stdk_fault rejected = STDK_PROBE_EMPTY;
+	uint64_t row;
+
+	if (stdk_version(&version, &fault) != STDK_OK)
+		return 1;
+	if (version.header.structure_size != (uint32_t)sizeof version || version.header.kind != STDK_ABI)
+		return 2;
+	if (stdk_catalog(&index, &fault) != STDK_OK)
+		return 3;
+	if (index.header.structure_size != (uint32_t)sizeof index || index.header.kind != STDK_INDEX)
+		return 4;
+	if (index.version != version.catalog || index.count == 0 || index.descriptors == 0)
+		return 5;
+	for (row = 0; row < index.count; row += 1) {
+		if (index.descriptors[row].header.structure_size != (uint32_t)sizeof(stdk_descriptor) ||
+		    index.descriptors[row].header.kind != STDK_DESCRIPTOR)
+			return 6;
+	}
+	if (stdk_version(0, &rejected) != STDK_FAIL || rejected.cause != STDK_CAUSE_CALL)
+		return 7;
+	return 0;
+}
+
+int main(void)
+{
+	stdk_status (*const version)(stdk_abi *, stdk_fault *) = &stdk_version;
+	stdk_status (*const catalog)(stdk_index *, stdk_fault *) = &stdk_catalog;
+	stdk_status (*const probe)(const stdk_plan *, stdk_resolution *, stdk_fault *) = &stdk_probe;
+	stdk_status (*const open)(const stdk_plan *, void *, uint64_t, const stdk_allocator *,
+				 stdk_handle **, stdk_fault *) = &stdk_open;
+	stdk_status (*const advance)(stdk_handle *, stdk_op, stdk_progress *) = &stdk_advance;
+	stdk_status (*const control)(stdk_handle *, stdk_op) = &stdk_control;
+	stdk_status (*const failure)(const stdk_handle *, stdk_fault *) = &stdk_failure;
+	stdk_status (*const entry)(stdk_handle *, stdk_op, stdk_metadata *) = &stdk_entry;
+	stdk_status (*const foreign)(stdk_op, stdk_frame *, stdk_fault *) = &stdk_foreign;
+
+	(void)version;
+	(void)catalog;
+	(void)probe;
+	(void)open;
+	(void)advance;
+	(void)control;
+	(void)failure;
+	(void)entry;
+	(void)foreign;
+@STDK_ABI_PROBE_FIELDS@
+	return probe_calls();
+}

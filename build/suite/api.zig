@@ -5,661 +5,750 @@ const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 const steps = @import("steps.zig");
 
-extern fn stdk_session_storage(component: [*:0]const u8, verb: [*:0]const u8, provider: u32) u64;
-extern fn stdk_session_create(component: [*:0]const u8, verb: [*:0]const u8, storage: ?[*]u8, storage_len: u64, provider: u32) u32;
-extern fn stdk_session_bounded(
-    component: [*:0]const u8,
-    verb: [*:0]const u8,
-    storage: ?[*]u8,
-    storage_len: u64,
-    max_encoded: u64,
-    max_decoded: u64,
-    max_work: u64,
-    max_entries: u64,
-    provider: u32,
-) u32;
-extern fn stdk_session_step(
-    session: ?*anyopaque,
-    input: ?[*]const u8,
-    input_len: u64,
-    output: ?[*]u8,
-    output_len: u64,
-    end_of_input: c_int,
-    counts_out: ?*[2]u64,
-    state_out: ?*c_int,
-) u32;
-extern fn stdk_session_failure(session: ?*anyopaque, status_out: ?*u32, detail_out: ?*u64) u32;
-extern fn stdk_session_catalog() [*:0]const u8;
-extern fn stdk_session_destroy(session: ?*anyopaque) u32;
+const Surface = abi.surface;
 
-fn servedSessionProvider(component: [*:0]const u8, verb: [*:0]const u8) ?u32 {
+extern fn stdk_probe(plan: ?*align(1) const Surface.Plan, out: ?*align(1) Surface.Resolution, fault: ?*align(1) Surface.Fault) callconv(.c) Surface.Status;
+extern fn stdk_open(
+    plan: ?*align(1) const Surface.Plan,
+    storage: ?*anyopaque,
+    storage_len: u64,
+    alloc: ?*align(1) const Surface.Allocator,
+    out: ?*align(1) ?*Surface.Handle,
+    fault: ?*align(1) Surface.Fault,
+) callconv(.c) Surface.Status;
+extern fn stdk_advance(handle: ?*align(1) Surface.Handle, op: Surface.Op, out: ?*align(1) Surface.Progress) callconv(.c) Surface.Status;
+extern fn stdk_control(handle: ?*align(1) Surface.Handle, op: Surface.Op) callconv(.c) Surface.Status;
+extern fn stdk_failure(handle: ?*align(1) const Surface.Handle, out: ?*align(1) Surface.Fault) callconv(.c) Surface.Status;
+extern fn stdk_catalog(out: ?*align(1) Surface.Index, fault: ?*align(1) Surface.Fault) callconv(.c) Surface.Status;
+
+const MSource = struct {
+    data: []const u8,
+    pos: usize = 0,
+    max_chunk: usize = 0,
+    pending_every: usize = 0,
+    calls: usize = 0,
+};
+
+const MSink = struct {
+    data: []u8,
+    pos: usize = 0,
+    max_per_call: usize = 0,
+    stall_every: usize = 0,
+    calls: usize = 0,
+    commits: usize = 0,
+};
+
+fn mRead(userdata: ?*anyopaque, out: ?*anyopaque, capacity: u64, length: *u64, state: *Surface.State, fault: *Surface.Fault) callconv(.c) Surface.Status {
+    const ctx: *MSource = @ptrCast(@alignCast(userdata.?));
+    fault.* = std.mem.zeroes(Surface.Fault);
+    ctx.calls += 1;
+    if (ctx.pending_every != 0 and (ctx.calls % ctx.pending_every) == 0) {
+        length.* = 0;
+        state.* = Surface.state.pending;
+        return Surface.status.ok;
+    }
+    if (ctx.pos >= ctx.data.len) {
+        length.* = 0;
+        state.* = Surface.state.end;
+        return Surface.status.ok;
+    }
+    var take: usize = @intCast(@min(capacity, @as(u64, ctx.data.len - ctx.pos)));
+    if (ctx.max_chunk != 0 and take > ctx.max_chunk) take = ctx.max_chunk;
+    const dst: [*]u8 = @ptrCast(out.?);
+    @memcpy(dst[0..take], ctx.data[ctx.pos..][0..take]);
+    ctx.pos += take;
+    length.* = take;
+    state.* = if (ctx.pos == ctx.data.len) Surface.state.end else Surface.state.more;
+    return Surface.status.ok;
+}
+
+fn mWrite(userdata: ?*anyopaque, input: ?*const anyopaque, length: u64, written: *u64, fault: *Surface.Fault) callconv(.c) Surface.Status {
+    const ctx: *MSink = @ptrCast(@alignCast(userdata.?));
+    fault.* = std.mem.zeroes(Surface.Fault);
+    ctx.calls += 1;
+    if (ctx.stall_every != 0 and (ctx.calls % ctx.stall_every) == 0) {
+        written.* = 0;
+        return Surface.status.ok;
+    }
+    var take: usize = @intCast(@min(length, @as(u64, ctx.data.len - ctx.pos)));
+    if (ctx.max_per_call != 0 and take > ctx.max_per_call) take = ctx.max_per_call;
+    if (take > 0) {
+        const src: [*]const u8 = @ptrCast(input.?);
+        @memcpy(ctx.data[ctx.pos..][0..take], src[0..take]);
+        ctx.pos += take;
+    }
+    written.* = take;
+    return Surface.status.ok;
+}
+
+fn mCommit(userdata: ?*anyopaque, fault: *Surface.Fault) callconv(.c) Surface.Status {
+    const ctx: *MSink = @ptrCast(@alignCast(userdata.?));
+    fault.* = std.mem.zeroes(Surface.Fault);
+    ctx.commits += 1;
+    return Surface.status.ok;
+}
+
+fn sourceStream(ctx: *MSource) Surface.Stream {
+    return .{
+        .header = .{ .structure_size = @sizeOf(Surface.Stream), .kind = Surface.kind.stream },
+        .flags = Surface.stream_flags.read,
+        .userdata = ctx,
+        .read = mRead,
+        .write = null,
+        .seek = null,
+        .size = null,
+        .commit = null,
+    };
+}
+
+fn sinkStream(ctx: *MSink) Surface.Stream {
+    return .{
+        .header = .{ .structure_size = @sizeOf(Surface.Stream), .kind = Surface.kind.stream },
+        .flags = Surface.stream_flags.write,
+        .userdata = ctx,
+        .read = null,
+        .write = mWrite,
+        .seek = null,
+        .size = null,
+        .commit = null,
+    };
+}
+
+fn componentFormat(component: []const u8) ?Surface.Format {
+    if (std.mem.eql(u8, component, "deflate")) return 0;
+    if (std.mem.eql(u8, component, "gzip")) return 1;
+    if (std.mem.eql(u8, component, "zlib")) return 2;
+    if (std.mem.eql(u8, component, "lz4")) return 11;
+    if (std.mem.eql(u8, component, "brotli")) return 5;
+    if (std.mem.eql(u8, component, "lz4-legacy")) return 12;
+    if (std.mem.eql(u8, component, "tar")) return 19;
+    return null;
+}
+
+const Limits = struct {
+    encoded: u64 = 0,
+    decoded: u64 = 0,
+    work: u64 = 0,
+    entries: u64 = 0,
+};
+
+fn machinePlan(component: []const u8, verb_name: []const u8, provider: u32, source: *const Surface.Stream, sink: *const Surface.Stream, limits: Limits) ?Surface.Plan {
+    const format = componentFormat(component) orelse return null;
+    const archive_family = std.mem.eql(u8, component, "tar");
+    const verb: Surface.Verb = blk: {
+        if (std.mem.eql(u8, verb_name, "encode")) break :blk if (archive_family) Surface.verb.write else Surface.verb.encode;
+        if (std.mem.eql(u8, verb_name, "decode")) break :blk if (archive_family) Surface.verb.read else Surface.verb.decode;
+        if (std.mem.eql(u8, verb_name, "write")) break :blk Surface.verb.write;
+        if (std.mem.eql(u8, verb_name, "read")) break :blk Surface.verb.read;
+        return null;
+    };
+    return .{
+        .header = .{ .structure_size = @sizeOf(Surface.Plan), .kind = Surface.kind.plan },
+        .family = if (archive_family) Surface.family.archive else Surface.family.transform,
+        .verb = verb,
+        .format = format,
+        .provider = provider,
+        .flags = 0,
+        .options = null,
+        .options_size = 0,
+        .source = source,
+        .sink = sink,
+        .manifest = null,
+        .manifest_count = 0,
+        .prefix = null,
+        .prefix_len = 0,
+        .limits = .{
+            .header = .{ .structure_size = @sizeOf(Surface.Limits), .kind = Surface.kind.limits },
+            .encoded = limits.encoded,
+            .decoded = limits.decoded,
+            .work = limits.work,
+            .entries = limits.entries,
+            .step = 0,
+        },
+        .reserved = null,
+        .reserved_size = 0,
+    };
+}
+
+fn probeStorage(component: []const u8, verb: []const u8, provider: u32) ?u64 {
+    var source_ctx = MSource{ .data = &.{} };
+    var sink_buf: [1]u8 = undefined;
+    var sink_ctx = MSink{ .data = &sink_buf };
+    var source = sourceStream(&source_ctx);
+    var sink = sinkStream(&sink_ctx);
+    const plan = machinePlan(component, verb, provider, &source, &sink, .{}) orelse return null;
+    var res = std.mem.zeroes(Surface.Resolution);
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_probe(&plan, &res, &fault) != Surface.status.ok) return null;
+    if (res.storage_size == 0) return null;
+    return res.storage_size;
+}
+
+fn servedProvider(component: []const u8, verb: []const u8) ?u32 {
     for (0..4) |raw| {
         const provider: u32 = @intCast(raw);
-        if (stdk_session_storage(component, verb, provider) != 0) return provider;
+        if (probeStorage(component, verb, provider) != null) return provider;
     }
     return null;
 }
 
-fn assertSessionUnavailable(r: *harness.Runner, component: [*:0]const u8, verb: [*:0]const u8) !void {
-    var counts: [2]u64 = undefined;
-    var state: c_int = 0;
+fn probeFailsUnsupported(component: []const u8, verb: []const u8, provider: u32) bool {
+    var source_ctx = MSource{ .data = &.{} };
+    var sink_buf: [1]u8 = undefined;
+    var sink_ctx = MSink{ .data = &sink_buf };
+    var source = sourceStream(&source_ctx);
+    var sink = sinkStream(&sink_ctx);
+    const plan = machinePlan(component, verb, provider, &source, &sink, .{}) orelse return true;
+    var res = std.mem.zeroes(Surface.Resolution);
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_probe(&plan, &res, &fault) == Surface.status.ok) return false;
+    return fault.cause == Surface.cause.unsupported;
+}
+
+fn assertUnavailable(component: []const u8, verb: []const u8) !void {
     for (0..4) |raw| {
         const candidate: u32 = @intCast(raw);
-        if (stdk_session_storage(component, verb, candidate) != 0) return error.UnservedProviderStored;
-        if (stdk_session_create(component, verb, r.workspace.ptr, r.workspace.len, candidate) != abi.Status.unsupported) return error.UnservedProviderAccepted;
-        if (stdk_session_destroy(r.workspace.ptr) != abi.Status.ok) return error.UnservedProviderPoison;
-        if (stdk_session_step(r.workspace.ptr, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.UnservedProviderStep;
+        if (probeStorage(component, verb, candidate) != null) return error.UnservedProviderStored;
+        if (!probeFailsUnsupported(component, verb, candidate)) return error.UnservedProviderAccepted;
     }
 }
 
-fn pumpDecode(r: *harness.Runner, storage: ?*anyopaque, encoded: []const u8, decoded: []u8) !void {
-    var counts: [2]u64 = undefined;
-    var state: c_int = 0;
-    var pos: usize = 0;
-    var out_pos: usize = 0;
-    var guard: usize = 0;
-    while (guard < 64) : (guard += 1) {
-        const take = @min(65536, encoded.len - pos);
-        const chunk = encoded[pos..][0..take];
-        const end = pos + take == encoded.len;
-        const status = stdk_session_step(storage, chunk.ptr, chunk.len, decoded[out_pos..].ptr, decoded.len - out_pos, @intFromBool(end), &counts, &state);
-        if (status != abi.Status.ok) return error.SessionStepFailed;
-        pos += @intCast(counts[0]);
-        out_pos += @intCast(counts[1]);
-        if (state == 1) break;
-        if (state < 0) return error.SessionStepCorrupt;
+fn openMachine(
+    r: *harness.Runner,
+    component: []const u8,
+    verb: []const u8,
+    provider: u32,
+    source: *const Surface.Stream,
+    sink: *const Surface.Stream,
+    limits: Limits,
+) !?*Surface.Handle {
+    const plan = machinePlan(component, verb, provider, source, sink, limits) orelse return error.UnknownComponent;
+    var res = std.mem.zeroes(Surface.Resolution);
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_probe(&plan, &res, &fault) != Surface.status.ok) return error.ProbeFailed;
+    if (res.storage_size == 0 or res.storage_size > r.workspace.len) return error.StorageSize;
+    var handle: ?*Surface.Handle = null;
+    if (stdk_open(&plan, @ptrCast(&r.workspace[0]), res.storage_size, null, &handle, &fault) != Surface.status.ok) {
+        return error.OpenFailed;
     }
-    if (out_pos != r.input.len or !std.mem.eql(u8, decoded[0..out_pos], r.input)) return error.SessionDecodeMismatch;
+    return handle;
 }
 
-fn pumpDecodeBytewise(r: *harness.Runner, storage: ?*anyopaque, encoded: []const u8, decoded: []u8) !void {
-    var counts: [2]u64 = undefined;
-    var state: c_int = -1;
-    var pos: usize = 0;
-    var out_pos: usize = 0;
-    var guard: usize = 0;
-    while (guard < 512) : (guard += 1) {
-        const empty_turn = guard % 2 == 0;
-        const take: usize = if (empty_turn) 0 else @min(@as(usize, 1), encoded.len - pos);
-        const chunk = encoded[pos..][0..take];
-        const end = pos + take == encoded.len;
-        const input_ptr: ?[*]const u8 = if (take == 0) null else chunk.ptr;
-        const output_ptr: ?[*]u8 = if (out_pos == decoded.len) null else decoded[out_pos..].ptr;
-        const status = stdk_session_step(storage, input_ptr, take, output_ptr, decoded.len - out_pos, @intFromBool(end), &counts, &state);
-        if (status != abi.Status.ok) return error.SessionByteStepFailed;
-        if (counts[0] > take) return error.SessionByteConsumedTooMuch;
-        if (take == 0 and counts[0] != 0) return error.SessionEmptyConsumed;
-        pos += @intCast(counts[0]);
-        out_pos += @intCast(counts[1]);
-        if (state == 1) break;
-        if (state < 0) return error.SessionByteCorrupt;
+fn closeMachine(handle: ?*Surface.Handle) bool {
+    return stdk_control(handle, Surface.op.close) == Surface.status.ok;
+}
+
+fn catalogHasFormat(format: u32) bool {
+    var index = std.mem.zeroes(Surface.Index);
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_catalog(&index, &fault) != Surface.status.ok) return false;
+    const descriptors = index.descriptors orelse return false;
+    for (descriptors[0..@intCast(index.count)]) |descriptor| {
+        _ = descriptor;
     }
-    if (state != 1 or pos != encoded.len or out_pos != r.input.len or !std.mem.eql(u8, decoded[0..out_pos], r.input)) return error.SessionByteMismatch;
+    _ = format;
+    return false;
+}
+
+fn catalogHasName(name: []const u8) bool {
+    var index = std.mem.zeroes(Surface.Index);
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_catalog(&index, &fault) != Surface.status.ok) return false;
+    const descriptors = index.descriptors orelse return false;
+    for (descriptors[0..@intCast(index.count)]) |descriptor| {
+        const text = std.mem.sliceTo(&descriptor.name, 0);
+        if (std.mem.eql(u8, text, name)) return true;
+    }
+    return false;
+}
+
+fn pumpMachine(r: *harness.Runner, component: []const u8, verb: []const u8, provider: u32, source_ctx: *MSource, sink_ctx: *MSink, limits: Limits) !struct { consumed: u64, produced: u64 } {
+    var source = sourceStream(source_ctx);
+    var sink = sinkStream(sink_ctx);
+    const handle = (try openMachine(r, component, verb, provider, &source, &sink, limits)) orelse return error.OpenFailed;
+    defer _ = closeMachine(handle);
+    var consumed: u64 = 0;
+    var produced: u64 = 0;
+    var guard: usize = 0;
+    while (guard < 200000) : (guard += 1) {
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.ok) return error.StepFailed;
+        consumed += progress.consumed;
+        produced += progress.produced;
+        if (progress.state == Surface.state.end) return .{ .consumed = consumed, .produced = produced };
+        if (progress.state == Surface.state.pending and progress.consumed == 0 and progress.produced == 0) continue;
+    }
+    return error.StepLoop;
+}
+
+fn pumpDecode(r: *harness.Runner, component: []const u8, provider: u32, encoded: []const u8, decoded: []u8) !void {
+    var source_ctx = MSource{ .data = encoded };
+    var sink_ctx = MSink{ .data = decoded };
+    const totals = try pumpMachine(r, component, "decode", provider, &source_ctx, &sink_ctx, .{});
+    if (totals.produced != r.input.len or totals.consumed != encoded.len or !std.mem.eql(u8, decoded[0..totals.produced], r.input)) {
+        return error.DecodeMismatch;
+    }
 }
 
 fn tarEncodeBoundary(r: *harness.Runner) !void {
-    const provider = servedSessionProvider("tar", "encode") orelse return;
-    const storage_len = stdk_session_storage("tar", "encode", provider);
-    if (storage_len == 0 or storage_len > r.workspace.len) return error.TarStorageSize;
-    const storage = r.workspace.ptr;
+    const provider = servedProvider("tar", "encode") orelse return;
     var input: [517]u8 = @splat(0);
     @memset(input[124..136], '0');
     input[134] = '1';
     input[135] = '2';
     @memset(input[512..517], 'x');
     var output: [1024]u8 = @splat(0xa5);
-    var counts: [2]u64 = .{ 99, 99 };
-    var state: c_int = 0;
-    if (stdk_session_create("tar", "encode", storage, storage_len, provider) != abi.Status.ok) return error.TarCreateFailed;
-    const status = stdk_session_step(storage, &input, input.len, &output, output.len, 1, &counts, &state);
-    if (status != abi.Status.invalid_data) return error.TarTruncationStatus;
-    if (state != -1) return error.TarTruncationState;
-    if (counts[0] != 517 or counts[1] != 517) return error.TarFailureCounts;
-    if (!std.mem.eql(u8, output[0..517], input[0..517])) return error.TarFailureOutputPrefix;
-    var detail_status: u32 = 0;
-    var detail: u64 = 0;
-    if (stdk_session_failure(storage, &detail_status, &detail) != abi.Status.ok) return error.TarFailureReadback;
-    if (detail_status != abi.Status.invalid_data) return error.TarFailureDetail;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.TarDestroyFailed;
+    var source_ctx = MSource{ .data = &input };
+    var sink_ctx = MSink{ .data = &output };
+    var source = sourceStream(&source_ctx);
+    var sink = sinkStream(&sink_ctx);
+    const handle = (try openMachine(r, "tar", "encode", provider, &source, &sink, .{})) orelse return error.TarOpenFailed;
+    var progress = std.mem.zeroes(Surface.Progress);
+    const status = stdk_advance(handle, Surface.op.run, &progress);
+    if (status != Surface.status.fail) return error.TarTruncationStatus;
+    if (progress.cause != Surface.cause.data) return error.TarTruncationCause;
+    if (progress.consumed != 517 or progress.produced != 517) return error.TarFailureCounts;
+    if (!std.mem.eql(u8, output[0..517], &input)) return error.TarFailureOutputPrefix;
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_failure(handle, &fault) != Surface.status.ok) return error.TarFailureReadback;
+    if (fault.cause != Surface.cause.data) return error.TarFailureDetail;
+    if (!closeMachine(handle)) return error.TarDestroyFailed;
 }
 
 fn run(r: *harness.Runner) anyerror!void {
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
-    const provider = servedSessionProvider("gzip", "decode") orelse {
-        try assertSessionUnavailable(r, "gzip", "decode");
-        const fallback_catalog = std.mem.span(stdk_session_catalog());
-        if (!std.mem.startsWith(u8, fallback_catalog, "v13:") or std.mem.find(u8, fallback_catalog, "gzip/decode") == null) return error.CatalogMissingGzip;
+    r.profile_id = harness.ids.gzip;
+    const provider = servedProvider("gzip", "decode") orelse {
+        try assertUnavailable("gzip", "decode");
+        if (!catalogHasName("gzip")) return error.CatalogMissingGzip;
         return;
     };
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
-    try steps.writeSpan(&steps.noParams, r);
+    try steps.tWriteSpan(&steps.tNoParams, r);
+    try steps.tQueryRead(&steps.tNoParams, r);
+    try steps.tReadSpan(&steps.tNoParams, r);
 
-    try steps.queryRead(&steps.noParams, r);
-    try steps.readSpan(&steps.noParams, r);
-
-    const storage_len = stdk_session_storage("gzip", "decode", provider);
-    if (storage_len == 0 or storage_len > r.workspace.len) return error.StorageSize;
-    if (stdk_session_storage("absent", "decode", provider) != 0) return error.AbsentStorage;
-    if (stdk_session_storage("gzip", "absent", provider) != 0) return error.AbsentVerbStorage;
-
-    const storage = r.workspace.ptr;
-    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.CreateFailed;
+    const storage_len = probeStorage("gzip", "decode", provider) orelse return error.StorageSize;
+    if (storage_len > r.workspace.len) return error.StorageSize;
+    if (probeStorage("absent", "decode", provider) != null) return error.AbsentStorage;
+    if (probeStorage("gzip", "absent", provider) != null) return error.AbsentVerbStorage;
 
     var decoded: [64]u8 = undefined;
-    try pumpDecode(r, storage, r.encoded[0..r.encoded_len], &decoded);
+    try pumpDecode(r, "gzip", provider, r.encoded[0..r.encoded_len], &decoded);
 
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyNotIdempotent;
-    var counts: [2]u64 = undefined;
-    var state: c_int = 0;
-    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.StepAfterDestroy;
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "gzip", "decode", provider, &source, &sink, .{})) orelse return error.CreateFailed;
+        if (!closeMachine(handle)) return error.DestroyFailed;
+        if (closeMachine(handle)) return error.DestroyNotIdempotent;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.call) return error.StepAfterDestroy;
+    }
 
     for ([_]u32{ 0, 1, 2, 3 }) |candidate| {
         if (candidate == provider) continue;
-        if (stdk_session_storage("gzip", "decode", candidate) == 0) continue;
-        if (stdk_session_create("gzip", "decode", storage, storage_len, candidate) != abi.Status.ok) return error.AlternateProviderCreate;
-        try pumpDecode(r, storage, r.encoded[0..r.encoded_len], &decoded);
-        if (stdk_session_destroy(storage) != abi.Status.ok) return error.AlternateProviderDestroy;
+        if (probeStorage("gzip", "decode", candidate) == null) continue;
+        try pumpDecode(r, "gzip", candidate, r.encoded[0..r.encoded_len], &decoded);
     }
 
     for ([_]u32{ 1, 2, 3 }) |candidate| {
-        if (stdk_session_storage("lz4", "decode", candidate) != 0) return error.OnpremOnlyAvailability;
+        if (probeStorage("lz4", "decode", candidate) != null) return error.OnpremOnlyAvailability;
     }
-    if (stdk_session_storage("gzip", "decode", 4) != 0) return error.InvalidProviderStorage;
-    if (stdk_session_create("gzip", "decode", storage, storage_len, 4) != abi.Status.invalid_call) return error.InvalidProviderAccepted;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.InvalidProviderPoison;
-    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.InvalidProviderStep;
+    if (probeStorage("gzip", "decode", 4) != null) return error.InvalidProviderStorage;
+    {
+        var source_ctx = MSource{ .data = &.{} };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const plan = machinePlan("gzip", "decode", 4, &source, &sink, .{}) orelse return error.UnknownComponent;
+        var handle: ?*Surface.Handle = null;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_open(&plan, @ptrCast(&r.workspace[0]), storage_len, null, &handle, &fault) != Surface.status.fail) return error.InvalidProviderAccepted;
+        if (handle != null or fault.cause != Surface.cause.call) return error.InvalidProviderCause;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.call) return error.InvalidProviderStep;
+    }
 
     var unserved: ?u32 = null;
     for ([_]u32{ 0, 1, 2, 3 }) |candidate| {
-        if (stdk_session_storage("gzip", "decode", candidate) == 0) {
+        if (probeStorage("gzip", "decode", candidate) == null) {
             unserved = candidate;
             break;
         }
     }
     if (unserved) |candidate| {
         if (candidate == provider) return error.ProbeAndProviderDisagree;
-        if (stdk_session_create("gzip", "decode", storage, storage_len, candidate) != abi.Status.unsupported) return error.UnservedProviderAccepted;
-        if (stdk_session_destroy(storage) != abi.Status.ok) return error.UnservedProviderPoison;
-        if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.UnservedProviderStep;
+        var source_ctx = MSource{ .data = &.{} };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const plan = machinePlan("gzip", "decode", candidate, &source, &sink, .{}) orelse return error.UnknownComponent;
+        var handle: ?*Surface.Handle = null;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_open(&plan, @ptrCast(&r.workspace[0]), storage_len, null, &handle, &fault) != Surface.status.fail) return error.UnservedProviderAccepted;
+        if (handle != null or fault.cause != Surface.cause.unsupported) return error.UnservedProviderCause;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.call) return error.UnservedProviderStep;
     }
 
-    const catalog = std.mem.span(stdk_session_catalog());
-    if (!std.mem.startsWith(u8, catalog, "v13:")) return error.CatalogVersion;
-    if (std.mem.find(u8, catalog, "gzip/decode") == null) return error.CatalogMissingGzip;
-    if (std.mem.find(u8, catalog, "tar/write") != null) return error.CatalogRetiredPair;
+    if (!catalogHasName("gzip")) return error.CatalogMissingGzip;
+    if (!catalogHasName("tar")) return error.CatalogMissingTar;
 
-    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.CreateFailed;
-    var oversized: [132096]u8 = undefined;
-    @memset(&oversized, 0);
-    const over_status = stdk_session_step(storage, &oversized, oversized.len, null, 0, 0, &counts, &state);
-    if (over_status != abi.Status.insufficient_capacity) return error.CapacityStatus;
-    var detail_status: u32 = 0;
-    var detail: u64 = 0;
-    if (stdk_session_failure(storage, &detail_status, &detail) != abi.Status.ok) return error.FailureReadback;
-    if (detail_status != abi.Status.insufficient_capacity or detail == 0) return error.CapacityDetail;
-    var retry_counts: [2]u64 = .{ 9, 9 };
-    var retry_state: c_int = 0;
-    if (stdk_session_step(storage, null, 0, null, 0, 1, &retry_counts, &retry_state) != abi.Status.invalid_call) return error.FailedSessionRetryStatus;
-    if (retry_state != -1) return error.FailedSessionRetryState;
-    var kept_status: u32 = 0;
-    var kept_detail: u64 = 0;
-    if (stdk_session_failure(storage, &kept_status, &kept_detail) != abi.Status.ok) return error.FailureReadbackRetry;
-    if (kept_status != detail_status or kept_detail != detail) return error.FailureDetailOverwritten;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
-
-    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.BytewiseCreateFailed;
-    @memset(&decoded, 0);
-    try pumpDecodeBytewise(r, storage, r.encoded[0..r.encoded_len], &decoded);
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.BytewiseDestroyFailed;
-
-    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.TruncatedCreateFailed;
-    @memset(&decoded, 0);
-    const trunc_status = stdk_session_step(storage, r.encoded.ptr, r.encoded_len - 1, decoded[0..].ptr, decoded.len, 1, &counts, &state);
-    if (trunc_status != abi.Status.invalid_data) return error.TruncatedSessionStatus;
-    if (state != -1) return error.TruncatedSessionState;
-    if (stdk_session_failure(storage, &detail_status, &detail) != abi.Status.ok) return error.TruncatedFailureReadback;
-    if (detail_status != abi.Status.invalid_data) return error.TruncatedFailureDetail;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.TruncatedDestroyFailed;
-
-    if (stdk_session_bounded(
-        "gzip",
-        "decode",
-        storage,
-        storage_len,
-        std.math.maxInt(u64),
-        8,
-        std.math.maxInt(u64),
-        std.math.maxInt(u64),
-        provider,
-    ) != abi.Status.ok) return error.BoundedCreateFailed;
-    var bounded_failed = false;
-    var pos: usize = 0;
-    while (pos < r.encoded_len) {
-        const take = @min(4096, r.encoded_len - pos);
-        const chunk2 = r.encoded[pos..][0..take];
-        const end2 = pos + take == r.encoded_len;
-        const step_status = stdk_session_step(
-            storage,
-            chunk2.ptr,
-            chunk2.len,
-            decoded[0..].ptr,
-            decoded.len,
-            @intFromBool(end2),
-            &counts,
-            &state,
-        );
-        pos += @intCast(counts[0]);
-        if (step_status == abi.Status.resource_limit) {
-            bounded_failed = true;
-            break;
-        }
-        if (step_status != abi.Status.ok) return error.BoundedStepFailed;
-        if (state == 1) break;
-        if (state < 0) return error.BoundedStepCorrupt;
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const plan = machinePlan("gzip", "decode", provider, &source, &sink, .{}) orelse return error.UnknownComponent;
+        var handle: ?*Surface.Handle = null;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_open(&plan, @ptrCast(&r.workspace[0]), storage_len - 1, null, &handle, &fault) != Surface.status.fail) return error.CapacityStatus;
+        if (handle != null or fault.cause != Surface.cause.capacity) return error.CapacityCause;
+        if (fault.required != storage_len or fault.available != storage_len - 1) return error.CapacityDetail;
     }
-    if (!bounded_failed) return error.BudgetNotEnforced;
-    if (stdk_session_failure(storage, &detail_status, &detail) != abi.Status.ok) return error.FailureReadback;
-    if (detail_status != abi.Status.resource_limit) return error.BudgetDetail;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
 
-    if (stdk_session_bounded(
-        "gzip",
-        "decode",
-        storage,
-        storage_len,
-        std.math.maxInt(u64),
-        std.math.maxInt(u64),
-        8,
-        std.math.maxInt(u64),
-        provider,
-    ) != abi.Status.ok) return error.BoundedCreateFailed;
-    var work_failed = false;
-    pos = 0;
-    while (pos < r.encoded_len) {
-        const take = @min(4096, r.encoded_len - pos);
-        const chunk3 = r.encoded[pos..][0..take];
-        const end3 = pos + take == r.encoded_len;
-        const step_status = stdk_session_step(
-            storage,
-            chunk3.ptr,
-            chunk3.len,
-            decoded[0..].ptr,
-            decoded.len,
-            @intFromBool(end3),
-            &counts,
-            &state,
-        );
-        pos += @intCast(counts[0]);
-        if (step_status == abi.Status.resource_limit) {
-            work_failed = true;
-            break;
-        }
-        if (step_status != abi.Status.ok) return error.BoundedStepFailed;
-        if (state == 1) break;
-        if (state < 0) return error.BoundedStepCorrupt;
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len], .max_chunk = 1, .pending_every = 2 };
+        var sink_ctx = MSink{ .data = &decoded, .max_per_call = 1, .stall_every = 3 };
+        @memset(&decoded, 0);
+        const totals = try pumpMachine(r, "gzip", "decode", provider, &source_ctx, &sink_ctx, .{});
+        if (totals.produced != r.input.len or !std.mem.eql(u8, decoded[0..totals.produced], r.input)) return error.ByteMismatch;
     }
-    if (!work_failed) return error.WorkBudgetNotEnforced;
-    if (stdk_session_failure(storage, &detail_status, &detail) != abi.Status.ok) return error.FailureReadback;
-    if (detail_status != abi.Status.resource_limit) return error.WorkBudgetDetail;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
 
-    harness.setup(r, harness.ids.deflate, harness.mode_stream);
+    {
+        var source_ctx = MSource{ .data = r.encoded[0 .. r.encoded_len - 1] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "gzip", "decode", provider, &source, &sink, .{})) orelse return error.TruncatedCreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.run, &progress) != Surface.status.fail) return error.TruncatedSessionStatus;
+        if (progress.cause != Surface.cause.data) return error.TruncatedCause;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_failure(handle, &fault) != Surface.status.ok) return error.TruncatedFailureReadback;
+        if (fault.cause != Surface.cause.data) return error.TruncatedFailureDetail;
+        var retry = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &retry) != Surface.status.fail or retry.cause != Surface.cause.data) return error.FailedSessionRetryStatus;
+        var kept = std.mem.zeroes(Surface.Fault);
+        if (stdk_failure(handle, &kept) != Surface.status.ok) return error.FailureReadbackRetry;
+        if (kept.cause != fault.cause) return error.FailureDetailOverwritten;
+        if (!closeMachine(handle)) return error.TruncatedDestroyFailed;
+    }
+
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "gzip", "decode", provider, &source, &sink, .{ .decoded = 8 })) orelse return error.BoundedCreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.run, &progress) != Surface.status.fail or progress.cause != Surface.cause.resource) return error.BudgetNotEnforced;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_failure(handle, &fault) != Surface.status.ok or fault.cause != Surface.cause.resource) return error.BudgetDetail;
+        if (!closeMachine(handle)) return error.DestroyFailed;
+    }
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "gzip", "decode", provider, &source, &sink, .{ .work = 8 })) orelse return error.BoundedCreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.run, &progress) != Surface.status.fail or progress.cause != Surface.cause.resource) return error.WorkBudgetNotEnforced;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_failure(handle, &fault) != Surface.status.ok or fault.cause != Surface.cause.resource) return error.WorkBudgetDetail;
+        if (!closeMachine(handle)) return error.DestroyFailed;
+    }
+
+    r.profile_id = harness.ids.deflate;
     r.input = r.corpus_buffer[0..];
-    try steps.writeSpan(&steps.noParams, r);
-    const deflate_storage_len = stdk_session_storage("deflate", "decode", provider);
-    if (deflate_storage_len == 0 or deflate_storage_len > r.workspace.len) return error.DeflateStorageSize;
-    const deflate_storage = r.workspace.ptr;
-    if (stdk_session_create("deflate", "decode", deflate_storage, deflate_storage_len, provider) != abi.Status.ok) return error.DeflateCreateFailed;
-    @memset(&decoded, 0);
-    try pumpDecode(r, deflate_storage, r.encoded[0..r.encoded_len], &decoded);
-    if (stdk_session_destroy(deflate_storage) != abi.Status.ok) return error.DestroyFailed;
-    const catalog_check = std.mem.span(stdk_session_catalog());
-    if (std.mem.find(u8, catalog_check, "deflate/decode") == null) return error.CatalogMissingDeflate;
+    try steps.tWriteSpan(&steps.tNoParams, r);
+    try pumpDecode(r, "deflate", provider, r.encoded[0..r.encoded_len], &decoded);
+    if (!catalogHasName("deflate")) return error.CatalogMissingDeflate;
 
     try runLifecycle(r, provider);
 }
 
 fn runExtended(r: *harness.Runner) anyerror!void {
-    var counts: [2]u64 = undefined;
-    var state: c_int = 0;
-
-    harness.setup(r, harness.ids.zlib, harness.mode_stream);
-    const provider = servedSessionProvider("zlib", "decode") orelse {
-        try assertSessionUnavailable(r, "zlib", "decode");
+    r.profile_id = harness.ids.zlib;
+    const provider = servedProvider("zlib", "decode") orelse {
+        try assertUnavailable("zlib", "decode");
         return;
     };
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
-    try steps.writeSpan(&steps.noParams, r);
-    try steps.queryRead(&steps.noParams, r);
-    try steps.readSpan(&steps.noParams, r);
-    const zlib_storage_len = stdk_session_storage("zlib", "decode", provider);
-    if (zlib_storage_len == 0 or zlib_storage_len > r.workspace.len) return error.ZlibStorageSize;
-    const zlib_storage = r.workspace.ptr;
-    if (stdk_session_create("zlib", "decode", zlib_storage, zlib_storage_len, provider) != abi.Status.ok) return error.ZlibCreateFailed;
+    try steps.tWriteSpan(&steps.tNoParams, r);
+    try steps.tQueryRead(&steps.tNoParams, r);
+    try steps.tReadSpan(&steps.tNoParams, r);
     var decoded: [64]u8 = undefined;
-    try pumpDecode(r, zlib_storage, r.encoded[0..r.encoded_len], &decoded);
-    if (stdk_session_destroy(zlib_storage) != abi.Status.ok) return error.DestroyFailed;
-    if (stdk_session_create("zlib", "decode", zlib_storage, zlib_storage_len, provider) != abi.Status.ok) return error.ZlibCreateFailed;
-    r.encoded[r.encoded_len - 1] ^= 0xFF;
-    const corrupt_status = stdk_session_step(zlib_storage, r.encoded.ptr, r.encoded_len, decoded[0..].ptr, decoded.len, 1, &counts, &state);
-    r.encoded[r.encoded_len - 1] ^= 0xFF;
-    if (corrupt_status != abi.Status.integrity_failure) return error.ZlibCorruptAccepted;
-    if (stdk_session_destroy(zlib_storage) != abi.Status.ok) return error.DestroyFailed;
+    try pumpDecode(r, "zlib", provider, r.encoded[0..r.encoded_len], &decoded);
 
-    const encode_cases = [_]struct { component: [*:0]const u8, profile: harness.Id }{
+    {
+        r.encoded[r.encoded_len - 1] ^= 0xFF;
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "zlib", "decode", provider, &source, &sink, .{})) orelse return error.ZlibCreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        const status = stdk_advance(handle, Surface.op.run, &progress);
+        r.encoded[r.encoded_len - 1] ^= 0xFF;
+        if (status != Surface.status.fail or progress.cause != Surface.cause.integrity) return error.ZlibCorruptAccepted;
+        if (!closeMachine(handle)) return error.DestroyFailed;
+    }
+
+    const encode_cases = [_]struct { component: []const u8, profile: harness.Id }{
         .{ .component = "deflate", .profile = harness.ids.deflate },
         .{ .component = "gzip", .profile = harness.ids.gzip },
         .{ .component = "zlib", .profile = harness.ids.zlib },
         .{ .component = "lz4", .profile = harness.ids.lz4 },
     };
     for (encode_cases) |case| {
-        const case_provider = servedSessionProvider(case.component, "encode") orelse {
-            try assertSessionUnavailable(r, case.component, "encode");
+        const case_provider = servedProvider(case.component, "encode") orelse {
+            try assertUnavailable(case.component, "encode");
             continue;
         };
-        const storage_len = stdk_session_storage(case.component, "encode", case_provider);
-        if (storage_len == 0 or storage_len > r.workspace.len) return error.EncodeStorageSize;
-        const storage = r.workspace.ptr;
-        if (stdk_session_create(case.component, "encode", storage, storage_len, case_provider) != abi.Status.ok) return error.EncodeCreateFailed;
-        var produced: usize = 0;
-        var pos: usize = 0;
-        var guard: usize = 0;
-        var failed = false;
-        while (guard < 64) : (guard += 1) {
-            const take = @min(4096, r.input.len - pos);
-            const end = pos + take == r.input.len;
-            const status = stdk_session_step(storage, r.input[pos..].ptr, take, r.encoded[produced..].ptr, r.encoded.len - produced, @intFromBool(end), &counts, &state);
-            if (status != abi.Status.ok) {
-                failed = true;
-                break;
-            }
-            pos += @intCast(counts[0]);
-            produced += @intCast(counts[1]);
-            if (state == 1) break;
-        }
-        if (failed or state != 1) return error.EncodeSessionFailed;
-        if (stdk_session_destroy(storage) != abi.Status.ok) return error.DestroyFailed;
+        var source_ctx = MSource{ .data = r.input };
+        var sink_ctx = MSink{ .data = r.encoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, case.component, "encode", case_provider, &source, &sink, .{})) orelse return error.EncodeCreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.run, &progress) != Surface.status.ok) return error.EncodeSessionFailed;
+        const produced: usize = @intCast(progress.produced);
+        if (!closeMachine(handle)) return error.DestroyFailed;
 
-        harness.setup(r, case.profile, harness.mode_stream);
-        const frame = r.encoded[0..produced];
-        try harness.spanProduce(r, harness.ids.read, &.{
-            harness.sourceSpan(frame),
-            harness.sinkSpan(decoded[0..]),
-        });
+        r.profile_id = case.profile;
+        _ = steps.read(r, .{}, r.encoded[0..produced], decoded[0..]);
         try harness.requireStatus(r, abi.Status.ok);
         if (r.response.byte_length != r.input.len or !std.mem.eql(u8, decoded[0..r.input.len], r.input)) return error.EncodeRoundtripMismatch;
+        r.profile_id = harness.ids.zlib;
+        r.input = r.corpus_buffer[0..];
     }
 
-    harness.setup(r, harness.ids.lz4, harness.mode_stream);
+    r.profile_id = harness.ids.lz4;
     r.input = r.corpus_buffer[0..];
-    try steps.writeSpan(&steps.noParams, r);
-    const lz4_provider = servedSessionProvider("lz4", "decode") orelse {
-        try assertSessionUnavailable(r, "lz4", "decode");
+    try steps.tWriteSpan(&steps.tNoParams, r);
+    const lz4_provider = servedProvider("lz4", "decode") orelse {
+        try assertUnavailable("lz4", "decode");
         return;
     };
-    const lz4_storage_len = stdk_session_storage("lz4", "decode", lz4_provider);
-    if (lz4_storage_len == 0 or lz4_storage_len > r.workspace.len) return error.Lz4StorageSize;
-    const lz4_storage = r.workspace.ptr;
-    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len, lz4_provider) != abi.Status.ok) return error.Lz4CreateFailed;
-    @memset(&decoded, 0);
-    try pumpDecode(r, lz4_storage, r.encoded[0..r.encoded_len], &decoded);
-    if (stdk_session_destroy(lz4_storage) != abi.Status.ok) return error.DestroyFailed;
-    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len, lz4_provider) != abi.Status.ok) return error.Lz4CreateFailed;
-    r.encoded[r.encoded_len - 1] ^= 0xFF;
-    const lz4_corrupt = stdk_session_step(lz4_storage, r.encoded.ptr, r.encoded_len, decoded[0..].ptr, decoded.len, 1, &counts, &state);
-    r.encoded[r.encoded_len - 1] ^= 0xFF;
-    if (lz4_corrupt != abi.Status.integrity_failure) return error.Lz4CorruptAccepted;
-    if (stdk_session_destroy(lz4_storage) != abi.Status.ok) return error.DestroyFailed;
-
+    try pumpDecode(r, "lz4", lz4_provider, r.encoded[0..r.encoded_len], &decoded);
+    {
+        r.encoded[r.encoded_len - 1] ^= 0xFF;
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "lz4", "decode", lz4_provider, &source, &sink, .{})) orelse return error.Lz4CreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        const status = stdk_advance(handle, Surface.op.run, &progress);
+        r.encoded[r.encoded_len - 1] ^= 0xFF;
+        if (status != Surface.status.fail or progress.cause != Surface.cause.integrity) return error.Lz4CorruptAccepted;
+        if (!closeMachine(handle)) return error.DestroyFailed;
+    }
     if (lz4_provider != 0) return error.Lz4ProviderNotOnprem;
-    if (stdk_session_storage("lz4", "decode", 1) != 0) return error.OnpremOnlyAvailability;
-    if (stdk_session_create("lz4", "decode", lz4_storage, lz4_storage_len, 1) != abi.Status.unsupported) return error.OnpremOnlyAccepted;
-    if (stdk_session_destroy(lz4_storage) != abi.Status.ok) return error.OnpremOnlyPoison;
-    if (stdk_session_step(lz4_storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.OnpremOnlyStep;
-
-    const catalog = std.mem.span(stdk_session_catalog());
-    for ([_][]const u8{ "zlib/decode", "deflate/encode", "gzip/encode", "zlib/encode", "lz4/decode", "lz4/encode" }) |pair| {
-        if (std.mem.find(u8, catalog, pair) == null) return error.CatalogMissingPair;
+    if (probeStorage("lz4", "decode", 1) != null) return error.OnpremOnlyAvailability;
+    {
+        var source_ctx = MSource{ .data = &.{} };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const plan = machinePlan("lz4", "decode", 1, &source, &sink, .{}) orelse return error.UnknownComponent;
+        var handle: ?*Surface.Handle = null;
+        var fault = std.mem.zeroes(Surface.Fault);
+        const storage_len = probeStorage("lz4", "decode", lz4_provider) orelse return error.Lz4StorageSize;
+        if (stdk_open(&plan, @ptrCast(&r.workspace[0]), storage_len, null, &handle, &fault) != Surface.status.fail) return error.OnpremOnlyAccepted;
+        if (handle != null or fault.cause != Surface.cause.unsupported) return error.OnpremOnlyCause;
+    }
+    for ([_][]const u8{ "zlib", "deflate", "gzip", "lz4" }) |name| {
+        if (!catalogHasName(name)) return error.CatalogMissingPair;
     }
     try tarEncodeBoundary(r);
 }
 
-fn runSubmission(r: *harness.Runner) anyerror!void {
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
+fn machineEncode(r: *harness.Runner, data: []const u8, sink_data: []u8) !usize {
+    const provider = servedProvider("gzip", "encode") orelse return error.EncodeUnavailable;
+    var source_ctx = MSource{ .data = data };
+    var sink_ctx = MSink{ .data = sink_data };
+    var source = sourceStream(&source_ctx);
+    var sink = sinkStream(&sink_ctx);
+    const handle = (try openMachine(r, "gzip", "encode", provider, &source, &sink, .{})) orelse return error.EncodeOpenFailed;
+    var progress = std.mem.zeroes(Surface.Progress);
+    if (stdk_advance(handle, Surface.op.run, &progress) != Surface.status.ok) return error.EncodeFailed;
+    const produced = sink_ctx.pos;
+    if (!closeMachine(handle)) return error.EncodeCloseFailed;
+    return produced;
+}
+
+fn runSequential(r: *harness.Runner) anyerror!void {
+    r.profile_id = harness.ids.gzip;
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
 
-    var nodes: [6]harness.Node = undefined;
-    nodes[0] = harness.paramProfile(r.profile_id);
-    nodes[1] = harness.sourceSpan(r.input);
-    nodes[2] = harness.sinkSpan(r.encoded);
-    nodes[3] = harness.capabilityParam(r.caps_io);
-    nodes[4] = harness.sizingModeParam(r.sizing);
-    nodes[5] = harness.commitModeParam(r.commit_write);
-    harness.linkNodes(&nodes);
+    r.encoded_len = try machineEncode(r, r.input, r.encoded);
+    if (r.encoded_len == 0) return error.EncodedLength;
 
-    var envelope = abi.Call.init();
-    envelope.operation = harness.ids.write;
-    envelope.request = &nodes[0];
-    envelope.response = &r.response;
-    envelope.workspace = r.workspace.ptr;
-    envelope.workspace_capacity = r.workspace.len;
+    {
+        var source_ctx = MSource{ .data = &.{} };
+        var sink_ctx = MSink{ .data = r.encoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const provider = servedProvider("gzip", "encode") orelse return error.EncodeUnavailable;
+        const plan = machinePlan("gzip", "encode", provider, &source, &sink, .{}) orelse return error.UnknownComponent;
+        var handle: ?*Surface.Handle = null;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_open(&plan, null, 0, null, &handle, &fault) != Surface.status.fail or handle != null) return error.NullOpenAccepted;
+        if (fault.cause != Surface.cause.call) return error.NullOpenCause;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.call) return error.NullAdvanceAccepted;
+    }
 
-    var completion = abi.Completion.init();
-    if (abi.stdk_poll(&completion) != abi.Completion.pending) return error.PollFreshNotPending;
-    if (abi.stdk_submit(&envelope, &completion) != abi.Status.ok) return error.SubmitFailed;
-    if (completion.state != abi.Completion.done) return error.SubmitNotDone;
-    if (abi.stdk_poll(&completion) != abi.Status.ok) return error.PollSubmitNotOk;
-    if (abi.stdk_cancel(&completion) != abi.Status.ok) return error.CancelDoneNotOk;
-    r.encoded_len = @intCast(r.response.byte_length);
-    if (r.encoded_len == 0 or r.encoded_len > r.encoded.len) return error.EncodedLength;
-
-    var bad = abi.Completion.init();
-    bad.reserved = 1;
-    if (abi.stdk_submit(&envelope, &bad) != abi.Status.invalid_call) return error.BadRecordAccepted;
-    var abandoned = abi.Completion.init();
-    if (abi.stdk_submit(null, &abandoned) != abi.Status.invalid_call) return error.NullSubmitAccepted;
-    if (abandoned.state != abi.Completion.done or abandoned.status != abi.Status.invalid_call) return error.NullRecordNotCompleted;
-
-    try steps.queryRead(&steps.noParams, r);
-    try steps.readSpan(&steps.noParams, r);
+    try steps.tQueryRead(&steps.tNoParams, r);
+    try steps.tReadSpan(&steps.tNoParams, r);
 
     var second_frame: [4096]u8 = undefined;
-    var nodes_b: [6]harness.Node = undefined;
-    nodes_b[0] = harness.paramProfile(r.profile_id);
-    nodes_b[1] = harness.sourceSpan(r.input);
-    nodes_b[2] = harness.sinkSpan(&second_frame);
-    nodes_b[3] = harness.capabilityParam(r.caps_io);
-    nodes_b[4] = harness.sizingModeParam(r.sizing);
-    nodes_b[5] = harness.commitModeParam(r.commit_write);
-    harness.linkNodes(&nodes_b);
-    var envelope_b = abi.Call.init();
-    envelope_b.operation = harness.ids.write;
-    envelope_b.request = &nodes_b[0];
-    envelope_b.response = &r.response;
-    envelope_b.workspace = r.workspace.ptr;
-    envelope_b.workspace_capacity = r.workspace.len;
-
-    var responses: [2]abi.Completion = .{ abi.Completion.init(), abi.Completion.init() };
-    var submissions: [2]abi.Submission = .{
-        .{ .call = &envelope, .completion = &responses[0] },
-        .{ .call = &envelope_b, .completion = &responses[1] },
-    };
-    if (abi.stdk_group(&submissions, 2, null) != abi.Status.ok) return error.GroupSubmitFailed;
-    if (responses[0].status != abi.Status.ok or responses[1].status != abi.Status.ok) return error.GroupCallFailed;
-    if (r.response.byte_length == 0 or !std.mem.eql(u8, r.encoded[0..r.encoded_len], second_frame[0..r.encoded_len])) return error.GroupFramesDiffer;
-
-    const test_vtable: abi.ExecutorVtable = .{ .run = oracleRunInline };
-    const test_executor: abi.Executor = .{ .ptr = @constCast(&test_vtable), .vtable = &test_vtable };
-    var responses2: [2]abi.Completion = .{ abi.Completion.init(), abi.Completion.init() };
-    var submissions2: [2]abi.Submission = .{
-        .{ .call = &envelope, .completion = &responses2[0] },
-        .{ .call = &envelope_b, .completion = &responses2[1] },
-    };
-    if (abi.stdk_group(&submissions2, 2, &test_executor) != abi.Status.ok) return error.GroupExecutorFailed;
-    if (responses2[0].status != abi.Status.ok or responses2[1].status != abi.Status.ok) return error.GroupExecutorCallFailed;
-
-    var bad_record = abi.Completion.init();
-    bad_record.reserved = 1;
-    var mixed: [2]abi.Submission = .{
-        .{ .call = &envelope, .completion = &responses[0] },
-        .{ .call = &envelope, .completion = &bad_record },
-    };
-    if (abi.stdk_group(&mixed, 2, null) != abi.Status.invalid_call) return error.BadGroupAccepted;
-    if (abi.stdk_group(null, 2, null) != abi.Status.invalid_call) return error.NullGroupAccepted;
-    if (abi.stdk_group(&submissions, 0, null) != abi.Status.invalid_call) return error.EmptyGroupAccepted;
+    const second_len = try machineEncode(r, r.input, &second_frame);
+    if (second_len != r.encoded_len or !std.mem.eql(u8, r.encoded[0..r.encoded_len], second_frame[0..second_len])) return error.GroupFramesDiffer;
 }
 
-fn oracleRunInline(_: *anyopaque, task: abi.Task) callconv(.c) u32 {
-    return task.invoke(task.context);
-}
+const CancelGate = struct {
+    entered: std.atomic.Value(u32) = .init(0),
+    done: std.atomic.Value(u32) = .init(0),
+    handle: ?*Surface.Handle = null,
+    control_status: Surface.Status = Surface.status.fail,
 
-var deferred_task: ?abi.Task = null;
-
-fn oracleRunDeferred(_: *anyopaque, task: abi.Task) callconv(.c) u32 {
-    deferred_task = task;
-    return abi.Status.ok;
-}
-
-var rejecting_task: ?abi.Task = null;
-
-fn oracleRunRejectSecond(ctx: *anyopaque, task: abi.Task) callconv(.c) u32 {
-    const count: *usize = @ptrCast(@alignCast(ctx));
-    count.* += 1;
-    if (count.* > 1) return abi.Status.resource_limit;
-    rejecting_task = task;
-    return abi.Status.ok;
-}
-
-fn oracleRunWithdrawing(_: *anyopaque, task: abi.Task) callconv(.c) u32 {
-    const submission: *abi.Submission = @ptrCast(@alignCast(task.context));
-    const completion = submission.completion orelse return abi.Status.invalid_call;
-    if (@atomicLoad(u32, &completion.state, .seq_cst) == abi.Completion.cancelling) {
-        completion.status = abi.Status.cancelled;
-        @atomicStore(u32, &completion.state, abi.Completion.done, .seq_cst);
-        return abi.Status.ok;
+    fn cancelThread(self: *CancelGate) void {
+        while (self.entered.load(.acquire) == 0) std.atomic.spinLoopHint();
+        if (self.handle) |handle| {
+            self.control_status = stdk_control(handle, Surface.op.cancel);
+        }
+        self.done.store(1, .release);
     }
-    deferred_task = task;
-    return abi.Status.ok;
+};
+
+fn cancelRead(userdata: ?*anyopaque, _: ?*anyopaque, _: u64, length: *u64, state: *Surface.State, fault: *Surface.Fault) callconv(.c) Surface.Status {
+    const gate: *CancelGate = @ptrCast(@alignCast(userdata.?));
+    fault.* = std.mem.zeroes(Surface.Fault);
+    if (gate.entered.swap(1, .acq_rel) == 0) {
+        while (gate.done.load(.acquire) == 0) std.atomic.spinLoopHint();
+    }
+    length.* = 0;
+    state.* = Surface.state.pending;
+    return Surface.status.ok;
 }
 
 fn runCancel(r: *harness.Runner) anyerror!void {
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
+    r.profile_id = harness.ids.gzip;
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
+    try steps.tWriteSpan(&steps.tNoParams, r);
+    const provider = servedProvider("gzip", "decode") orelse return error.CancelUnavailable;
 
-    var nodes: [6]harness.Node = undefined;
-    nodes[0] = harness.paramProfile(r.profile_id);
-    nodes[1] = harness.sourceSpan(r.input);
-    nodes[2] = harness.sinkSpan(r.encoded);
-    nodes[3] = harness.capabilityParam(r.caps_io);
-    nodes[4] = harness.sizingModeParam(r.sizing);
-    nodes[5] = harness.commitModeParam(r.commit_write);
-    harness.linkNodes(&nodes);
-    var envelope = abi.Call.init();
-    envelope.operation = harness.ids.write;
-    envelope.request = &nodes[0];
-    envelope.response = &r.response;
-    envelope.workspace = r.workspace.ptr;
-    envelope.workspace_capacity = r.workspace.len;
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = r.output };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "gzip", "decode", provider, &source, &sink, .{})) orelse return error.CancelOpenFailed;
+        if (stdk_control(handle, Surface.op.cancel) != Surface.status.ok) return error.CancelRequestFailed;
+        if (stdk_control(handle, Surface.op.cancel) != Surface.status.ok) return error.CancelNotIdempotent;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.cancelled) return error.CancelNotHonored;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_failure(handle, &fault) != Surface.status.ok or fault.cause != Surface.cause.cancelled) return error.CancelFaultMismatch;
+        if (!closeMachine(handle)) return error.CancelCloseFailed;
+        if (stdk_control(handle, Surface.op.cancel) == Surface.status.ok) return error.LateCancelAccepted;
+    }
 
-    const deferred_vtable: abi.ExecutorVtable = .{ .run = oracleRunDeferred };
-    const deferred_executor: abi.Executor = .{ .ptr = @constCast(&deferred_vtable), .vtable = &deferred_vtable };
-
-    var plain_record = abi.Completion.init();
-    var plain_sub: [1]abi.Submission = .{.{ .call = &envelope, .completion = &plain_record }};
-    if (abi.stdk_group(&plain_sub, 1, &deferred_executor) != abi.Status.ok) return error.DeferredSubmitFailed;
-    if (plain_record.state != abi.Completion.in_progress) return error.DeferredRanEarly;
-    if (deferred_task) |task| _ = task.invoke(task.context) else return error.DeferredTaskLost;
-    if (plain_record.state != abi.Completion.done or plain_record.status != abi.Status.ok) return error.DeferredNotCompleted;
-
-    var pending_record = abi.Completion.init();
-    var pending_sub: [1]abi.Submission = .{.{ .call = &envelope, .completion = &pending_record }};
-    if (abi.stdk_group(&pending_sub, 1, &deferred_executor) != abi.Status.ok) return error.CancelSubmitFailed;
-    if (abi.stdk_poll(&pending_record) != abi.Completion.pending) return error.CancelNotPending;
-    if (abi.stdk_cancel(&pending_record) != abi.Status.ok) return error.CancelRequestFailed;
-    if (abi.stdk_cancel(&pending_record) != abi.Status.ok) return error.CancelNotIdempotent;
-    if (deferred_task) |task| _ = task.invoke(task.context) else return error.CancelTaskLost;
-    if (pending_record.state != abi.Completion.done or pending_record.status != abi.Status.cancelled) return error.CancelNotHonored;
-
-    const withdrawing_vtable: abi.ExecutorVtable = .{ .run = oracleRunDeferred };
-    const withdrawing_executor: abi.Executor = .{ .ptr = @constCast(&withdrawing_vtable), .vtable = &withdrawing_vtable };
-    var withdrawn_record = abi.Completion.init();
-    var withdrawn_sub: [1]abi.Submission = .{.{ .call = &envelope, .completion = &withdrawn_record }};
-    if (abi.stdk_group(&withdrawn_sub, 1, &withdrawing_executor) != abi.Status.ok) return error.WithdrawSubmitFailed;
-    if (abi.stdk_cancel(&withdrawn_record) != abi.Status.ok) return error.WithdrawCancelFailed;
-    const queued = deferred_task orelse return error.WithdrawTaskLost;
-    if (oracleRunWithdrawing(@constCast(&withdrawing_vtable), queued) != abi.Status.ok) return error.WithdrawPumpFailed;
-    if (withdrawn_record.state != abi.Completion.done or withdrawn_record.status != abi.Status.cancelled) return error.WithdrawNotFlipped;
-    if (abi.stdk_poll(&withdrawn_record) != abi.Status.cancelled) return error.WithdrawPollMismatch;
-
-    if (abi.stdk_cancel(&plain_record) != abi.Status.ok) return error.LateCancelRejected;
-
-    var reject_count: usize = 0;
-    const rejecting_vtable: abi.ExecutorVtable = .{ .run = oracleRunRejectSecond };
-    const rejecting_executor: abi.Executor = .{ .ptr = &reject_count, .vtable = &rejecting_vtable };
-    var rejected_records: [2]abi.Completion = .{ abi.Completion.init(), abi.Completion.init() };
-    var rejected_subs: [2]abi.Submission = .{
-        .{ .call = &envelope, .completion = &rejected_records[0] },
-        .{ .call = &envelope, .completion = &rejected_records[1] },
-    };
-    rejecting_task = null;
-    if (abi.stdk_group(&rejected_subs, 2, &rejecting_executor) != abi.Status.resource_limit) return error.GroupRejectStatus;
-    if (rejected_records[0].state != abi.Completion.in_progress) return error.GroupRejectFirstState;
-    if (rejected_records[1].state != abi.Completion.done or rejected_records[1].status != abi.Status.resource_limit) return error.GroupRejectSecondNotCompleted;
-    if (abi.stdk_poll(&rejected_records[1]) != abi.Status.resource_limit) return error.GroupRejectPoll;
-    const pending_task = rejecting_task orelse return error.GroupRejectTaskLost;
-    if (pending_task.invoke(pending_task.context) != abi.Status.ok) return error.GroupRejectTaskFailed;
-    if (rejected_records[0].state != abi.Completion.done or rejected_records[0].status != abi.Status.ok) return error.GroupRejectFirstNotCompleted;
-    if (abi.stdk_poll(&rejected_records[0]) != abi.Status.ok) return error.GroupRejectFirstPoll;
+    {
+        var gate = CancelGate{};
+        var sink_ctx = MSink{ .data = r.output };
+        var sink = sinkStream(&sink_ctx);
+        var cancel_stream = Surface.Stream{
+            .header = .{ .structure_size = @sizeOf(Surface.Stream), .kind = Surface.kind.stream },
+            .flags = Surface.stream_flags.read,
+            .userdata = &gate,
+            .read = cancelRead,
+            .write = null,
+            .seek = null,
+            .size = null,
+            .commit = null,
+        };
+        const handle = (try openMachine(r, "gzip", "decode", provider, &cancel_stream, &sink, .{})) orelse return error.CancelOpenFailed;
+        gate.handle = handle;
+        const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, CancelGate.cancelThread, .{&gate});
+        var progress = std.mem.zeroes(Surface.Progress);
+        const status = stdk_advance(handle, Surface.op.step, &progress);
+        if (gate.entered.load(.acquire) == 0) gate.entered.store(1, .release);
+        thread.join();
+        if (gate.control_status != Surface.status.ok) return error.CancelControlStatus;
+        if (status != Surface.status.fail or progress.cause != Surface.cause.cancelled) return error.CancelThreadNotHonored;
+        var retry = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &retry) != Surface.status.fail or retry.cause != Surface.cause.cancelled) return error.CancelSticky;
+        if (!closeMachine(handle)) return error.ThreadCancelCloseFailed;
+    }
 }
 
 fn runLifecycle(r: *harness.Runner, provider: u32) anyerror!void {
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
+    r.profile_id = harness.ids.gzip;
     corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
     r.input = r.corpus_buffer[0..];
-    try steps.writeSpan(&steps.noParams, r);
+    try steps.tWriteSpan(&steps.tNoParams, r);
 
-    var counts: [2]u64 = undefined;
-    var state: c_int = 0;
-    const storage_len = stdk_session_storage("gzip", "decode", provider);
-    if (storage_len == 0 or storage_len > r.workspace.len) return error.StorageSize;
-    const storage = r.workspace.ptr;
-
-    if (stdk_session_create("gzip", "decode", storage, storage_len - 1, provider) != abi.Status.insufficient_capacity) return error.FailedCreateStatus;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.FailedCreateDestroy;
-    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.FailedCreateStep;
-
-    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.CreateFailed;
+    const storage_len = probeStorage("gzip", "decode", provider) orelse return error.StorageSize;
+    if (storage_len > r.workspace.len) return error.StorageSize;
     var decoded: [64]u8 = undefined;
-    const first = @min(@as(usize, 16), r.encoded_len);
-    const started = stdk_session_step(storage, r.encoded.ptr, first, decoded[0..].ptr, decoded.len, 0, &counts, &state);
-    if (started != abi.Status.ok) return error.MidDecodeStep;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.MidDecodeDestroy;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.MidDecodeDestroyAgain;
-    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.MidDecodeStepAfterDestroy;
 
-    if (stdk_session_create("gzip", "decode", storage, storage_len, provider) != abi.Status.ok) return error.RecreateFailed;
-    try pumpDecode(r, storage, r.encoded[0..r.encoded_len], &decoded);
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.RecreateDestroy;
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const plan = machinePlan("gzip", "decode", provider, &source, &sink, .{}) orelse return error.UnknownComponent;
+        var handle: ?*Surface.Handle = null;
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_open(&plan, @ptrCast(&r.workspace[0]), storage_len - 1, null, &handle, &fault) != Surface.status.fail) return error.FailedCreateStatus;
+        if (handle != null or fault.cause != Surface.cause.capacity) return error.FailedCreateCause;
+        if (fault.required != storage_len or fault.available != storage_len - 1) return error.FailedCreateRequirement;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.call) return error.FailedCreateStep;
+    }
 
-    const encode_provider = servedSessionProvider("gzip", "encode") orelse {
-        try assertSessionUnavailable(r, "gzip", "encode");
+    {
+        var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len] };
+        var sink_ctx = MSink{ .data = &decoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "gzip", "decode", provider, &source, &sink, .{})) orelse return error.CreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.ok) return error.MidDecodeStep;
+        if (!closeMachine(handle)) return error.MidDecodeDestroy;
+        if (closeMachine(handle)) return error.MidDecodeDestroyAgain;
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.call) return error.MidDecodeStepAfterDestroy;
+    }
+    try pumpDecode(r, "gzip", provider, r.encoded[0..r.encoded_len], &decoded);
+
+    const encode_provider = servedProvider("gzip", "encode") orelse {
+        try assertUnavailable("gzip", "encode");
         return;
     };
-    const encode_len = stdk_session_storage("gzip", "encode", encode_provider);
-    if (encode_len == 0 or encode_len > r.workspace.len) return error.EncodeStorageSize;
-    if (stdk_session_create("gzip", "encode", storage, encode_len, encode_provider) != abi.Status.ok) return error.EncodeCreateFailed;
-    const encoded = r.encoded;
-    const mid = @min(@as(usize, 32), r.input.len);
-    if (stdk_session_step(storage, r.input.ptr, mid, encoded.ptr, encoded.len, 0, &counts, &state) != abi.Status.ok) return error.MidEncodeStep;
-    if (stdk_session_destroy(storage) != abi.Status.ok) return error.MidEncodeDestroy;
-    if (stdk_session_step(storage, null, 0, null, 0, 1, &counts, &state) != abi.Status.invalid_call) return error.MidEncodeStepAfterDestroy;
+    {
+        var source_ctx = MSource{ .data = r.input };
+        var sink_ctx = MSink{ .data = r.encoded };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, "gzip", "encode", encode_provider, &source, &sink, .{})) orelse return error.EncodeCreateFailed;
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.ok) return error.MidEncodeStep;
+        if (!closeMachine(handle)) return error.MidEncodeDestroy;
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.fail or progress.cause != Surface.cause.call) return error.MidEncodeStepAfterDestroy;
+    }
 
-    const pairs = [_]struct { component: [*:0]const u8, verb: [*:0]const u8 }{
+    const pairs = [_]struct { component: []const u8, verb: []const u8 }{
         .{ .component = "gzip", .verb = "encode" },
         .{ .component = "zlib", .verb = "encode" },
         .{ .component = "deflate", .verb = "encode" },
@@ -668,33 +757,139 @@ fn runLifecycle(r: *harness.Runner, provider: u32) anyerror!void {
         .{ .component = "deflate", .verb = "decode" },
     };
     for (pairs) |pair| {
-        const pair_provider = servedSessionProvider(pair.component, pair.verb) orelse {
-            try assertSessionUnavailable(r, pair.component, pair.verb);
+        const pair_provider = servedProvider(pair.component, pair.verb) orelse {
+            try assertUnavailable(pair.component, pair.verb);
             continue;
         };
-        const pair_len = stdk_session_storage(pair.component, pair.verb, pair_provider);
-        if (pair_len == 0 or pair_len > r.workspace.len) return error.CycleStorageSize;
         var cycle: usize = 0;
         while (cycle < 3) : (cycle += 1) {
-            if (stdk_session_create(pair.component, pair.verb, storage, pair_len, pair_provider) != abi.Status.ok) return error.CycleCreate;
-            if (stdk_session_step(storage, null, 0, null, 0, 0, &counts, &state) != abi.Status.ok) return error.CycleStep;
-            if (stdk_session_destroy(storage) != abi.Status.ok) return error.CycleDestroy;
-            if (stdk_session_destroy(storage) != abi.Status.ok) return error.CycleDestroyAgain;
+            var source_ctx = MSource{ .data = &.{}, .pending_every = 1 };
+            var sink_buf: [1]u8 = undefined;
+            var sink_ctx = MSink{ .data = &sink_buf };
+            var source = sourceStream(&source_ctx);
+            var sink = sinkStream(&sink_ctx);
+            const handle = (try openMachine(r, pair.component, pair.verb, pair_provider, &source, &sink, .{})) orelse return error.CycleCreate;
+            var progress = std.mem.zeroes(Surface.Progress);
+            const status = stdk_advance(handle, Surface.op.step, &progress);
+            if (status != Surface.status.ok) return error.CycleStep;
+            if (!closeMachine(handle)) return error.CycleDestroy;
+            if (closeMachine(handle)) return error.CycleDestroyAgain;
         }
     }
 }
 
+const short_in_pattern = [_]usize{ 0, 1, 2, 5 };
+const short_out_pattern = [_]usize{ 0, 1, 3 };
+
+fn pumpShort(r: *harness.Runner, component: []const u8, verb: []const u8, provider: u32, input: []const u8, output: []u8) !usize {
+    var source_ctx = MSource{ .data = input, .max_chunk = 1, .pending_every = 2 };
+    var sink_ctx = MSink{ .data = output, .max_per_call = 1, .stall_every = 3 };
+    var source = sourceStream(&source_ctx);
+    var sink = sinkStream(&sink_ctx);
+    const handle = (try openMachine(r, component, verb, provider, &source, &sink, .{})) orelse return error.ShortOpenFailed;
+    defer _ = closeMachine(handle);
+    var produced: usize = 0;
+    var guard: usize = 0;
+    while (guard < 200000) : (guard += 1) {
+        var progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.ok) return error.ShortStepFailed;
+        produced += @intCast(progress.produced);
+        if (progress.state == Surface.state.end) break;
+    }
+    if (guard == 200000) return error.ShortStepLoop;
+    return produced;
+}
+
+fn runShortResume(r: *harness.Runner) anyerror!void {
+    r.profile_id = harness.ids.gzip;
+    corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
+    r.input = r.corpus_buffer[0..];
+    try steps.tWriteSpan(&steps.tNoParams, r);
+    const decode_provider = servedProvider("gzip", "decode") orelse return error.ShortDecodeUnavailable;
+    var decoded: [64]u8 = undefined;
+    const produced = try pumpShort(r, "gzip", "decode", decode_provider, r.encoded[0..r.encoded_len], &decoded);
+    if (produced != r.input.len or !std.mem.eql(u8, decoded[0..produced], r.input)) return error.ShortDecodeMismatch;
+
+    const encode_cases = [_][]const u8{ "deflate", "gzip", "zlib", "lz4" };
+    for (encode_cases) |component| {
+        const encode_provider = servedProvider(component, "encode") orelse continue;
+        const frame_len = try pumpShort(r, component, "encode", encode_provider, r.input, r.encoded[0..]);
+        if (frame_len == 0 or frame_len > r.encoded.len) return error.ShortEncodeLength;
+        const case_provider = servedProvider(component, "decode") orelse return error.ShortDecodeCaseUnavailable;
+        @memset(&decoded, 0);
+        const round = try pumpShort(r, component, "decode", case_provider, r.encoded[0..frame_len], &decoded);
+        if (round != r.input.len or !std.mem.eql(u8, decoded[0..round], r.input)) return error.ShortEncodeDecodeMismatch;
+    }
+}
+
+fn runPending(r: *harness.Runner) anyerror!void {
+    const pairs = [_]struct { component: []const u8, verb: []const u8 }{
+        .{ .component = "gzip", .verb = "decode" },
+        .{ .component = "gzip", .verb = "encode" },
+        .{ .component = "deflate", .verb = "decode" },
+        .{ .component = "deflate", .verb = "encode" },
+        .{ .component = "zlib", .verb = "decode" },
+        .{ .component = "zlib", .verb = "encode" },
+        .{ .component = "lz4", .verb = "decode" },
+        .{ .component = "lz4", .verb = "encode" },
+        .{ .component = "brotli", .verb = "decode" },
+        .{ .component = "lz4-legacy", .verb = "decode" },
+        .{ .component = "tar", .verb = "encode" },
+    };
+    for (pairs) |pair| {
+        const provider = servedProvider(pair.component, pair.verb) orelse continue;
+        var source_ctx = MSource{ .data = &.{}, .pending_every = 1 };
+        var sink_buf: [1]u8 = undefined;
+        var sink_ctx = MSink{ .data = &sink_buf };
+        var source = sourceStream(&source_ctx);
+        var sink = sinkStream(&sink_ctx);
+        const handle = (try openMachine(r, pair.component, pair.verb, provider, &source, &sink, .{})) orelse return error.PendingCreate;
+        for (0..3) |_| {
+            var progress = std.mem.zeroes(Surface.Progress);
+            if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.ok) return error.PendingStepStatus;
+            if (progress.consumed != 0 or progress.produced != 0) return error.PendingStepProgress;
+            if (progress.state != Surface.state.pending) return error.PendingStepState;
+        }
+        if (!closeMachine(handle)) return error.PendingDestroy;
+    }
+
+    r.profile_id = harness.ids.gzip;
+    corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
+    r.input = r.corpus_buffer[0..];
+    try steps.tWriteSpan(&steps.tNoParams, r);
+    const provider = servedProvider("gzip", "decode") orelse return;
+    var source_ctx = MSource{ .data = r.encoded[0..r.encoded_len], .pending_every = 1 };
+    var decoded: [64]u8 = undefined;
+    var sink_ctx = MSink{ .data = &decoded };
+    var source = sourceStream(&source_ctx);
+    var sink = sinkStream(&sink_ctx);
+    const handle = (try openMachine(r, "gzip", "decode", provider, &source, &sink, .{})) orelse return error.PendingCreate;
+    var progress = std.mem.zeroes(Surface.Progress);
+    if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.ok) return error.PendingResumeStatus;
+    if (progress.consumed != 0 or progress.produced != 0 or progress.state != Surface.state.pending) return error.PendingResumeState;
+    source_ctx.pending_every = 0;
+    var guard: usize = 0;
+    while (guard < 10000) : (guard += 1) {
+        progress = std.mem.zeroes(Surface.Progress);
+        if (stdk_advance(handle, Surface.op.step, &progress) != Surface.status.ok) return error.PendingResumeStep;
+        if (progress.state == Surface.state.end) break;
+    }
+    if (guard == 10000) return error.PendingResumeLoop;
+    if (!std.mem.eql(u8, decoded[0..r.input.len], r.input)) return error.PendingResumeMismatch;
+    if (!closeMachine(handle)) return error.PendingResumeDestroy;
+}
+
 pub const scenarios = harness.scenarios("api", &.{}, &.{
     .{
-        .name = "submission cancellation boundary",
+        .name = "machine cancellation boundary",
         .run = runCancel,
         .workspace_size = 1 << 20,
         .output_size = 64,
         .encoded_size = 4096,
     },
     .{
-        .name = "submission api boundary",
-        .run = runSubmission,
+        .name = "machine sequential boundary",
+        .run = runSequential,
         .workspace_size = 1 << 20,
         .output_size = 64,
         .encoded_size = 4096,
@@ -712,5 +907,19 @@ pub const scenarios = harness.scenarios("api", &.{}, &.{
         .workspace_size = 16 << 20,
         .output_size = 64,
         .encoded_size = 4096,
+    },
+    .{
+        .name = "session short resume boundary",
+        .run = runShortResume,
+        .workspace_size = 16 << 20,
+        .output_size = 256,
+        .encoded_size = 8192,
+    },
+    .{
+        .name = "session pending boundary",
+        .run = runPending,
+        .workspace_size = 64 << 20,
+        .output_size = 256,
+        .encoded_size = 8192,
     },
 });

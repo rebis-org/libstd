@@ -20,6 +20,8 @@ pub const SystemLibraryStatus = struct {
     available: bool,
 };
 
+pub const digest = "8a2bd185422cf98e3155f19b9b10d1a19e276ef6866f51c47194b3058097e83f";
+
 pub fn requiredStatuses() []const SystemLibraryStatus {
     return &.{
         .{ .name = "z", .available = true },

@@ -1,5 +1,8 @@
 const std = @import("std");
 
+pub const foreign_adapter = @import("libstd").assembly.foreign.adapter;
+pub const record = @import("libstd").assembly.formats.types;
+
 pub const Id = extern struct {
     low: u64,
     high: u64,
@@ -18,124 +21,412 @@ pub const Status = struct {
     pub const cancelled: u32 = 9;
 };
 
-pub const node_flag_callback_resource: u32 = 2;
-
-pub const Node = extern struct {
-    structure_size: u32,
-    flags: u32,
-    id: Id,
-    value_low: u64,
-    value_high: u64,
-    bytes: ?[*]u8,
-    byte_capacity: u64,
-    byte_length: u64,
-    child: ?*Node,
-    next: ?*Node,
-    reserved: [2]u64,
-
-    pub fn init() Node {
-        return .{
-            .structure_size = @sizeOf(Node),
-            .flags = 0,
-            .id = .{ .low = 0, .high = 0 },
-            .value_low = 0,
-            .value_high = 0,
-            .bytes = null,
-            .byte_capacity = 0,
-            .byte_length = 0,
-            .child = null,
-            .next = null,
-            .reserved = .{ 0, 0 },
-        };
-    }
-};
-
-pub const Callback = *const fn (call: *Call) callconv(.c) u32;
-
-pub const Call = extern struct {
-    structure_size: u32,
-    flags: u32,
-    operation: Id,
-    request: ?*Node,
-    response: ?*Node,
-    diagnostic: ?*Node,
-    workspace: ?[*]u8,
-    workspace_capacity: u64,
-    callback: ?Callback,
-    callback_context: ?*anyopaque,
-    reserved: [4]u64,
-
-    pub fn init() Call {
-        return .{
-            .structure_size = @sizeOf(Call),
-            .flags = 0,
-            .operation = .{ .low = 0, .high = 0 },
-            .request = null,
-            .response = null,
-            .diagnostic = null,
-            .workspace = null,
-            .workspace_capacity = 0,
-            .callback = null,
-            .callback_context = null,
-            .reserved = .{ 0, 0, 0, 0 },
-        };
-    }
-};
-
-pub extern fn stdk_call(call: *Call) callconv(.c) u32;
-
-pub const Completion = extern struct {
-    structure_size: u32,
-    state: u32,
-    status: u32,
-    reserved: u32,
-
-    pub const in_progress: u32 = 0;
-    pub const done: u32 = 1;
-    pub const cancelling: u32 = 2;
-    pub const pending: u32 = std.math.maxInt(u32);
-
-    pub fn init() Completion {
-        return .{ .structure_size = @sizeOf(Completion), .state = in_progress, .status = 0, .reserved = 0 };
-    }
-};
-
-pub const Submission = extern struct {
-    call: ?*Call,
-    completion: ?*Completion,
-};
-
-pub const Task = extern struct {
-    context: *anyopaque,
-    invoke: *const fn (context: *anyopaque) callconv(.c) u32,
-};
-
-pub const ExecutorVtable = extern struct {
-    run: *const fn (ptr: *anyopaque, task: Task) callconv(.c) u32,
-};
-
-pub const Executor = extern struct {
-    ptr: *anyopaque,
-    vtable: *const ExecutorVtable,
-};
-
-pub extern fn stdk_submit(call: ?*Call, completion: ?*Completion) callconv(.c) u32;
-pub extern fn stdk_group(submissions: ?[*]Submission, count: u64, executor: ?*const Executor) callconv(.c) u32;
-pub extern fn stdk_poll(completion: ?*Completion) callconv(.c) u32;
-pub extern fn stdk_cancel(completion: ?*Completion) callconv(.c) u32;
-
 pub fn isIdEqual(left: Id, right: Id) bool {
     return left.low == right.low and left.high == right.high;
 }
 
 comptime {
-    if (@sizeOf(Completion) != 16) @compileError("stdk_completion layout drifted: the ABI fixes 16 bytes.");
+    if (@sizeOf(Id) != 16) @compileError("id layout drifted: the harness fixes 16 bytes.");
 }
 
-comptime {
-    if (@sizeOf(Id) != 16) @compileError("stdk_id layout drifted: the ABI fixes 16 bytes.");
-    if (@sizeOf(Node) != 96) @compileError("stdk_node layout drifted: the ABI fixes 96 bytes.");
-    if (@sizeOf(Call) != 112) @compileError("stdk_call layout drifted: the ABI fixes 112 bytes.");
-    if (@offsetOf(Call, "operation") != 8) @compileError("stdk_call operation offset drifted: the ABI fixes offset 8.");
-    if (@offsetOf(Node, "id") != 8) @compileError("stdk_node id offset drifted: the ABI fixes offset 8.");
-}
+pub const surface = struct {
+    const Self = @This();
+
+    pub const abi_version: u32 = 1;
+    pub const catalog_version: u32 = 1;
+    pub const op_reserved: u32 = 12;
+    pub const max_name: usize = 32;
+
+    pub const Definition = struct { name: []const u8, value: u32 };
+    pub const Group = struct { prefix: []const u8, definitions: []const Definition };
+
+    pub const Status = u32;
+    pub const Cause = u32;
+    pub const State = u32;
+    pub const Op = u32;
+    pub const Family = u32;
+    pub const Verb = u32;
+    pub const Format = u32;
+
+    pub const status = struct {
+        pub const ok: Self.Status = 0;
+        pub const fail: Self.Status = 1;
+        pub const definitions = [_]Definition{
+            .{ .name = "OK", .value = ok },
+            .{ .name = "FAIL", .value = fail },
+        };
+    };
+
+    pub const cause = struct {
+        pub const none: Cause = 0;
+        pub const call: Cause = 1;
+        pub const data: Cause = 2;
+        pub const unsupported: Cause = 3;
+        pub const capacity: Cause = 4;
+        pub const memory: Cause = 5;
+        pub const integrity: Cause = 6;
+        pub const io: Cause = 7;
+        pub const resource: Cause = 8;
+        pub const internal: Cause = 9;
+        pub const cancelled: Cause = 10;
+        pub const definitions = [_]Definition{
+            .{ .name = "NONE", .value = none },
+            .{ .name = "CALL", .value = call },
+            .{ .name = "DATA", .value = data },
+            .{ .name = "UNSUPPORTED", .value = unsupported },
+            .{ .name = "CAPACITY", .value = capacity },
+            .{ .name = "MEMORY", .value = memory },
+            .{ .name = "INTEGRITY", .value = integrity },
+            .{ .name = "IO", .value = io },
+            .{ .name = "RESOURCE", .value = resource },
+            .{ .name = "INTERNAL", .value = internal },
+            .{ .name = "CANCELLED", .value = cancelled },
+        };
+    };
+
+    pub const state = struct {
+        pub const more: State = 0;
+        pub const end: State = 1;
+        pub const pending: State = 2;
+        pub const definitions = [_]Definition{
+            .{ .name = "MORE", .value = more },
+            .{ .name = "END", .value = end },
+            .{ .name = "PENDING", .value = pending },
+        };
+    };
+
+    pub const op = struct {
+        pub const step: Op = 1;
+        pub const run: Op = 2;
+        pub const cancel: Op = 3;
+        pub const close: Op = 4;
+        pub const count: Op = 5;
+        pub const info: Op = 6;
+        pub const begin: Op = 7;
+        pub const part: Op = 8;
+        pub const version: Op = 9;
+        pub const query: Op = 10;
+        pub const call: Op = 11;
+        pub const definitions = [_]Definition{
+            .{ .name = "STEP", .value = step },
+            .{ .name = "RUN", .value = run },
+            .{ .name = "CANCEL", .value = cancel },
+            .{ .name = "CLOSE", .value = close },
+            .{ .name = "COUNT", .value = count },
+            .{ .name = "INFO", .value = info },
+            .{ .name = "BEGIN", .value = begin },
+            .{ .name = "PART", .value = part },
+            .{ .name = "VERSION", .value = version },
+            .{ .name = "QUERY", .value = query },
+            .{ .name = "CALL", .value = call },
+        };
+    };
+
+    pub const family = struct {
+        pub const transform: Family = 0;
+        pub const archive: Family = 1;
+        pub const volume: Family = 2;
+        pub const primitive: Family = 3;
+        pub const protocol: Family = 4;
+        pub const definitions = [_]Definition{
+            .{ .name = "TRANSFORM", .value = transform },
+            .{ .name = "ARCHIVE", .value = archive },
+            .{ .name = "VOLUME", .value = volume },
+            .{ .name = "PRIMITIVE", .value = primitive },
+            .{ .name = "PROTOCOL", .value = protocol },
+        };
+    };
+
+    pub const verb = struct {
+        pub const none: Verb = 0;
+        pub const encode: Verb = 1;
+        pub const decode: Verb = 2;
+        pub const read: Verb = 4;
+        pub const write: Verb = 8;
+        pub const definitions = [_]Definition{
+            .{ .name = "NONE", .value = none },
+            .{ .name = "ENCODE", .value = encode },
+            .{ .name = "DECODE", .value = decode },
+            .{ .name = "READ", .value = read },
+            .{ .name = "WRITE", .value = write },
+        };
+    };
+
+    pub const provider = struct {
+        pub const onprem: u32 = 0;
+        pub const offprem: u32 = 1;
+        pub const vendor: u32 = 2;
+        pub const system: u32 = 3;
+        pub const definitions = [_]Definition{
+            .{ .name = "ONPREM", .value = onprem },
+            .{ .name = "OFFPREM", .value = offprem },
+            .{ .name = "VENDOR", .value = vendor },
+            .{ .name = "SYSTEM", .value = system },
+        };
+    };
+
+    pub const plan_flags = struct {
+        pub const bounded: u32 = 1;
+        pub const replay: u32 = 2;
+        pub const definitions = [_]Definition{
+            .{ .name = "BOUNDED", .value = bounded },
+            .{ .name = "REPLAY", .value = replay },
+        };
+    };
+
+    pub const stream_flags = struct {
+        pub const read: u32 = 1;
+        pub const write: u32 = 2;
+        pub const seek: u32 = 4;
+        pub const size: u32 = 8;
+        pub const rewind: u32 = 16;
+        pub const commit: u32 = 32;
+        pub const definitions = [_]Definition{
+            .{ .name = "READ", .value = read },
+            .{ .name = "WRITE", .value = write },
+            .{ .name = "SEEK", .value = seek },
+            .{ .name = "SIZE", .value = size },
+            .{ .name = "REWIND", .value = rewind },
+            .{ .name = "COMMIT", .value = commit },
+        };
+    };
+
+    pub const kind = struct {
+        pub const stream: u32 = 1;
+        pub const allocator: u32 = 2;
+        pub const plan: u32 = 3;
+        pub const resolution: u32 = 4;
+        pub const progress: u32 = 5;
+        pub const fault: u32 = 6;
+        pub const metadata: u32 = 7;
+        pub const frame: u32 = 8;
+        pub const index: u32 = 9;
+        pub const descriptor: u32 = 10;
+        pub const abi: u32 = 11;
+        pub const limits: u32 = 12;
+        pub const definitions = [_]Definition{
+            .{ .name = "STREAM", .value = stream },
+            .{ .name = "ALLOCATOR", .value = allocator },
+            .{ .name = "PLAN", .value = plan },
+            .{ .name = "RESOLUTION", .value = resolution },
+            .{ .name = "PROGRESS", .value = progress },
+            .{ .name = "FAULT", .value = fault },
+            .{ .name = "METADATA", .value = metadata },
+            .{ .name = "FRAME", .value = frame },
+            .{ .name = "INDEX", .value = index },
+            .{ .name = "DESCRIPTOR", .value = descriptor },
+            .{ .name = "ABI", .value = abi },
+            .{ .name = "LIMITS", .value = limits },
+        };
+    };
+
+    pub const metadata_flags = struct {
+        pub const name: u32 = 1;
+        pub const link: u32 = 2;
+        pub const size: u32 = 4;
+        pub const mtime: u32 = 8;
+        pub const mode: u32 = 16;
+        pub const uid: u32 = 32;
+        pub const gid: u32 = 64;
+        pub const @"type": u32 = 128;
+        pub const definitions = [_]Definition{
+            .{ .name = "NAME", .value = name },
+            .{ .name = "LINK", .value = link },
+            .{ .name = "SIZE", .value = size },
+            .{ .name = "MTIME", .value = mtime },
+            .{ .name = "MODE", .value = mode },
+            .{ .name = "UID", .value = uid },
+            .{ .name = "GID", .value = gid },
+            .{ .name = "TYPE", .value = @"type" },
+        };
+    };
+
+    pub const typedefs = [_][]const u8{
+        "stdk_status", "stdk_cause", "stdk_state",  "stdk_op",
+        "stdk_family", "stdk_verb",  "stdk_format",
+    };
+
+    pub const groups = [_]Group{
+        .{ .prefix = "STDK_", .definitions = &status.definitions },
+        .{ .prefix = "STDK_CAUSE_", .definitions = &cause.definitions },
+        .{ .prefix = "STDK_", .definitions = &state.definitions },
+        .{ .prefix = "STDK_OP_", .definitions = &op.definitions },
+        .{ .prefix = "STDK_", .definitions = &family.definitions },
+        .{ .prefix = "STDK_VERB_", .definitions = &verb.definitions },
+        .{ .prefix = "STDK_", .definitions = &provider.definitions },
+        .{ .prefix = "STDK_PLAN_", .definitions = &plan_flags.definitions },
+        .{ .prefix = "STDK_STREAM_", .definitions = &stream_flags.definitions },
+        .{ .prefix = "STDK_", .definitions = &kind.definitions },
+        .{ .prefix = "STDK_METADATA_", .definitions = &metadata_flags.definitions },
+    };
+
+    pub const Header = extern struct {
+        structure_size: u32,
+        kind: u32,
+    };
+
+    pub const Stream = extern struct {
+        header: Header,
+        flags: u32,
+        userdata: ?*anyopaque,
+        read: ?*const fn (?*anyopaque, ?*anyopaque, u64, *u64, *State, *Fault) callconv(.c) Self.Status,
+        write: ?*const fn (?*anyopaque, ?*const anyopaque, u64, *u64, *Fault) callconv(.c) Self.Status,
+        seek: ?*const fn (?*anyopaque, i64, u32, *u64, *Fault) callconv(.c) Self.Status,
+        size: ?*const fn (?*anyopaque, *u64, *Fault) callconv(.c) Self.Status,
+        commit: ?*const fn (?*anyopaque, *Fault) callconv(.c) Self.Status,
+    };
+
+    pub const Allocator = extern struct {
+        header: Header,
+        userdata: ?*anyopaque,
+        alloc: ?*const fn (?*anyopaque, u64, u64) callconv(.c) ?*anyopaque,
+        free: ?*const fn (?*anyopaque, ?*anyopaque, u64, u64) callconv(.c) void,
+    };
+
+    pub const Limits = extern struct {
+        header: Header,
+        encoded: u64,
+        decoded: u64,
+        work: u64,
+        entries: u64,
+        step: u64,
+    };
+
+    pub const Plan = extern struct {
+        header: Header,
+        family: Family,
+        verb: Verb,
+        format: Format,
+        provider: u32,
+        flags: u32,
+        options: ?*const anyopaque,
+        options_size: u64,
+        source: ?*const Stream,
+        sink: ?*const Stream,
+        manifest: ?*const Metadata,
+        manifest_count: u64,
+        prefix: ?[*]const u8,
+        prefix_len: u64,
+        limits: Limits,
+        reserved: ?*const anyopaque,
+        reserved_size: u64,
+    };
+
+    pub const Resolution = extern struct {
+        header: Header,
+        family: Family,
+        verb: Verb,
+        format: Format,
+        storage_size: u64,
+        storage_align: u64,
+        prefix_needed: u64,
+    };
+
+    pub const Progress = extern struct {
+        header: Header,
+        state: State,
+        cause: Cause,
+        consumed: u64,
+        produced: u64,
+        entries: u64,
+    };
+
+    pub const Fault = extern struct {
+        header: Header,
+        cause: Cause,
+        format: Format,
+        ordinal: u64,
+        required: u64,
+        available: u64,
+        detail: ?[*]const u8,
+    };
+
+    pub const Metadata = extern struct {
+        header: Header,
+        ordinal: u64,
+        count: u64,
+        name: ?[*]u8,
+        name_capacity: u64,
+        name_length: u64,
+        link: ?[*]u8,
+        link_capacity: u64,
+        link_length: u64,
+        size: u64,
+        mtime: u64,
+        mode: u32,
+        uid: u64,
+        gid: u64,
+        type: u32,
+        flags: u32,
+        sink: ?*Stream,
+        part_index: u64,
+        part_count: u64,
+        part_offset: u64,
+        part_size: u64,
+    };
+
+    pub const Frame = extern struct {
+        header: Header,
+        library: u32,
+        function: u32,
+        arguments: ?[*]const u8,
+        arguments_size: u64,
+        output: ?[*]u8,
+        output_size: u64,
+        diagnostic: ?[*]u8,
+        diagnostic_size: u64,
+        workspace: ?[*]u8,
+        workspace_size: u64,
+        callback: ?*const fn (?*anyopaque, u64, ?[*]const u8, u64, ?[*]u8, u64, ?*u64, ?[*]u8, u64, ?*u64, *Fault) callconv(.c) Self.Status,
+        callback_context: ?*anyopaque,
+    };
+
+    pub const Descriptor = extern struct {
+        header: Header,
+        name: [max_name]u8,
+        family: Family,
+        verbs: u32,
+        option_tags: ?[*]const u32,
+        option_count: u64,
+        capabilities: u32,
+        provider_mask: u32,
+    };
+
+    pub const Index = extern struct {
+        header: Header,
+        version: u32,
+        count: u64,
+        descriptors: ?[*]const Descriptor,
+    };
+
+    pub const Abi = extern struct {
+        header: Header,
+        abi: u32,
+        catalog: u32,
+    };
+
+    pub const Handle = opaque {};
+
+    comptime {
+        if (@sizeOf(usize) == 8) {
+            if (@sizeOf(Header) != 8) @compileError("stdk_header layout drifted.");
+            if (@sizeOf(Stream) != 64) @compileError("stdk_stream layout drifted.");
+            if (@sizeOf(Allocator) != 32) @compileError("stdk_allocator layout drifted.");
+            if (@sizeOf(Limits) != 48) @compileError("stdk_limits layout drifted.");
+            if (@sizeOf(Plan) != 160) @compileError("stdk_plan layout drifted.");
+            if (@sizeOf(Resolution) != 48) @compileError("stdk_resolution layout drifted.");
+            if (@sizeOf(Progress) != 40) @compileError("stdk_progress layout drifted.");
+            if (@sizeOf(Fault) != 48) @compileError("stdk_fault layout drifted.");
+            if (@sizeOf(Metadata) != 160) @compileError("stdk_metadata layout drifted.");
+            if (@sizeOf(Frame) != 96) @compileError("stdk_frame layout drifted.");
+            if (@sizeOf(Descriptor) != 72) @compileError("stdk_descriptor layout drifted.");
+            if (@sizeOf(Index) != 32) @compileError("stdk_index layout drifted.");
+            if (@sizeOf(Abi) != 16) @compileError("stdk_abi layout drifted.");
+            if (@offsetOf(Plan, "options") != 32) @compileError("stdk_plan options offset drifted.");
+            if (@offsetOf(Plan, "limits") != 96) @compileError("stdk_plan limits offset drifted.");
+            if (@offsetOf(Plan, "reserved") != 144) @compileError("stdk_plan reserved offset drifted.");
+            if (@offsetOf(Index, "count") != 16) @compileError("stdk_index count offset drifted.");
+            if (@offsetOf(Metadata, "uid") != 96) @compileError("stdk_metadata uid offset drifted.");
+        }
+    }
+};

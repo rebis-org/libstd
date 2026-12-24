@@ -6,6 +6,7 @@ const context = @import("context.zig");
 const demand = @import("demand.zig");
 const options = @import("options.zig");
 const product = @import("product.zig");
+const sdk = @import("sdk.zig");
 
 pub fn expand(b: *std.Build, ctx: *const context.Settings, step: *std.Build.Step) void {
     addSpecLibraryAudit(b, step, b.graph.host, ctx);
@@ -30,6 +31,10 @@ fn addSpecLibraryAudit(b: *std.Build, step: *std.Build.Step, host: std.Build.Res
         contains.addArg(b.fmt("{s}{s}_", .{ providers.prefix_name, library.snake() }));
     }
     step.dependOn(&contains.step);
+    if (host.result.os.tag.isDarwin() and providers.demandsCxx(vendor_demand) and sdk.root(b, host) == null) {
+        std.debug.print("spec library audit: export audit skipped; the Darwin C++ provider needs -Dsdk <path> to link libc++ from the SDK.\n", .{});
+        return;
+    }
     const exports = providers.auditTool(b);
     exports.addArg("exports");
     exports.addArg(providers.hostFormat(host));

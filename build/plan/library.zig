@@ -128,6 +128,7 @@ pub const Closure = struct {
 
     patches: []const []const u8 = &.{},
     generated: []const Generated = &.{},
+    exclude: []const []const u8 = &.{},
     configure: ?Configure = null,
 
     unsupported: []const Unsupported = &.{},
@@ -298,6 +299,7 @@ const lz4 = struct {
 
 const liblzma = struct {
     const sources = [_][]const u8{
+        "src/common/tuklib_cgroup.c",
         "src/common/tuklib_cpucores.c",
         "src/common/tuklib_physmem.c",
         "src/liblzma/check/check.c",
@@ -382,7 +384,7 @@ const liblzma = struct {
     pub const closure: Closure = .{
         .library = .liblzma,
         .path = "vendor/xz",
-        .revision = "d3e650e63c110e830fd5391e7f8b45df0b91d3da",
+        .revision = "4ff438ec456af147cd881dc2e168c7d555ef5b51",
         .groups = &.{
             .{ .sources = &sources, .flags = &.{ "-DMYTHREAD_POSIX", "-D_GNU_SOURCE", "-D_DARWIN_C_SOURCE" }, .target = .posix },
             .{ .sources = &sources, .flags = &.{"-DMYTHREAD_VISTA"}, .target = .windows },
@@ -587,7 +589,7 @@ const openssl = struct {
     pub const closure: Closure = .{
         .library = .openssl,
         .path = "vendor/openssl",
-        .revision = "2c112b259312115ff6a880cf6a3cf47acc7f8b8d",
+        .revision = "e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39",
         .groups = &.{
             .{ .sources = &sources },
             .{ .sources = &.{"crypto/aes/aes_core.c"}, .flags = &.{"-DOPENSSL_AES_CONST_TIME"} },
@@ -605,6 +607,7 @@ const openssl = struct {
             },
             .include = "openssl/include",
         },
+        .exclude = &.{"include/openssl/evp.h"},
         .bridge_headers = &bridge_headers,
         .foreign_headers = &surface_headers,
         .prebuilt = .{
@@ -814,7 +817,7 @@ const libarchive = struct {
     pub const closure: Closure = .{
         .library = .libarchive,
         .path = "vendor/libarchive",
-        .revision = "03036ffa409a2aa1c5bbad35be2202641a040fda",
+        .revision = "68acf70c1fb6e490e45bbd0c29590945c29a069d",
         .groups = &.{.{ .sources = &sources }},
         .include_roots = &.{"libarchive"},
         .dependencies = &.{.zlib},

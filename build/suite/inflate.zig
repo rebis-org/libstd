@@ -2,6 +2,8 @@ const std = @import("std");
 
 const abi = @import("abi.zig");
 const harness = @import("harness.zig");
+const steps = @import("steps.zig");
+const typed = @import("typed.zig");
 
 var input_buffer: [4096]u8 = undefined;
 var gzip_buffer: [9000]u8 = undefined;
@@ -9,21 +11,23 @@ var output_a: [4096]u8 = undefined;
 var output_b: [4096]u8 = undefined;
 
 fn encodeGzip(r: *harness.Runner, out: []u8) ![]const u8 {
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
+    r.profile_id = harness.ids.gzip;
     r.input = &input_buffer;
-    try harness.spanProduce(r, harness.ids.write, &.{ harness.sourceSpan(&input_buffer), harness.sinkSpan(out) });
+    try steps.writeProduce(r, .{}, &input_buffer, out);
     return out[0..r.encoded_len];
 }
 
 fn readAs(r: *harness.Runner, profile_id: harness.Id, encoded: []const u8, out: []u8) u32 {
-    harness.setup(r, profile_id, harness.mode_stream);
-    return harness.call(r, harness.ids.read, &.{ harness.sourceSpan(encoded), harness.sinkSpan(out) }, .{ .ctx = true });
+    r.profile_id = profile_id;
+    return steps.read(r, .{}, encoded, out);
 }
 
 fn readGzipCallbackSink(r: *harness.Runner, encoded: []const u8, out: []u8) u32 {
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
-    var ctx = harness.SinkBuffer{ .buffer = out, .accept_limit = std.math.maxInt(usize) };
-    return harness.call(r, harness.ids.read, &.{ harness.sourceSpan(encoded), harness.sinkCallbackNode(0, 0) }, .{ .ctx = true, .callback = harness.sinkBufferCallback, .context = &ctx });
+    r.profile_id = harness.ids.gzip;
+    var source = typed.Source.span(encoded);
+    var sink = typed.Sink.staged(r.gpa, out);
+    defer sink.deinit();
+    return steps.transfer(r, .{}, typed.verb.decode, &source, &sink);
 }
 
 fn compareReads(status_a: u32, status_b: u32, a: []u8, b: []u8, len_a: usize, len_b: usize) !void {

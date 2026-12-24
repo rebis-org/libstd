@@ -247,13 +247,13 @@ fn openssl(allocator: std.mem.Allocator, os: Os, revision: []const u8, target: [
         \\
     );
     try configuration.raw(allocator, switch (os) {
-        .apple => "# define OPENSSL_SYS_MACOSX 1\n",
-        .windows => "# define OPENSSL_SYS_WINDOWS 1\n",
-        .posix, .bsd => "# define OPENSSL_SYS_UNIX 1\n",
+        .apple => "#ifndef OPENSSL_SYS_MACOSX\n# define OPENSSL_SYS_MACOSX 1\n#endif\n",
+        .windows => "",
+        .posix, .bsd => "",
     });
     try configuration.raw(allocator,
         \\# define OPENSSL_NO_ASM
-        \\# define OPENSSL_CONFIGURED_API 40200
+        \\# define OPENSSL_CONFIGURED_API 40100
         \\# undef I386_ONLY
         \\# undef BN_LLONG
         \\#if defined(_WIN64)
@@ -441,9 +441,9 @@ const libarchive_common =
     \\#define HAVE_STRUCT_TM_TM_GMTOFF 1
     \\#define HAVE_LIBZ 1
     \\#define HAVE_ZLIB_H 1
-    \\#define LIBARCHIVE_VERSION_NUMBER "3008011"
-    \\#define LIBARCHIVE_VERSION_STRING "3.8.11"
-    \\#define VERSION "3.8.11"
+    \\#define LIBARCHIVE_VERSION_NUMBER "3008012"
+    \\#define LIBARCHIVE_VERSION_STRING "3.8.12"
+    \\#define VERSION "3.8.12"
     \\#define SAFE_TO_DEFINE_EXTENSIONS 1
     \\
 ;
@@ -506,17 +506,17 @@ const opensslv_text =
     \\extern "C" {
     \\#endif
     \\# define OPENSSL_VERSION_MAJOR 4
-    \\# define OPENSSL_VERSION_MINOR 2
-    \\# define OPENSSL_VERSION_PATCH 0
-    \\# define OPENSSL_VERSION_PRE_RELEASE "-dev"
+    \\# define OPENSSL_VERSION_MINOR 1
+    \\# define OPENSSL_VERSION_PATCH 1
+    \\# define OPENSSL_VERSION_PRE_RELEASE ""
     \\# define OPENSSL_VERSION_BUILD_METADATA ""
     \\# define OPENSSL_SHLIB_VERSION 4
     \\# define OPENSSL_VERSION_PREREQ(maj, min) \
     \\    ((OPENSSL_VERSION_MAJOR << 16) + OPENSSL_VERSION_MINOR >= ((maj) << 16) + (min))
-    \\# define OPENSSL_VERSION_STR "4.2.0-dev"
-    \\# define OPENSSL_FULL_VERSION_STR "4.2.0-dev"
+    \\# define OPENSSL_VERSION_STR "4.1.1"
+    \\# define OPENSSL_FULL_VERSION_STR "4.1.1"
     \\# define OPENSSL_RELEASE_DATE ""
-    \\# define OPENSSL_VERSION_TEXT "OpenSSL 4.2.0-dev "
+    \\# define OPENSSL_VERSION_TEXT "OpenSSL 4.1.1 "
     \\# define OPENSSL_VERSION_NUMBER          \
     \\    ( (OPENSSL_VERSION_MAJOR<<28)        \
     \\      |(OPENSSL_VERSION_MINOR<<20)       \

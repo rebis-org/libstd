@@ -1,0 +1,70 @@
+const checksum = @import("substrate").primitive.checksum;
+const crypto = @import("substrate").primitive.crypto;
+const exception_prim = @import("substrate").primitive.exception;
+const io = @import("substrate").primitive.io;
+const limits_prim = @import("substrate").primitive.limits;
+
+const model = @import("model.zig");
+const read = @import("read.zig");
+const volume = @import("volume.zig");
+const writer = @import("write.zig");
+pub const Options = @import("options.zig").Options;
+
+const Exception = exception_prim.Exception;
+const Limits = limits_prim.Limits;
+const Workspace = io.Workspace;
+pub const Coder = model.Coder;
+pub const Entry = model.Entry;
+pub const HeaderOptions = model.HeaderOptions;
+pub const Info = model.Info;
+pub const PackedEntry = model.PackedEntry;
+pub const VolumeLayout = model.VolumeLayout;
+
+pub fn pack(entries: []const Entry, provider: crypto.Provider, workspace: *Workspace, limits: Limits, failure_cause: *crypto.FailureCause) Exception![]const PackedEntry {
+    return writer.pack(entries, provider, workspace, limits, failure_cause);
+}
+
+pub fn packedSize(entries: []const Entry, packed_entries: []const PackedEntry, workspace: *Workspace, provider: crypto.Provider, limits: Limits, header_options: HeaderOptions) Exception!usize {
+    return writer.packedSize(entries, packed_entries, workspace, provider, limits, header_options);
+}
+
+pub fn write(entries: []const Entry, packed_entries: []const PackedEntry, output: []u8, workspace: *Workspace, provider: crypto.Provider, limits: Limits, header_options: HeaderOptions) Exception!usize {
+    return writer.write(entries, packed_entries, output, workspace, provider, limits, header_options);
+}
+
+pub fn inspectCount(data: []const u8, workspace: *Workspace, limits: Limits, options: *const Options) Exception!u64 {
+    const archive = try read.load(data, workspace, limits, options);
+    return archive.count();
+}
+
+pub fn inspectOrdinal(data: []const u8, workspace: *Workspace, limits: Limits, ordinal: u64, options: *const Options) Exception!Info {
+    const archive = try read.load(data, workspace, limits, options);
+    return archive.info(ordinal);
+}
+
+pub fn decodeOrdinal(data: []const u8, workspace: *Workspace, limits: Limits, ordinal: u64, output: []u8, options: Options) Exception!usize {
+    var local = options;
+    local.failure_cause.* = .none;
+    const archive = try read.load(data, workspace, limits, &local);
+    return archive.decode(ordinal, output, workspace, limits, &local);
+}
+
+pub fn joinVolumes(volumes: []const []const u8, workspace: *Workspace, limits: Limits) Exception![]const u8 {
+    return volume.join(volumes, workspace, limits);
+}
+
+pub fn decodeVolumes(volumes: []const []const u8, workspace: *Workspace, limits: Limits, ordinal: u64, output: []u8, options: Options) Exception!usize {
+    var local = options;
+    local.failure_cause.* = .none;
+    const joined = try volume.join(volumes, workspace, limits);
+    const archive = try read.load(joined, workspace, limits, &local);
+    return archive.decode(ordinal, output, workspace, limits, &local);
+}
+
+pub fn volumeExtents(required: usize, volume_size: u64) Exception!VolumeLayout {
+    return volume.extents(required, volume_size);
+}
+
+pub fn writeVolumes(entries: []const Entry, packed_entries: []const PackedEntry, output: []u8, volume_size: u64, workspace: *Workspace, provider: crypto.Provider, limits: Limits, header_options: HeaderOptions) Exception!VolumeLayout {
+    return writer.writeVolumes(entries, packed_entries, output, volume_size, workspace, provider, limits, header_options);
+}

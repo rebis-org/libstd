@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const host_tool = @import("../graph/host.zig");
+const sdk_paths = @import("../graph/sdk.zig");
 
 pub const Integration = enum { zlib, bzip2, liblzma, zstd, lz4, libarchive, libzip, openssl };
 
@@ -349,7 +350,7 @@ fn multiarchTriple(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
 }
 
 fn appleSdk(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
-    return std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
+    return sdk_paths.root(b, target);
 }
 
 pub const Flags = std.EnumSet(Integration);
@@ -487,54 +488,20 @@ pub fn symbolManifest(b: *std.Build, target: std.Build.ResolvedTarget, inputs: I
 
 fn revisionText(b: *std.Build, target: std.Build.ResolvedTarget, library: []const u8, library_dirs: []const []const u8) []const u8 {
     const product = sdkProduct(b, target) orelse "the target SDK";
-    if (stubVersion(b, library, library_dirs)) |version| {
-        return b.fmt("{s} / lib{s} {s}", .{ product, library, version });
-    }
+    _ = library_dirs;
     return b.fmt("{s} / lib{s}", .{ product, library });
 }
 
 fn sdkProduct(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
-    const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse return null;
-    const base = std.Io.Dir.path.basename(sdk);
+    const sdk_path = sdk_paths.root(b, target) orelse return null;
+    const base = std.Io.Dir.path.basename(sdk_path);
     if (!std.mem.endsWith(u8, base, ".sdk")) return null;
     const body = base[0 .. base.len - ".sdk".len];
-    if (std.mem.startsWith(u8, body, "MacOSX")) return b.fmt("macOS {s}", .{body["MacOSX".len..]});
+    if (std.mem.startsWith(u8, body, "MacOSX")) {
+        const version = body["MacOSX".len..];
+        return if (version.len == 0) "macOS" else b.fmt("macOS {s}", .{version});
+    }
     return b.fmt("{s}", .{body});
-}
-
-fn stubVersion(b: *std.Build, library: []const u8, library_dirs: []const []const u8) ?[]const u8 {
-    var best: ?[]const u8 = null;
-    var best_length: usize = 0;
-    for (library_dirs) |dir| {
-        var opened = std.Io.Dir.cwd().openDir(b.graph.io, dir, .{ .iterate = true }) catch continue;
-        defer opened.close(b.graph.io);
-        var iterator = opened.iterate();
-        while (iterator.next(b.graph.io) catch null) |entry| {
-            if (entry.kind != .file and entry.kind != .sym_link) continue;
-            const prefix = b.fmt("lib{s}.", .{library});
-            if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".tbd")) continue;
-            if (entry.name.len < best_length) continue;
-            const path = b.fmt("{s}/{s}", .{ dir, entry.name });
-            const data = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.allocator, .limited(1 << 20)) catch continue;
-            const version = currentVersion(data) orelse continue;
-            best = version;
-            best_length = entry.name.len;
-        }
-    }
-    return best;
-}
-
-fn currentVersion(data: []const u8) ?[]const u8 {
-    const key = "current-version:";
-    var lines = std.mem.splitScalar(u8, data, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (!std.mem.startsWith(u8, line, key)) continue;
-        const rest = std.mem.trim(u8, line[key.len..], " \t");
-        if (rest.len != 0) return rest;
-    }
-    return null;
 }
 
 pub fn plan(

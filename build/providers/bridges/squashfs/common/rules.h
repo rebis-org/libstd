@@ -6,7 +6,7 @@
 #include "squashfs_fs.h"
 
 #define STDK_SQ_MIN_BLOCK_SIZE 4096u
-#define STDK_SQ_MAX_BLOCK_SIZE (1u << 20)
+#define STDK_SQ_MAX_BLOCK_SIZE (1u << 20U)
 #define STDK_SQ_MAX_DEPTH      64u
 #define STDK_SQ_MAX_SEGMENT    256u
 
@@ -20,7 +20,7 @@ static inline int stdk_sq_name_ok(const char *name, size_t length, int separate,
 				  unsigned int max_depth,
 				  unsigned int max_segment)
 {
-	size_t at = 0;
+	size_t index = 0;
 	unsigned int depth = 0;
 
 	if (name == NULL || length == 0) {
@@ -31,16 +31,16 @@ static inline int stdk_sq_name_ok(const char *name, size_t length, int separate,
 		return 0;
 	}
 	for (;;) {
-		size_t start = at;
-		size_t segment_length;
+		size_t start = index;
+		size_t segment_length = 0;
 
-		while (at < length && name[at] != '/') {
-			if (name[at] == '\0' || name[at] == '\\') {
+		while (index < length && name[index] != '/') {
+			if (name[index] == '\0' || name[index] == '\\') {
 				return 0;
 			}
-			++at;
+			++index;
 		}
-		segment_length = at - start;
+		segment_length = index - start;
 		if (segment_length == 0 || segment_length > max_segment) {
 			return 0;
 		}
@@ -55,14 +55,14 @@ static inline int stdk_sq_name_ok(const char *name, size_t length, int separate,
 		if (max_depth != 0 && depth > max_depth) {
 			return 0;
 		}
-		if (at == length) {
+		if (index == length) {
 			break;
 		}
 		if (!separate) {
 			return 0;
 		}
-		++at;
-		if (at == length) {
+		++index;
+		if (index == length) {
 			return 0;
 		}
 	}
@@ -77,11 +77,11 @@ static inline int stdk_sq_block_log(unsigned int block_size,
 
 	if (block_size < STDK_SQ_MIN_BLOCK_SIZE ||
 	    block_size > STDK_SQ_MAX_BLOCK_SIZE ||
-	    (block_size & (block_size - 1)) != 0) {
+	    (block_size & (block_size - 1U)) != 0) {
 		return 0;
 	}
 	while (value > 1) {
-		value >>= 1;
+		value >>= 1U;
 		++log;
 	}
 	*block_log = log;

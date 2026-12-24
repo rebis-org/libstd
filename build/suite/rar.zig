@@ -6,13 +6,99 @@ const fixtures = @import("fixtures.zig");
 const harness = @import("harness.zig");
 
 const Runner = harness.Runner;
+const typed = harness.typed;
 
-const arc_caps: u64 = harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay;
 const rar5_signature = [8]u8{ 0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00 };
 const rar_fixture_extra_size: u32 = 2;
 
+const RarEntry = struct {
+    name: []const u8,
+    data: []const u8 = &.{},
+    method: ?u64 = null,
+};
+
+const PlanConfig = struct {
+    provider: ?u32 = null,
+    limits: typed.LimitsSpec = .{},
+};
+
+fn buildManifest(storage: []typed.Metadata, entry: RarEntry) []typed.Metadata {
+    storage[0] = typed.metadataFor(.{ .name = entry.name, .data = entry.data }, 0);
+    return storage[0..1];
+}
+
+fn encodeWriteOptions(storage: []u8, extra: []const typed.Option, entry: RarEntry) []u8 {
+    var options: [24]typed.Option = undefined;
+    std.debug.assert(extra.len + 1 <= options.len);
+    var count: usize = 0;
+    for (extra) |item| {
+        options[count] = item;
+        count += 1;
+    }
+    if (entry.method) |value| {
+        options[count] = typed.scalarOption(2, 7, value);
+        count += 1;
+    }
+    return typed.encodeOptions(storage, options[0..count]);
+}
+
+fn queryWrite(r: *Runner, entry: RarEntry, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var metas: [1]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entry);
+    const parts = [_][]const u8{entry.data};
+    var source = typed.Source.concat(&parts);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const options = encodeWriteOptions(&option_storage, extra, entry);
+    var plan = typed.profilePlan(harness.ids.rar, typed.verb.write, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = options,
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{});
+}
+
+fn writeArchive(r: *Runner, entry: RarEntry, destination: []u8, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var metas: [1]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entry);
+    const parts = [_][]const u8{entry.data};
+    var source = typed.Source.concat(&parts);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const options = encodeWriteOptions(&option_storage, extra, entry);
+    var plan = typed.profilePlan(harness.ids.rar, typed.verb.write, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = options,
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{});
+}
+
+fn readOrdinal(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const options = typed.encodeOptions(&option_storage, extra);
+    var plan = typed.profilePlan(harness.ids.rar, typed.verb.read, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = options,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{ .begin_ordinal = ordinal });
+}
+
 fn setupRar(r: *Runner) void {
-    harness.setup(r, harness.ids.rar, harness.mode_archive);
+    r.profile_id = harness.ids.rar;
 }
 
 fn putUleb(out: []u8, value: u64) usize {
@@ -166,53 +252,34 @@ fn parseRar5File(archive: []const u8) !Rar5FileLayout {
     return error.NotRar5;
 }
 
-fn rarWrite(r: *Runner, entry: harness.Node, archive: []u8, extra: []const harness.Node) !usize {
-    var nodes: [16]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.capabilityParam(arc_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.pushAll(extra);
-    list.push(entry);
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
+fn rarWrite(r: *Runner, entry: RarEntry, archive: []u8, extra: []const typed.Option, config: PlanConfig) !usize {
+    const query = queryWrite(r, entry, extra, config);
     try harness.requireStatus(r, abi.Status.ok);
-    const size: usize = @intCast(r.response.byte_length);
+    const size: usize = @intCast(query.produced);
     if (size > archive.len) return error.ArchiveWriteCapacity;
-    list.count = 0;
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(archive[0..size]));
-    list.push(harness.capabilityParam(arc_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.pushAll(extra);
-    list.push(entry);
-    _ = harness.call(r, harness.ids.write, list.items(), .{});
+    const write = writeArchive(r, entry, archive[0..size], extra, config);
     try harness.requireStatus(r, abi.Status.ok);
+    if (write.produced != size) return error.RarWriteLengthMismatch;
     return size;
 }
 
-fn rarWriteReject(r: *Runner, entry: harness.Node, extra: []const harness.Node, expected: u32, sink: []u8) !void {
-    var nodes: [16]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(sink));
-    list.push(harness.capabilityParam(arc_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.pushAll(extra);
-    list.push(entry);
-    try harness.reject(r, harness.ids.write, list.items(), .{}, expected, sink);
+fn rarWriteReject(r: *Runner, entry: RarEntry, extra: []const typed.Option, expected: u32, sink: []u8) !void {
+    @memset(sink, 0xa5);
+    _ = writeArchive(r, entry, sink, extra, .{});
+    try harness.requireStatus(r, expected);
+    if (!harness.allBytesEqual(sink, 0xa5)) return error.OutputChanged;
+}
+
+fn expectReadStatus(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8, extra: []const typed.Option, expected: u32, config: PlanConfig) !void {
+    @memset(destination, 0xa5);
+    _ = readOrdinal(r, archive, ordinal, destination, extra, config);
+    try harness.requireStatus(r, expected);
+    if (!harness.allBytesEqual(destination, 0xa5)) return error.OutputChanged;
 }
 
 fn expectMalformed(r: *Runner, archive: []const u8) !void {
     var output: [64]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, abi.Status.invalid_data, &output);
+    try expectReadStatus(r, archive, 0, &output, &.{}, abi.Status.invalid_data, .{});
 }
 
 fn rarExtraUnderflow(r: *Runner) !void {
@@ -251,10 +318,9 @@ fn rar5ShortOutputRejected(r: *Runner) !void {
     setupRar(r);
     var payload: [48]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &payload);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryMethod(&store, "short.txt", &payload, 3);
+    const entry = RarEntry{ .name = "short.txt", .data = &payload, .method = 3 };
     var archive: [4096]u8 = undefined;
-    const size = try rarWrite(r, entry, &archive, &.{});
+    const size = try rarWrite(r, entry, &archive, &.{}, .{});
     const layout = try parseRar5File(archive[0..size]);
     if (layout.unpacked != payload.len or layout.unpacked_len != ulebLength(payload.len + 1)) return error.UnexpectedLayout;
     _ = putUleb(archive[layout.unpacked_pos..], payload.len + 1);
@@ -265,11 +331,7 @@ fn rar5ShortOutputRejected(r: *Runner) !void {
     const header_crc = harness.crc32Ieee(archive[layout.block_start + 4 .. layout.body_end]);
     std.mem.writeInt(u32, archive[layout.block_start..][0..4], header_crc, .little);
     var output: [64]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive[0..size]),
-        harness.sinkSpan(output[0 .. payload.len + 1]),
-    }, .{ .ctx = true }, abi.Status.invalid_data, output[0 .. payload.len + 1]);
+    try expectReadStatus(r, archive[0..size], 0, output[0 .. payload.len + 1], &.{}, abi.Status.invalid_data, .{});
 }
 
 fn rar29ShortOutputRejected(r: *Runner) !void {
@@ -277,13 +339,9 @@ fn rar29ShortOutputRejected(r: *Runner) !void {
     var archive: [256]u8 = undefined;
     @memcpy(archive[0..fixtures.rar4_comp_fixture.len], &fixtures.rar4_comp_fixture);
     var original: [900]u8 = undefined;
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(1),
-        harness.sourceSpan(archive[0..fixtures.rar4_comp_fixture.len]),
-        harness.sinkSpan(&original),
-    }, .{ .ctx = true });
+    const original_outcome = readOrdinal(r, archive[0..fixtures.rar4_comp_fixture.len], 1, &original, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != original.len) return error.Rar4OriginalLength;
+    if (original_outcome.produced != original.len) return error.Rar4OriginalLength;
     const entry_pos: usize = 82;
     std.mem.writeInt(u32, archive[entry_pos + 11 ..][0..4], original.len + 1, .little);
     var expected_output: [901]u8 = undefined;
@@ -293,11 +351,7 @@ fn rar29ShortOutputRejected(r: *Runner) !void {
     const header_crc: u16 = @truncate(harness.crc32Ieee(archive[entry_pos + 2 .. entry_pos + 47]));
     std.mem.writeInt(u16, archive[entry_pos..][0..2], header_crc, .little);
     var output: [901]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(1),
-        harness.sourceSpan(archive[0..fixtures.rar4_comp_fixture.len]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, abi.Status.invalid_data, &output);
+    try expectReadStatus(r, archive[0..fixtures.rar4_comp_fixture.len], 1, &output, &.{}, abi.Status.invalid_data, .{});
 }
 
 fn rarWindowDistanceZeroFill(r: *Runner) !void {
@@ -308,11 +362,10 @@ fn rarWindowDistanceZeroFill(r: *Runner) !void {
     defer r.gpa.free(input);
     harness.xorshiftFill(input[0..half], 0x5eed1234);
     @memcpy(input[half..], input[0..half]);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryMethod(&store, "wrap.bin", input, 3);
+    const entry = RarEntry{ .name = "wrap.bin", .data = input, .method = 3 };
     const archive = try r.gpa.alloc(u8, total * 2 + 32768);
     defer r.gpa.free(archive);
-    const size = try rarWrite(r, entry, archive, &.{});
+    const size = try rarWrite(r, entry, archive, &.{}, .{});
     const layout = try parseRar5File(archive[0..size]);
     if (layout.unpacked != total) return error.UnexpectedLayout;
     const window_mask: u64 = 0x0f << 10;
@@ -329,13 +382,9 @@ fn rarWindowDistanceZeroFill(r: *Runner) !void {
     const output = try r.gpa.alloc(u8, total);
     defer r.gpa.free(output);
     @memset(output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive[0..size]),
-        harness.sinkSpan(output),
-    }, .{ .ctx = true });
+    const read_outcome = readOrdinal(r, archive[0..size], 0, output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != total) return error.WindowOutputLength;
+    if (read_outcome.produced != total) return error.WindowOutputLength;
     if (!std.mem.eql(u8, output[0..half], input[0..half])) return error.WindowPrefixMismatch;
     for (output[half..]) |byte| {
         if (byte != 0) return error.WindowDistanceStaleBytes;
@@ -346,39 +395,28 @@ fn rarOptionAlgorithm(r: *Runner) !void {
     setupRar(r);
     var payload: [64]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &payload);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryMethod(&store, "alg.txt", &payload, 0);
+    const entry = RarEntry{ .name = "alg.txt", .data = &payload, .method = 0 };
     const password = "PASS";
     var sink: [1024]u8 = @splat(0xa5);
     for ([_]u64{ 0, 1, 2 }) |algorithm| {
-        var crypto = [_]harness.Node{
-            harness.cryptoProfile(),
-            harness.cryptoPasswordParam(password),
-            harness.cryptoAlgorithmParam(algorithm),
+        const crypto = [_]typed.Option{
+            typed.bytesOption(1, 1, password),
+            typed.scalarOption(1, 2, algorithm),
         };
         try rarWriteReject(r, entry, &crypto, abi.Status.unsupported, &sink);
     }
-    const crypto = [_]harness.Node{
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam(password),
-        harness.cryptoAlgorithmParam(3),
+    const crypto = [_]typed.Option{
+        typed.bytesOption(1, 1, password),
+        typed.scalarOption(1, 2, 3),
     };
     var archive: [4096]u8 = undefined;
-    const size = try rarWrite(r, entry, &archive, &crypto);
+    const size = try rarWrite(r, entry, &archive, &crypto, .{});
     var output: [64]u8 = @splat(0xa5);
-    const bad_crypto = [_]harness.Node{
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam(password),
-        harness.cryptoAlgorithmParam(2),
+    const bad_crypto = [_]typed.Option{
+        typed.bytesOption(1, 1, password),
+        typed.scalarOption(1, 2, 2),
     };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive[0..size]),
-        harness.sinkSpan(&output),
-        bad_crypto[0],
-        bad_crypto[1],
-        bad_crypto[2],
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, archive[0..size], 0, &output, &bad_crypto, .{});
     try harness.requireStatus(r, abi.Status.unsupported);
 }
 
@@ -386,24 +424,18 @@ fn rarOptionHeaderEncode(r: *Runner) !void {
     setupRar(r);
     var payload: [64]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &payload);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryMethod(&store, "hdr.txt", &payload, 0);
+    const entry = RarEntry{ .name = "hdr.txt", .data = &payload, .method = 0 };
     var sink: [1024]u8 = @splat(0xa5);
-    const crypto = [_]harness.Node{
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam("PASS"),
-        harness.rarHeaderEncodeParam(1),
+    const crypto = [_]typed.Option{
+        typed.bytesOption(1, 1, "PASS"),
+        typed.scalarOption(15, 1, 1),
     };
     try rarWriteReject(r, entry, &crypto, abi.Status.unsupported, &sink);
     var archive: [1024]u8 = undefined;
-    const size = try rarWrite(r, entry, &archive, &.{});
+    const size = try rarWrite(r, entry, &archive, &.{}, .{});
     var output: [64]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive[0..size]),
-        harness.sinkSpan(&output),
-        harness.rarHeaderEncodeParam(1),
-    }, .{ .ctx = true }, abi.Status.unsupported, &output);
+    const header_option = [_]typed.Option{typed.scalarOption(15, 1, 1)};
+    try expectReadStatus(r, archive[0..size], 0, &output, &header_option, abi.Status.unsupported, .{});
 }
 
 fn rarWriterNameValidation(r: *Runner) !void {
@@ -417,11 +449,32 @@ fn rarWriterNameValidation(r: *Runner) !void {
         "",
         "C:drive.txt",
     };
-    var store: harness.ArchiveEntryNodes = undefined;
     for (invalid_names) |name| {
-        const entry = harness.archiveEntryMethod(&store, name, payload, 0);
+        const entry = RarEntry{ .name = name, .data = payload, .method = 0 };
         var sink: [1024]u8 = @splat(0xa5);
         try rarWriteReject(r, entry, &.{}, abi.Status.invalid_call, &sink);
+    }
+}
+
+fn rarWriterProvider(r: *Runner) !void {
+    if (!harness.both_servable) return;
+    setupRar(r);
+    var payload: [64]u8 = undefined;
+    corpus.fillTiled(r.corpus_index, &payload);
+    const entry = RarEntry{ .name = "provider.txt", .data = &payload, .method = 3 };
+    var onprem_archive: [8192]u8 = undefined;
+    const onprem_extra = [_]typed.Option{typed.bytesOption(1, 1, "provider")};
+    const onprem_size = try rarWrite(r, entry, &onprem_archive, &onprem_extra, .{ .provider = 0 });
+    var offprem_archive: [8192]u8 = undefined;
+    const offprem_extra = [_]typed.Option{typed.bytesOption(1, 1, "provider")};
+    const offprem_size = try rarWrite(r, entry, &offprem_archive, &offprem_extra, .{ .provider = 1 });
+    if (onprem_size != offprem_size) return error.RarProviderSizeMismatch;
+    var output: [64]u8 = undefined;
+    const read_options = [_]typed.Option{typed.bytesOption(1, 1, "provider")};
+    const read_outcome = readOrdinal(r, offprem_archive[0..offprem_size], 0, &output, &read_options, .{ .provider = 1 });
+    try harness.requireStatus(r, abi.Status.ok);
+    if (read_outcome.produced != payload.len or !std.mem.eql(u8, output[0..payload.len], &payload)) {
+        return error.RarProviderWriteMismatch;
     }
 }
 
@@ -440,5 +493,6 @@ pub const scenarios = harness.scenarios(
         .{ .name = "rar option algorithm", .run = rarOptionAlgorithm, .workspace_size = 16 * 1024 * 1024, .output_size = 64, .encoded_size = 4096 },
         .{ .name = "rar option header encode", .run = rarOptionHeaderEncode, .workspace_size = 16 * 1024 * 1024, .output_size = 64, .encoded_size = 1024 },
         .{ .name = "rar writer name validation", .run = rarWriterNameValidation, .workspace_size = 16 * 1024 * 1024, .output_size = 64, .encoded_size = 1024 },
+        .{ .name = "rar writer provider", .run = rarWriterProvider, .workspace_size = 16 * 1024 * 1024, .output_size = 64, .encoded_size = 4096 },
     },
 );

@@ -1,9 +1,10 @@
 const std = @import("std");
 
 const known_suites = [_][]const u8{
-    "api",      "archive", "bound",      "checksum", "containers", "inflate",
-    "interop",  "lzma",    "primitives", "protocol", "provider",   "registry",
-    "sevenzip", "tar",     "transform",  "xz",       "zip",        "zstd",
+    "abi",       "api",        "archive", "bound",    "boundary",  "catalog",
+    "checksum",  "containers", "inflate", "interop",  "lzma",      "primitives",
+    "protocol",  "provider",   "rar",     "registry", "seven_zip", "tar",
+    "transform", "xz",         "zip",     "zstd",
 };
 
 const Kind = enum { docs, suite, global, providers, runtime, targets };

@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const checksum = @import("checksum");
+const checksum = @import("substrate").primitive.checksum;
 
 const harness = @import("harness.zig");
 

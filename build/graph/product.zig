@@ -5,6 +5,7 @@ const context = @import("context.zig");
 const demand = @import("demand.zig");
 const foreign = @import("foreign.zig");
 const modules = @import("modules.zig");
+const sdk = @import("sdk.zig");
 
 const Settings = context.Settings;
 
@@ -22,15 +23,15 @@ pub fn rootModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     const module = modules.createFor(b, modules.library, target, optimize, ctx);
     const pair = modules.componentsWithInterface(b, ctx, target, target, optimize);
     module.addImport("components", pair.components);
-    module.addImport("interface", pair.interface);
+    module.addImport("substrate", pair.interface);
     addTargetSdk(b, module, target);
     return module;
 }
 
 fn addTargetSdk(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (!target.result.os.tag.isDarwin()) return;
-    const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse return;
-    const include = b.pathJoin(&.{ sdk, "usr", "include" });
+    const sdk_path = sdk.root(b, target) orelse return;
+    const include = b.pathJoin(&.{ sdk_path, "usr", "include" });
     module.addSystemIncludePath(b.graph.cwdRelativePath(include));
 }
 
@@ -39,7 +40,7 @@ pub fn attachPackageImports(b: *std.Build, module: *std.Build.Module, target: st
     module.addImport("seam", modules.createShared(b, modules.seam, target, optimize, ctx));
     const pair = modules.componentsWithInterface(b, ctx, target, target, optimize);
     module.addImport("components", pair.components);
-    module.addImport("interface", pair.interface);
+    module.addImport("substrate", pair.interface);
     foreign.attachForeign(b, module, target, optimize, ctx);
 }
 

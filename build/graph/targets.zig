@@ -69,8 +69,9 @@ pub fn expand(b: *std.Build, ctx: *const context.Settings) void {
             .none, .static_only => &.{.static},
             .both => &.{ .static, .dynamic },
         };
+        const optimize: std.lang.Optimize = if (ctx.optimize == .debug and query.os_tag == .windows) .safe else ctx.optimize;
         inline for (linkages) |linkage| {
-            const library = product.addLibrary(b, target, ctx.optimize, linkage, ctx);
+            const library = product.addLibrary(b, target, optimize, linkage, ctx);
             if (comptime gate != .none) _ = library.getEmittedBin();
             step.dependOn(&library.step);
         }

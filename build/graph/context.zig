@@ -2,8 +2,8 @@ const std = @import("std");
 
 const manifest = @import("../plan/manifest.zig");
 const options = @import("../plan/options.zig");
-const notice = @import("./notice.zig");
 const demand = @import("demand.zig");
+const notice = @import("notice.zig");
 
 pub const Implementation = options.Implementation;
 pub const KernelIsa = options.KernelIsa;
@@ -16,6 +16,7 @@ pub const Generated = struct {
     catalog: std.Build.LazyPath,
     module_map: std.Build.LazyPath,
     framework_module_map: std.Build.LazyPath,
+    probe: std.Build.LazyPath,
 };
 
 pub const HostLibraries = struct {

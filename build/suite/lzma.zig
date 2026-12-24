@@ -6,23 +6,24 @@ const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 const lib = @import("lib.zig");
 const steps = @import("steps.zig");
+const typed = @import("typed.zig");
 
 const Runner = harness.Runner;
 
 var lzma_file_input: [48]u8 = undefined;
 
-fn lzmaParams(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
-    out[0] = harness.lzmaDictionaryParam(r.lzma_dictionary);
+fn lzmaParams(r: *Runner, out: *[steps.max_extra]steps.Option) usize {
+    out[0] = steps.scalarOption(harness.param_family_lzma, harness.lzma_dictionary, r.lzma_dictionary);
     var count: usize = 1;
     if (r.lzma_match_finder) |value| {
-        out[count] = harness.paramScalar(harness.param_family_lzma, harness.lzma_match_finder, harness.cmds, value);
+        out[count] = steps.scalarOption(harness.param_family_lzma, harness.lzma_match_finder, value);
         count += 1;
     }
     return count;
 }
 
 fn setupLzma(r: *Runner, profile_id: harness.Id, dictionary: u64) void {
-    harness.setup(r, profile_id, harness.mode_stream);
+    r.profile_id = profile_id;
     r.lzma_dictionary = dictionary;
     r.sink_accept = 3;
 }
@@ -34,11 +35,12 @@ const lzma2_invalid_props = [_]u8{ 0xC0, 0x00, 0x00, 0x00, 0x05, 0x5d };
 
 fn sinkCallbackWriteParity(r: *Runner) !void {
     var callback_compressed: [256]u8 = undefined;
-    var sink_ctx = harness.SinkBuffer{ .buffer = &callback_compressed, .accept_limit = std.math.maxInt(usize) };
-    const nodes = steps.build(&lzmaParams, r, &.{ harness.sourceSpan(r.input), harness.sinkCallbackNode(0, 0) });
-    _ = harness.call(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true, .callback = harness.sinkBufferCallback, .context = &sink_ctx });
+    var source = typed.Source.span(r.input);
+    var sink = typed.Sink.staged(r.gpa, &callback_compressed);
+    defer sink.deinit();
+    _ = steps.transfer(r, .{ .params = &lzmaParams }, typed.verb.encode, &source, &sink);
     try harness.requireStatus(r, abi.Status.ok);
-    if (sink_ctx.offset != r.encoded_len or !std.mem.eql(u8, callback_compressed[0..r.encoded_len], r.encoded[0..r.encoded_len])) {
+    if (sink.pos != r.encoded_len or !std.mem.eql(u8, callback_compressed[0..r.encoded_len], r.encoded[0..r.encoded_len])) {
         return error.CallbackWriteParityMismatch;
     }
 }
@@ -48,23 +50,14 @@ fn longRoundtrip(r: *Runner) !void {
     var long_compressed: [768]u8 = undefined;
     var long_decompressed: [768]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &long_input);
-    var nodes = steps.build(&lzmaParams, r, &.{ harness.sourceSpan(&long_input), harness.sinkSpan(&long_compressed) });
-    _ = harness.call(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true });
+    _ = steps.write(r, .{ .params = &lzmaParams }, &long_input, &long_compressed);
     try harness.requireStatus(r, abi.Status.ok);
     const long_compressed_size: usize = @intCast(r.response.byte_length);
-    nodes = steps.build(&lzmaParams, r, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(long_compressed[0..long_compressed_size]),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_read),
-    });
-    _ = harness.call(r, harness.ids.query, nodes.items[0..nodes.len], .{});
+    _ = steps.query(r, .{ .params = &lzmaParams }, typed.verb.decode, long_compressed[0..long_compressed_size]);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != long_input.len) return error.LongReadCapacity;
     const long_decompressed_size: usize = @intCast(r.response.byte_length);
-    nodes = steps.build(&lzmaParams, r, &.{ harness.sourceSpan(long_compressed[0..long_compressed_size]), harness.sinkSpan(long_decompressed[0..long_decompressed_size]) });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
+    _ = steps.read(r, .{ .params = &lzmaParams }, long_compressed[0..long_compressed_size], long_decompressed[0..long_decompressed_size]);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != long_decompressed_size or !std.mem.eql(u8, long_decompressed[0..long_input.len], &long_input)) {
         return error.LongRoundtripMismatch;
@@ -72,42 +65,22 @@ fn longRoundtrip(r: *Runner) !void {
 }
 
 fn missingDictionary(r: *Runner) !void {
-    try harness.expect(r, harness.ids.write, &.{
-        harness.sourceSpan(r.input),
-        harness.sinkSpan(r.encoded),
-    }, .{ .ctx = true }, abi.Status.invalid_call);
+    try steps.expect(r, .{}, typed.verb.encode, r.input, r.encoded, abi.Status.invalid_call);
 }
 
 fn smallDictionary(r: *Runner) !void {
-    try harness.expect(r, harness.ids.write, &.{
-        harness.lzmaDictionaryParam(1024),
-        harness.sourceSpan(r.input),
-        harness.sinkSpan(r.encoded),
-    }, .{ .ctx = true }, abi.Status.invalid_call);
+    const dictionary = [_]steps.Option{steps.scalarOption(harness.param_family_lzma, harness.lzma_dictionary, 1024)};
+    try steps.expect(r, .{ .extra = &dictionary }, typed.verb.encode, r.input, r.encoded, abi.Status.invalid_call);
 }
 
 fn limitQueryWrite(r: *Runner) !void {
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.sourceSpan(r.input),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_write),
-        harness.resourceLimitParam(r.input.len + r.encoded_len - 1),
-    });
-    try harness.expect(r, harness.ids.query, nodes.items[0..nodes.len], .{}, abi.Status.resource_limit);
+    _ = steps.query(r, .{ .params = &lzmaParams, .limit = r.input.len + r.encoded_len - 1 }, typed.verb.encode, r.input);
+    try harness.requireStatus(r, abi.Status.resource_limit);
 }
 
 fn limitQueryRead(r: *Runner) !void {
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(r.encoded[0..r.encoded_len]),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_read),
-        harness.resourceLimitParam(r.encoded_len + r.input.len - 1),
-    });
-    try harness.expect(r, harness.ids.query, nodes.items[0..nodes.len], .{}, abi.Status.resource_limit);
+    _ = steps.query(r, .{ .params = &lzmaParams, .limit = r.encoded_len + r.input.len - 1 }, typed.verb.decode, r.encoded[0..r.encoded_len]);
+    try harness.requireStatus(r, abi.Status.resource_limit);
 }
 
 fn runRoundtrip(r: *Runner, profile_id: harness.Id, invalid: []const u8, extra_steps: []const *const fn (r: *Runner) anyerror!void) anyerror!void {
@@ -160,8 +133,7 @@ fn runLzma2CopyTrailing(r: *Runner) !void {
     setupLzma(r, harness.ids.lzma2, 1 << 20);
     const stream = [_]u8{ 0x01, 0x00, 0x03, 'A', 'B', 'C', 'D', 0x00, 0xde, 0xad };
     var output: [4]u8 = undefined;
-    const nodes = steps.build(&lzmaParams, r, &.{ harness.sourceSpan(&stream), harness.sinkSpan(&output) });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
+    _ = steps.read(r, .{ .params = &lzmaParams }, &stream, &output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != 4 or !std.mem.eql(u8, &output, "ABCD")) return error.CopyTrailingMismatch;
 }
@@ -170,8 +142,7 @@ fn runLzma2CapacitySmallSink(r: *Runner) !void {
     setupLzma(r, harness.ids.lzma2, 1 << 20);
     const stream = [_]u8{ 0x01, 0x00, 0x03, 'A', 'B', 'C', 'D', 0x00 };
     var output: [2]u8 = @splat(0xa5);
-    const nodes = steps.build(&lzmaParams, r, &.{ harness.sourceSpan(&stream), harness.sinkSpan(&output) });
-    try harness.expectCapacity(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, 4, 2, &output);
+    try steps.expectCapacity(r, .{ .params = &lzmaParams }, typed.verb.decode, &stream, &output, 4);
 }
 
 fn lzmaFileForeign(r: *Runner) !void {
@@ -186,33 +157,17 @@ fn lzmaFileWrite(r: *Runner) !void {
     corpus.fillTiled(r.corpus_index, &lzma_file_input);
     setupLzma(r, harness.ids.lzma_file, 4096);
     r.input = &lzma_file_input;
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(&lzma_file_input),
-        harness.sinkSpan(r.encoded),
-        harness.capabilityParam(r.caps_io),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_write),
-    }, .{});
+    _ = steps.write(r, .{ .params = &lzmaParams }, &lzma_file_input, r.encoded);
     try harness.requireStatus(r, abi.Status.ok);
     r.encoded_len = @intCast(r.response.byte_length);
     if (r.encoded_len <= 13 or r.encoded[0] != 0x5d) return error.LzmaFileHeaderShape;
 }
 
 fn lzmaFileRead(r: *Runner) !void {
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(r.encoded[0..r.encoded_len]),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_read),
-    }, .{});
+    _ = steps.query(r, .{}, typed.verb.decode, r.encoded[0..r.encoded_len]);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != r.input.len) return error.LzmaFileQueryLength;
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(r.encoded[0..r.encoded_len]),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true });
+    _ = steps.read(r, .{}, r.encoded[0..r.encoded_len], r.output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != r.input.len or !std.mem.eql(u8, r.output[0..r.input.len], r.input)) {
         return error.LzmaFileReadMismatch;
@@ -223,19 +178,13 @@ fn lzmaFileCases(r: *Runner) !void {
     if (r.encoded_len <= 16) {
         var truncated: [16]u8 = undefined;
         @memcpy(truncated[0..r.encoded_len], r.encoded[0..r.encoded_len]);
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.sourceSpan(truncated[0 .. r.encoded_len - 4]),
-            harness.sinkSpan(r.output),
-        }, .{ .ctx = true });
+        _ = steps.read(r, .{}, truncated[0 .. r.encoded_len - 4], r.output);
         if (r.status == abi.Status.ok) return error.TruncatedLzmaFileAccepted;
     }
     var clamped: [256]u8 = undefined;
     @memcpy(clamped[0..r.encoded_len], r.encoded[0..r.encoded_len]);
     @memset(clamped[1..5], 0);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(clamped[0..r.encoded_len]),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true });
+    _ = steps.read(r, .{}, clamped[0..r.encoded_len], r.output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != r.input.len or !std.mem.eql(u8, r.output[0..r.input.len], r.input)) {
         return error.ClampedLzmaFileMismatch;
@@ -246,15 +195,9 @@ fn lzmaFileCases(r: *Runner) !void {
     oversized[2] = 0x00;
     oversized[3] = 0x00;
     oversized[4] = 0x41;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(oversized[0..r.encoded_len]),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.unsupported, r.output);
+    try steps.reject(r, .{}, typed.verb.decode, oversized[0..r.encoded_len], r.output, abi.Status.unsupported);
     const truncated_header = [_]u8{ 0x5d, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(&truncated_header),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.invalid_data, r.output);
+    try steps.reject(r, .{}, typed.verb.decode, &truncated_header, r.output, abi.Status.invalid_data);
 }
 
 pub fn runLzmaFile(r: *Runner) anyerror!void {
@@ -272,9 +215,9 @@ pub fn runLzmaLarge(r: *Runner) anyerror!void {
     r.lzma_match_finder = 0;
     r.input = &input;
     r.write_exact = true;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
-    try steps.readSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
+    try steps.tReadSpan(&lzmaParams, r);
 }
 
 pub fn runIncompressible(r: *Runner) anyerror!void {
@@ -283,10 +226,10 @@ pub fn runIncompressible(r: *Runner) anyerror!void {
     for (&input, 0..) |*byte, i| byte.* = @truncate((i * 31 + 17) & 0xff);
     setupLzma(r, harness.ids.lzma2, 4096);
     r.input = &input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
-    try steps.queryRead(&lzmaParams, r);
-    try steps.readSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
+    try steps.tQueryRead(&lzmaParams, r);
+    try steps.tReadSpan(&lzmaParams, r);
 }
 
 pub fn runMultichunk(r: *Runner) anyerror!void {
@@ -295,10 +238,10 @@ pub fn runMultichunk(r: *Runner) anyerror!void {
     @memset(&input, 'A');
     setupLzma(r, harness.ids.lzma2, 4096);
     r.input = &input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
-    try steps.queryRead(&lzmaParams, r);
-    try steps.readSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
+    try steps.tQueryRead(&lzmaParams, r);
+    try steps.tReadSpan(&lzmaParams, r);
     const raw_unpack: usize = ((@as(usize, r.encoded[0] & 0x1F)) << 16) | (@as(usize, r.encoded[1]) << 8) | r.encoded[2];
     const first_unpack = raw_unpack + 1;
     const first_pack: usize = ((@as(usize, r.encoded[3]) << 8) | r.encoded[4]) + 1;
@@ -314,38 +257,32 @@ fn dictionaryCap(r: *Runner) !void {
     const expected = [_]u32{ abi.Status.ok, abi.Status.insufficient_capacity, abi.Status.invalid_call };
     const input = "dictionary cap";
     for (candidates, 0..) |candidate, index| {
-        _ = harness.call(r, harness.ids.query, &.{
-            harness.lzmaDictionaryParam(candidate),
-            harness.paramTargetCommand(harness.ids.write),
-            harness.sourceSpan(input),
-            harness.capabilityParam(r.caps_query),
-            harness.sizingModeParam(r.sizing),
-            harness.commitModeParam(r.commit_write),
-        }, .{});
+        const dictionary = [_]steps.Option{if (abi.isIdEqual(r.profile_id, harness.ids.xz))
+            steps.scalarOption(harness.param_family_xz, 4, candidate)
+        else
+            steps.scalarOption(harness.param_family_lzma, harness.lzma_dictionary, candidate)};
+        _ = steps.query(r, .{ .extra = &dictionary }, typed.verb.encode, input);
         try harness.requireStatus(r, expected[index]);
     }
 }
 
-fn setupCap(r: *Runner, profile_id: harness.Id, commit_write: u64) void {
+fn setupCap(r: *Runner, profile_id: harness.Id) void {
     r.profile_id = profile_id;
-    r.caps_query = harness.cap_read | harness.cap_size | harness.cap_replay;
-    r.sizing = harness.size_measured;
-    r.commit_write = commit_write;
 }
 
 pub fn runLzmaCap(r: *Runner) anyerror!void {
-    setupCap(r, harness.ids.lzma, harness.commit_tentative);
+    setupCap(r, harness.ids.lzma);
     try dictionaryCap(r);
 }
 
 pub fn runLzma2Cap(r: *Runner) anyerror!void {
     if (harness.leafVendorSkip(r, "the vendor lzma2 encoder floors the dictionary at 1 MiB; this scenario requests 4 KiB.")) return;
-    setupCap(r, harness.ids.lzma2, harness.commit_tentative);
+    setupCap(r, harness.ids.lzma2);
     try dictionaryCap(r);
 }
 
 pub fn runXzCap(r: *Runner) anyerror!void {
-    setupCap(r, harness.ids.xz, harness.commit_confirmed);
+    setupCap(r, harness.ids.xz);
     try dictionaryCap(r);
 }
 
@@ -368,10 +305,10 @@ pub fn runOversizeRestore(r: *Runner) anyerror!void {
     }
     setupLzma(r, harness.ids.lzma2, 1 << 23);
     r.input = &input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
-    try steps.queryRead(&lzmaParams, r);
-    try steps.readSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
+    try steps.tQueryRead(&lzmaParams, r);
+    try steps.tReadSpan(&lzmaParams, r);
     var pos: usize = 0;
     var restored = false;
     while (true) {
@@ -398,10 +335,10 @@ pub fn runCopyFloor(r: *Runner) anyerror!void {
     prng.fill(&input);
     setupLzma(r, harness.ids.lzma2, 4096);
     r.input = &input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
-    try steps.queryRead(&lzmaParams, r);
-    try steps.readSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
+    try steps.tQueryRead(&lzmaParams, r);
+    try steps.tReadSpan(&lzmaParams, r);
     var pos: usize = 0;
     var chunks: usize = 0;
     while (true) {
@@ -455,8 +392,8 @@ pub fn runMidstreamReset(r: *Runner) anyerror!void {
     @memcpy(r.encoded[0..n], stream[0..n]);
     r.encoded_len = n;
     setupLzma(r, harness.ids.lzma2, 1 << 20);
-    try steps.queryRead(&lzmaParams, r);
-    try steps.readSpan(&lzmaParams, r);
+    try steps.tQueryRead(&lzmaParams, r);
+    try steps.tReadSpan(&lzmaParams, r);
 }
 
 pub fn runMixedChunks(r: *Runner) anyerror!void {
@@ -467,10 +404,10 @@ pub fn runMixedChunks(r: *Runner) anyerror!void {
     for (input[(64 << 10)..], (64 << 10)..) |*byte, i| byte.* = pattern[i % pattern.len];
     setupLzma(r, harness.ids.lzma2, 1 << 20);
     r.input = &input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
-    try steps.queryRead(&lzmaParams, r);
-    try steps.readSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
+    try steps.tQueryRead(&lzmaParams, r);
+    try steps.tReadSpan(&lzmaParams, r);
     var pos: usize = 0;
     var first_compressed: ?u8 = null;
     while (true) {
@@ -508,11 +445,7 @@ fn lzmaAloneEncode(r: *Runner, input: []const u8, declared_size: ?usize, out: []
     r.lzma_dictionary = dict;
     r.lzma_match_finder = null;
     const payload_buf = out[lzma_alone_header_size..];
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(input),
-        harness.sinkSpan(payload_buf),
-    });
-    _ = harness.call(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true });
+    _ = steps.write(r, .{ .params = &lzmaParams }, input, payload_buf);
     try harness.requireStatus(r, abi.Status.ok);
     const payload_len: usize = @intCast(r.response.byte_length);
     out[0] = 0x5d;
@@ -523,14 +456,7 @@ fn lzmaAloneEncode(r: *Runner, input: []const u8, declared_size: ?usize, out: []
 }
 
 fn lzmaAloneEncodeSized(r: *Runner, input: []const u8, out: []u8) !usize {
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(input),
-        harness.sinkSpan(out),
-        harness.capabilityParam(r.caps_io),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_write),
-    }, .{});
+    _ = steps.write(r, .{ .params = &lzmaParams }, input, out);
     try harness.requireStatus(r, abi.Status.ok);
     return @intCast(r.response.byte_length);
 }
@@ -545,27 +471,17 @@ fn declaredCase(comptime input: []const u8, comptime declared_delta: i32, compti
             setupLzma(r, harness.ids.lzma_file, 4096);
             const encoded_len = if (sized) try lzmaAloneEncodeSized(r, input, &encoded) else try lzmaAloneEncode(r, input, declared, &encoded);
             if (query_first) {
-                _ = harness.call(r, harness.ids.query, &.{
-                    harness.paramTargetCommand(harness.ids.read),
-                    harness.sourceSpan(encoded[0..encoded_len]),
-                    harness.capabilityParam(r.caps_query),
-                    harness.sizingModeParam(r.sizing),
-                    harness.commitModeParam(r.commit_read),
-                }, .{});
+                _ = steps.query(r, .{}, typed.verb.decode, encoded[0..encoded_len]);
                 try harness.requireStatus(r, abi.Status.ok);
                 if (r.response.byte_length != input.len) return error.DeclaredQueryLength;
-                try harness.spanCall(r, harness.ids.read, encoded[0..encoded_len], &output);
+                try steps.readOk(r, .{}, encoded[0..encoded_len], &output);
                 if (r.response.byte_length != input.len or !std.mem.eql(u8, &output, input)) {
                     return error.DeclaredReadMismatch;
                 }
                 return;
             }
             @memset(&output, 0xa5);
-            const nodes = steps.build(&lzmaParams, r, &.{
-                harness.sourceSpan(encoded[0..encoded_len]),
-                harness.sinkSpan(&output),
-            });
-            _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
+            _ = steps.read(r, .{ .params = &lzmaParams }, encoded[0..encoded_len], &output);
             if (expect_invalid) {
                 try harness.requireStatus(r, abi.Status.invalid_data);
                 if (declared_delta > 0) {
@@ -590,35 +506,122 @@ const CountingSource = struct {
     size_calls: usize = 0,
     read_calls: usize = 0,
     rewind_calls: usize = 0,
+    declared: usize = 0,
+    sized: bool = false,
 };
 
-fn countingSourceCallback(c: *harness.Call) callconv(.c) u32 {
-    const ctx: *CountingSource = @ptrCast(@alignCast(c.callback_context orelse return abi.Status.unsupported));
-    const response = c.response orelse return abi.Status.unsupported;
-    if (abi.isIdEqual(c.operation, catalog.callback_size)) {
+fn countingRead(userdata: ?*anyopaque, out: ?*anyopaque, capacity: u64, length: *u64, state: *typed.State, fault: *typed.Fault) callconv(.c) typed.records.Status {
+    const ctx: *CountingSource = @ptrCast(@alignCast(userdata orelse return typed.machine_status.fail));
+    fault.* = typed.emptyFault();
+    ctx.read_calls += 1;
+    const cap: usize = @intCast(capacity);
+    const remaining = ctx.data.len - ctx.offset;
+    const n = @min(cap, remaining);
+    if (n > 0) {
+        const dst: [*]u8 = @ptrCast(out orelse return typed.machine_status.fail);
+        @memcpy(dst[0..n], ctx.data[ctx.offset .. ctx.offset + n]);
+    }
+    ctx.offset += n;
+    length.* = n;
+    state.* = if (ctx.offset >= ctx.data.len) typed.state.end else typed.state.more;
+    return typed.machine_status.ok;
+}
+
+fn countingSize(userdata: ?*anyopaque, bytes: *u64, fault: *typed.Fault) callconv(.c) typed.records.Status {
+    const ctx: *CountingSource = @ptrCast(@alignCast(userdata orelse return typed.machine_status.fail));
+    fault.* = typed.emptyFault();
+    if (!ctx.sized) {
+        ctx.sized = true;
         ctx.size_calls += 1;
-        response.value_low = ctx.data.len;
-        return abi.Status.ok;
+        ctx.declared = ctx.data.len;
     }
-    if (abi.isIdEqual(c.operation, catalog.callback_rewind)) {
-        ctx.rewind_calls += 1;
-        ctx.offset = 0;
-        return abi.Status.ok;
+    bytes.* = ctx.declared;
+    return typed.machine_status.ok;
+}
+
+fn countingSeek(userdata: ?*anyopaque, offset: i64, origin: u32, position: *u64, fault: *typed.Fault) callconv(.c) typed.records.Status {
+    const ctx: *CountingSource = @ptrCast(@alignCast(userdata orelse return typed.machine_status.fail));
+    fault.* = typed.emptyFault();
+    const base: i128 = switch (origin) {
+        0 => 0,
+        1 => @intCast(ctx.offset),
+        2 => @intCast(ctx.data.len),
+        else => return typed.machine_status.fail,
+    };
+    const target = base + offset;
+    if (target < 0 or target > ctx.data.len) return typed.machine_status.fail;
+    if (origin == 2) ctx.rewind_calls += 1;
+    ctx.offset = @intCast(target);
+    position.* = @intCast(target);
+    return typed.machine_status.ok;
+}
+
+fn readFromCountingSource(r: *Runner, ctx: *CountingSource, encoded: []const u8, output: []u8) !void {
+    var sink = typed.Sink.staged(r.gpa, output);
+    defer sink.deinit();
+    const source_stream = typed.customReadStream(ctx, countingRead, countingSeek, countingSize);
+    const sink_stream = sink.stream();
+    var plan = typed.profilePlan(r.profile_id, typed.verb.decode, &source_stream, &sink_stream, .{}) orelse return error.SourceOnceProfile;
+    var session = typed.Session.init(&plan);
+    var status = session.probe();
+    if (status != abi.Status.ok) {
+        r.status = status;
+        r.fault = session.fault;
+        r.resolution = session.resolution;
+        return;
     }
-    if (abi.isIdEqual(c.operation, catalog.callback_read)) {
-        ctx.read_calls += 1;
-        const remaining = ctx.data.len - ctx.offset;
-        const capacity: usize = @intCast(response.byte_capacity);
-        const n = @min(capacity, remaining);
-        if (n > 0) {
-            const dst = response.bytes orelse return abi.Status.unsupported;
-            @memcpy(dst[0..n], ctx.data[ctx.offset .. ctx.offset + n]);
+    if (session.resolution.prefix_needed > 0) {
+        const take = @min(@as(usize, @intCast(session.resolution.prefix_needed)), encoded.len);
+        plan.prefix = encoded.ptr;
+        plan.prefix_len = take;
+        ctx.offset = take;
+        status = session.probe();
+        if (status != abi.Status.ok) {
+            r.status = status;
+            r.fault = session.fault;
+            r.resolution = session.resolution;
+            return;
         }
-        ctx.offset += n;
-        response.byte_length = n;
-        return abi.Status.ok;
     }
-    return abi.Status.unsupported;
+    var storage_len: usize = @intCast(session.resolution.storage_size);
+    if (storage_len == 0) storage_len = 1;
+    var storage: []u8 = &.{};
+    var attempts: usize = 0;
+    while (attempts < 3) : (attempts += 1) {
+        storage = try r.gpa.alloc(u8, storage_len + 16);
+        const offset = std.mem.alignForward(usize, @intFromPtr(storage.ptr), 16) - @intFromPtr(storage.ptr);
+        const aligned = storage[offset..][0..storage_len];
+        status = session.open(aligned);
+        if (status == abi.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity and session.fault.required > storage_len) {
+            r.gpa.free(storage);
+            storage_len = @intCast(session.fault.required);
+            ctx.offset = 0;
+            if (plan.prefix_len > 0) ctx.offset = plan.prefix_len;
+            session = typed.Session.init(&plan);
+            status = session.probe();
+            if (status != abi.Status.ok) break;
+            continue;
+        }
+        break;
+    }
+    defer if (storage.len != 0) r.gpa.free(storage);
+    if (status == abi.Status.ok) {
+        while (true) {
+            status = session.advance(typed.op.run);
+            if (status != abi.Status.ok or session.progress.state == typed.state.end) break;
+        }
+    }
+    if (status == abi.Status.ok) {
+        const produced: usize = @intCast(session.produced);
+        r.response.byte_length = produced;
+        const published = sink.publish();
+        if (published != abi.Status.ok) status = published;
+    }
+    r.status = status;
+    r.fault = session.fault;
+    r.resolution = session.resolution;
+    r.progress = session.progress;
+    if (session.handle != null) _ = session.close();
 }
 
 fn runLzmaFileSourceOnce(r: *Runner) !void {
@@ -629,10 +632,7 @@ fn runLzmaFileSourceOnce(r: *Runner) !void {
     const encoded_len = try lzmaAloneEncodeSized(r, input, &encoded);
     var output: [input.len]u8 = undefined;
     var ctx = CountingSource{ .data = encoded[0..encoded_len] };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true, .callback = countingSourceCallback, .context = &ctx });
+    try readFromCountingSource(r, &ctx, encoded[0..encoded_len], &output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len or !std.mem.eql(u8, &output, input)) {
         return error.SourceOnceMismatch;
@@ -648,57 +648,36 @@ fn runLzmaFileMarkerMode(r: *Runner) !void {
     var encoded: [512]u8 = undefined;
     setupLzma(r, harness.ids.lzma_file, 4096);
     const encoded_len = try lzmaAloneEncode(r, input, null, &encoded);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_read),
-    }, .{});
+    _ = steps.query(r, .{}, typed.verb.decode, encoded[0..encoded_len]);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len) return error.MarkerQueryLength;
     var output: [input.len]u8 = undefined;
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
+    _ = steps.read(r, .{}, encoded[0..encoded_len], &output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len or !std.mem.eql(u8, &output, input)) {
         return error.MarkerDirectMismatch;
     }
     var callback_output: [input.len]u8 = undefined;
-    var sink_ctx = harness.SinkBuffer{ .buffer = &callback_output, .accept_limit = std.math.maxInt(usize) };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.sinkCallbackNode(0, 0),
-    }, .{ .ctx = true, .callback = harness.sinkBufferCallback, .context = &sink_ctx });
+    var callback_source = typed.Source.span(encoded[0..encoded_len]);
+    var callback_sink = typed.Sink.staged(r.gpa, &callback_output);
+    defer callback_sink.deinit();
+    _ = steps.transfer(r, .{}, typed.verb.decode, &callback_source, &callback_sink);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len or !std.mem.eql(u8, &callback_output, input)) {
         return error.MarkerCallbackMismatch;
     }
     var small: [1]u8 = undefined;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(encoded[0..encoded_len]),
-        harness.sinkSpan(&small),
-    }, .{ .ctx = true }, abi.Status.insufficient_capacity, &small);
+    try steps.reject(r, .{}, typed.verb.decode, encoded[0..encoded_len], &small, abi.Status.insufficient_capacity);
 }
 
 fn runLzma2Empty(r: *Runner) !void {
     setupLzma(r, harness.ids.lzma2, 4096);
     const stream = [_]u8{0x00};
-    const query_nodes = steps.build(&lzmaParams, r, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(&stream),
-    });
-    _ = harness.call(r, harness.ids.query, query_nodes.items[0..query_nodes.len], .{ .ctx = true });
+    _ = steps.query(r, .{ .params = &lzmaParams }, typed.verb.decode, &stream);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != 0) return error.EmptyQueryLength;
-    const sink = [_]u8{};
-    const read_nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(&stream),
-        harness.sinkSpan(&sink),
-    });
-    _ = harness.call(r, harness.ids.read, read_nodes.items[0..read_nodes.len], .{ .ctx = true });
+    var empty_output: [0]u8 = .{};
+    _ = steps.read(r, .{ .params = &lzmaParams }, &stream, &empty_output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != 0) return error.EmptyReadLength;
 }
@@ -708,26 +687,18 @@ fn runLzma2TrailingGarbage(r: *Runner) !void {
     const input = "trailing garbage after control_end";
     setupLzma(r, harness.ids.lzma2, 4096);
     r.input = input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
     var stream: [512]u8 = undefined;
     @memcpy(stream[0..r.encoded_len], r.encoded[0..r.encoded_len]);
     stream[r.encoded_len] = 0xde;
     stream[r.encoded_len + 1] = 0xad;
     const stream_len = r.encoded_len + 2;
-    const query_nodes = steps.build(&lzmaParams, r, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(stream[0..stream_len]),
-    });
-    _ = harness.call(r, harness.ids.query, query_nodes.items[0..query_nodes.len], .{ .ctx = true });
+    _ = steps.query(r, .{ .params = &lzmaParams }, typed.verb.decode, stream[0..stream_len]);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len) return error.TrailingQueryLength;
     var output: [input.len]u8 = undefined;
-    const read_nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(stream[0..stream_len]),
-        harness.sinkSpan(&output),
-    });
-    _ = harness.call(r, harness.ids.read, read_nodes.items[0..read_nodes.len], .{ .ctx = true });
+    _ = steps.read(r, .{ .params = &lzmaParams }, stream[0..stream_len], &output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len or !std.mem.eql(u8, &output, input)) {
         return error.TrailingReadMismatch;
@@ -738,11 +709,7 @@ fn runLzma2SingleByte(r: *Runner) !void {
     setupLzma(r, harness.ids.lzma2, 4096);
     const stream = [_]u8{ 0x01, 0x00, 0x00, 'X', 0x00 };
     var output: [1]u8 = undefined;
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(&stream),
-        harness.sinkSpan(&output),
-    });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
+    _ = steps.read(r, .{ .params = &lzmaParams }, &stream, &output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != 1 or output[0] != 'X') return error.SingleByteMismatch;
 }
@@ -753,8 +720,8 @@ fn runLzma2PackBounds(r: *Runner) !void {
     corpus.fillTiled(r.corpus_index, &input);
     setupLzma(r, harness.ids.lzma2, 4096);
     r.input = &input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
     var pos: usize = 0;
     while (true) {
         if (pos >= r.encoded_len) return error.BoundsWalkOverflow;
@@ -780,22 +747,14 @@ fn runLzma2BadPackSize(r: *Runner) !void {
     setupLzma(r, harness.ids.lzma2, 4096);
     const stream = [_]u8{ 0xC0, 0x00, 0x00, 0x00, 0x02, 0x5d };
     var output: [16]u8 = undefined;
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(&stream),
-        harness.sinkSpan(&output),
-    });
-    try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_data, &output);
+    try steps.reject(r, .{ .params = &lzmaParams }, typed.verb.decode, &stream, &output, abi.Status.invalid_data);
 }
 
 fn runLzma2TruncatedHeader(r: *Runner) !void {
     setupLzma(r, harness.ids.lzma2, 4096);
     const stream = [_]u8{ 0xC0, 0x00 };
     var output: [16]u8 = undefined;
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(&stream),
-        harness.sinkSpan(&output),
-    });
-    try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_data, &output);
+    try steps.reject(r, .{ .params = &lzmaParams }, typed.verb.decode, &stream, &output, abi.Status.invalid_data);
 }
 
 fn runLzma2CorruptPayload(r: *Runner) !void {
@@ -804,8 +763,8 @@ fn runLzma2CorruptPayload(r: *Runner) !void {
     corpus.fillTiled(r.corpus_index, &input);
     setupLzma(r, harness.ids.lzma2, 4096);
     r.input = &input;
-    try steps.queryWrite(&lzmaParams, r);
-    try steps.writeSpan(&lzmaParams, r);
+    try steps.tQueryWrite(&lzmaParams, r);
+    try steps.tWriteSpan(&lzmaParams, r);
     var pos: usize = 0;
     while (true) {
         if (pos >= r.encoded_len) return error.CorruptNoCompressedChunk;
@@ -820,11 +779,7 @@ fn runLzma2CorruptPayload(r: *Runner) !void {
     r.encoded[pos + header_len] ^= 0xff;
     var output: [48]u8 = undefined;
     @memset(&output, 0xa5);
-    const nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(r.encoded[0..r.encoded_len]),
-        harness.sinkSpan(&output),
-    });
-    _ = harness.call(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true });
+    _ = steps.read(r, .{ .params = &lzmaParams }, r.encoded[0..r.encoded_len], &output);
     if (r.status == abi.Status.ok) return error.CorruptPayloadAccepted;
 }
 
@@ -924,11 +879,7 @@ pub fn runScanTiming(r: *Runner) !void {
     const scan_total_ns: u64 = @intCast(scan_end - scan_start);
     const scan_ns = scan_total_ns / iterations;
     const decode_start = nowNs();
-    const read_nodes = steps.build(&lzmaParams, r, &.{
-        harness.sourceSpan(stream[0..stream_len]),
-        harness.sinkSpan(r.output[0..input_len]),
-    });
-    _ = harness.call(r, harness.ids.read, read_nodes.items[0..read_nodes.len], .{ .ctx = true });
+    _ = steps.read(r, .{ .params = &lzmaParams }, stream[0..stream_len], r.output[0..input_len]);
     const decode_end = nowNs();
     try harness.requireStatus(r, abi.Status.ok);
     const decode_ns: u64 = @intCast(decode_end - decode_start);

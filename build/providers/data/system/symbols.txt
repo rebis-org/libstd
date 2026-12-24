@@ -82,6 +82,7 @@ __isoc23_sscanf
 __isoc23_strtoimax
 __isoc23_strtol
 __isoc23_strtoul
+__isoc23_strtoull
 __isoc99_sscanf
 __local_stdio_printf_options
 __longjmp_chk
@@ -359,6 +360,7 @@ strtoimax
 strtol
 strtoll
 strtoul
+strtoull
 symlink
 sysconf
 sysctl

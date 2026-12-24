@@ -3,6 +3,8 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
+const steps = @import("steps.zig");
+const typed = @import("typed.zig");
 
 const Runner = harness.Runner;
 
@@ -92,57 +94,60 @@ fn profileId(kind: Kind) harness.Id {
 }
 
 fn setupCase(r: *Runner, case: Case) void {
-    const confirmed = case.kind == .zstd or case.kind == .xz;
-    harness.setup(r, profileId(case.kind), if (confirmed) harness.mode_xz else harness.mode_stream);
+    r.profile_id = profileId(case.kind);
 }
 
-fn addParams(list: *harness.NodeList, case: Case) void {
+fn remapCaseParam(kind: Kind, p: Param) steps.Option {
+    if (kind == .xz) {
+        if (p.family == harness.param_family_lzma) {
+            const mapped: u32 = switch (p.ordinal) {
+                1 => 4,
+                2 => 6,
+                3 => 7,
+                4 => 8,
+                5 => 9,
+                else => p.ordinal,
+            };
+            return steps.scalarOption(harness.param_family_xz, mapped, p.value);
+        }
+        if (p.family == harness.param_family_filter and p.ordinal == 1) return steps.scalarOption(harness.param_family_xz, 5, p.value);
+    }
+    return steps.scalarOption(p.family, p.ordinal, p.value);
+}
+
+fn caseOptions(case: Case, storage: *[8]steps.Option) []const steps.Option {
+    var count: usize = 0;
     for (case.params) |p| {
-        list.push(harness.paramScalar(p.family, p.ordinal, harness.cmds, p.value));
+        storage[count] = remapCaseParam(case.kind, p);
+        count += 1;
     }
     if (case.dictionary) |dict| {
-        list.push(harness.paramBytes(harness.param_family_zstd, harness.zstd_dictionary, harness.cmds, dict));
+        storage[count] = steps.bytesOption(harness.param_family_zstd, harness.zstd_dictionary, dict);
+        count += 1;
     }
+    return storage[0..count];
 }
 
 fn queryWriteSize(r: *Runner, case: Case, input: []const u8, bound: bool) !usize {
-    var nodes: [12]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    if (bound) {
-        list.push(harness.paramSizingBound());
-    }
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.sourceSpan(input));
-    addParams(&list, case);
-    list.push(harness.capabilityParam(r.caps_query));
-    list.push(harness.sizingModeParam(r.sizing));
-    list.push(harness.commitModeParam(r.commit_write));
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
+    var storage: [8]steps.Option = undefined;
+    const options = caseOptions(case, &storage);
+    _ = steps.query(r, .{ .extra = options, .bounded = bound }, typed.verb.encode, input);
     try harness.requireStatus(r, abi.Status.ok);
     return @intCast(r.response.byte_length);
 }
 
 fn writeSpan(r: *Runner, case: Case, input: []const u8, sink: []u8, bound: bool) !usize {
-    var nodes: [9]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    if (bound) {
-        list.push(harness.paramSizingBound());
-    }
-    list.push(harness.sourceSpan(input));
-    list.push(harness.sinkSpan(sink));
-    addParams(&list, case);
-    _ = harness.call(r, harness.ids.write, list.items(), .{ .ctx = true });
+    var storage: [8]steps.Option = undefined;
+    const options = caseOptions(case, &storage);
+    _ = steps.write(r, .{ .extra = options, .bounded = bound }, input, sink);
     try harness.requireStatus(r, abi.Status.ok);
     return @intCast(r.response.byte_length);
 }
 
 fn readBack(r: *Runner, case: Case, encoded: []const u8, output: []u8, input: []const u8) !void {
-    var nodes: [9]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.sourceSpan(encoded));
-    list.push(harness.sinkSpan(output));
-    addParams(&list, case);
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
+    var storage: [8]steps.Option = undefined;
+    const options = caseOptions(case, &storage);
+    _ = steps.read(r, .{ .extra = options }, encoded, output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len or !std.mem.eql(u8, output[0..input.len], input)) return error.BoundReadMismatch;
 }
@@ -168,6 +173,36 @@ fn runRoundtrip(r: *Runner) anyerror!void {
     }
 }
 
+fn runProducedLength(r: *Runner) anyerror!void {
+    corpus.fillTiled(r.corpus_index, &roundtrip_input);
+    const input = roundtrip_input[0..];
+    const light_cases = [_]Case{
+        .{ .kind = .deflate },
+        .{ .kind = .gzip },
+        .{ .kind = .bzip2 },
+        .{ .kind = .lzma, .params = &lzma_dict },
+        .{ .kind = .zstd, .params = &zstd_fast },
+    };
+    var saw_short = false;
+    for (light_cases) |case| {
+        if (case.kind == .xz and harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) continue;
+        setupCase(r, case);
+        const exact = try queryWriteSize(r, case, input, false);
+        const bound = try queryWriteSize(r, case, input, true);
+        if (bound < exact or bound > bound_sink.len) return error.BoundRange;
+        if (bound > exact) saw_short = true;
+        const replay_len = try writeSpan(r, case, input, r.encoded[0..exact], false);
+        if (replay_len != exact) return error.MeasuredLengthMismatch;
+        const produced = try writeSpan(r, case, input, bound_sink[0..bound], true);
+        if (produced != replay_len) return error.PlannedLengthPublished;
+        if (!std.mem.eql(u8, bound_sink[0..produced], r.encoded[0..replay_len])) return error.BoundNotIdentical;
+        const slack_end = @min(bound + 64, bound_sink.len);
+        const with_slack = try writeSpan(r, case, input, bound_sink[0..slack_end], true);
+        if (with_slack != replay_len) return error.SlackPlannedLengthPublished;
+    }
+    if (!saw_short) return error.NoShortEncodingCase;
+}
+
 fn runCapacity(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &roundtrip_input);
     const input = roundtrip_input[0..];
@@ -175,13 +210,9 @@ fn runCapacity(r: *Runner) anyerror!void {
         setupCase(r, case);
         const bound = try queryWriteSize(r, case, input, true);
         if (bound > r.encoded.len) return error.BoundRange;
-        var nodes: [9]harness.Node = undefined;
-        var list = harness.NodeList{ .nodes = &nodes };
-        list.push(harness.paramSizingBound());
-        list.push(harness.sourceSpan(input));
-        list.push(harness.sinkSpan(r.encoded[0 .. bound - 1]));
-        addParams(&list, case);
-        try harness.expectCapacity(r, harness.ids.write, list.items(), .{ .ctx = true }, bound, bound - 1, r.encoded[0 .. bound - 1]);
+        var storage: [8]steps.Option = undefined;
+        const options = caseOptions(case, &storage);
+        try steps.expectCapacity(r, .{ .extra = options, .bounded = true }, typed.verb.encode, input, r.encoded[0 .. bound - 1], bound);
         const produced = try writeSpan(r, case, input, r.encoded[0..bound], true);
         if (produced > bound) return error.BoundViolated;
     }
@@ -196,21 +227,11 @@ fn runLimitRejects(r: *Runner) anyerror!void {
         if (bound > r.encoded.len) return error.BoundRange;
         const produced = try writeSpan(r, case, input, r.encoded[0..bound], true);
         if (produced > bound) return error.BoundViolated;
-        var nodes: [12]harness.Node = undefined;
-        var list = harness.NodeList{ .nodes = &nodes };
-        list.push(harness.sourceSpan(r.encoded[0..produced]));
-        list.push(harness.sinkSpan(r.output));
-        list.push(harness.resourceLimitParam(input.len / 2));
-        addParams(&list, case);
-        try harness.reject(r, harness.ids.read, list.items(), .{ .ctx = true }, abi.Status.resource_limit, r.output);
+        var storage: [8]steps.Option = undefined;
+        const options = caseOptions(case, &storage);
+        try steps.reject(r, .{ .extra = options, .limit = input.len / 2 }, typed.verb.decode, r.encoded[0..produced], r.output, abi.Status.resource_limit);
         if (produced > 1) {
-            var over_nodes: [12]harness.Node = undefined;
-            var over_list = harness.NodeList{ .nodes = &over_nodes };
-            over_list.push(harness.sourceSpan(r.encoded[0..produced]));
-            over_list.push(harness.sinkSpan(r.output));
-            over_list.push(harness.resourceLimitParam(produced / 2));
-            addParams(&over_list, case);
-            try harness.reject(r, harness.ids.read, over_list.items(), .{ .ctx = true }, abi.Status.resource_limit, r.output);
+            try steps.reject(r, .{ .extra = options, .limit = produced / 2 }, typed.verb.decode, r.encoded[0..produced], r.output, abi.Status.resource_limit);
         }
     }
 }
@@ -304,135 +325,71 @@ fn runCallback(r: *Runner) anyerror!void {
         if (bound > callback_direct.len) return error.BoundRange;
         const direct_len = try writeSpan(r, case, input, callback_direct[0..bound], true);
 
-        var source_ctx = harness.SourceCursor{ .data = input };
-        var source_nodes: [9]harness.Node = undefined;
-        var source_list = harness.NodeList{ .nodes = &source_nodes };
-        source_list.push(harness.paramSizingBound());
-        source_list.push(harness.sourceCallbackNode(0, 0));
-        source_list.push(harness.sinkSpan(bound_sink[0..bound]));
-        addParams(&source_list, case);
-        _ = harness.call(r, harness.ids.write, source_list.items(), .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
+        var storage: [8]steps.Option = undefined;
+        const options = caseOptions(case, &storage);
+        var callback_source = typed.Source.span(input);
+        callback_source.max_chunk = 8192;
+        var source_sink = typed.Sink.staged(r.gpa, bound_sink[0..bound]);
+        defer source_sink.deinit();
+        _ = steps.transfer(r, .{ .extra = options, .bounded = true }, typed.verb.encode, &callback_source, &source_sink);
         try harness.requireStatus(r, abi.Status.ok);
         if (r.response.byte_length != direct_len or !std.mem.eql(u8, bound_sink[0..direct_len], callback_direct[0..direct_len])) return error.CallbackSourceMismatch;
 
-        var sink_ctx = harness.SinkBuffer{ .buffer = &callback_sink_buffer, .accept_limit = std.math.maxInt(usize) };
-        var sink_nodes: [9]harness.Node = undefined;
-        var sink_list = harness.NodeList{ .nodes = &sink_nodes };
-        sink_list.push(harness.paramSizingBound());
-        sink_list.push(harness.sourceSpan(input));
-        sink_list.push(harness.sinkCallbackNode(0, 0));
-        addParams(&sink_list, case);
-        _ = harness.call(r, harness.ids.write, sink_list.items(), .{ .ctx = true, .callback = harness.sinkBufferCallback, .context = &sink_ctx });
+        var sink_source = typed.Source.span(input);
+        var callback_sink = typed.Sink.staged(r.gpa, &callback_sink_buffer);
+        defer callback_sink.deinit();
+        _ = steps.transfer(r, .{ .extra = options, .bounded = true }, typed.verb.encode, &sink_source, &callback_sink);
         try harness.requireStatus(r, abi.Status.ok);
-        if (sink_ctx.offset != direct_len or !std.mem.eql(u8, callback_sink_buffer[0..direct_len], callback_direct[0..direct_len])) return error.CallbackSinkMismatch;
+        if (callback_sink.pos != direct_len or !std.mem.eql(u8, callback_sink_buffer[0..direct_len], callback_direct[0..direct_len])) return error.CallbackSinkMismatch;
 
-        var fail_ctx: harness.SinkBudget = undefined;
-        var downstream: harness.Node = undefined;
-        var diagnostic: harness.Node = undefined;
-        harness.sinkFailureInit(&fail_ctx, &downstream, &diagnostic);
-        _ = harness.call(r, harness.ids.write, sink_list.items(), .{ .ctx = true, .callback = harness.sinkCallback, .context = &fail_ctx, .diagnostic = &diagnostic });
-        try harness.expectSinkFailure(r, &fail_ctx, &downstream);
+        try steps.expectSinkFailure(r, .{ .extra = options, .bounded = true }, typed.verb.encode, input);
     }
 }
 
 fn runMisuse(r: *Runner) !void {
     const input = "sizing bound misuse";
     var sink: [256]u8 = undefined;
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
-    try harness.expect(r, harness.ids.read, &.{
-        harness.paramSizingBound(),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&sink),
-    }, .{ .ctx = true }, abi.Status.unsupported);
-    try harness.expect(r, harness.ids.query, &.{
-        harness.paramSizingBound(),
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(input),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_read),
-    }, .{}, abi.Status.unsupported);
-    try harness.expect(r, harness.ids.write, &.{
-        harness.paramProfile(harness.ids.tar),
-        harness.paramSizingBound(),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&sink),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-    }, .{ .profile = false }, abi.Status.unsupported);
-    try harness.expect(r, harness.ids.write, &.{
-        harness.paramProfile(harness.ids.test_echo),
-        harness.paramSizingBound(),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&sink),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false }, abi.Status.unsupported);
+    r.profile_id = harness.ids.gzip;
+    try steps.expect(r, .{ .bounded = true }, typed.verb.decode, input, &sink, abi.Status.unsupported);
+    _ = steps.query(r, .{ .bounded = true }, typed.verb.decode, input);
+    try harness.requireStatus(r, abi.Status.unsupported);
+    try steps.expect(r, .{ .profile = harness.ids.tar, .bounded = true }, typed.verb.encode, input, &sink, abi.Status.unsupported);
+    try steps.expect(r, .{ .profile = harness.ids.test_echo, .bounded = true }, typed.verb.encode, input, &sink, abi.Status.unsupported);
 }
 
 fn runGzipHeaders(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &roundtrip_input);
     const input = roundtrip_input[0..];
-    harness.setup(r, harness.ids.gzip, harness.mode_stream);
+    r.profile_id = harness.ids.gzip;
     const name = "payload.txt";
     const comment = "stdk gzip comment";
     const extra = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-    const header_nodes = [_]harness.Node{
-        harness.gzipMtimeParam(0x12345678),
-        harness.gzipExtraFlagsParam(2),
-        harness.gzipOsParam(3),
-        harness.gzipTextParam(1),
-        harness.gzipHeaderCrcParam(1),
-        harness.gzipNameParam(name),
-        harness.gzipCommentParam(comment),
-        harness.gzipExtraParam(&extra),
+    const headers = [_]steps.Option{
+        steps.scalarOption(harness.param_family_gzip, harness.gzip_modification_time, 0x12345678),
+        steps.scalarOption(harness.param_family_gzip, harness.gzip_extra_flags, 2),
+        steps.scalarOption(harness.param_family_gzip, harness.gzip_operating_system, 3),
+        steps.scalarOption(harness.param_family_gzip, harness.gzip_text, 1),
+        steps.scalarOption(harness.param_family_gzip, harness.gzip_header_crc, 1),
+        steps.bytesOption(harness.param_family_gzip, harness.gzip_name, name),
+        steps.bytesOption(harness.param_family_gzip, harness.gzip_comment, comment),
+        steps.bytesOption(harness.param_family_gzip, harness.gzip_extra, &extra),
     };
-    var nodes: [14]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.paramSizingBound());
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.sourceSpan(input));
-    for (header_nodes) |node| {
-        list.push(node);
-    }
-    list.push(harness.capabilityParam(r.caps_query));
-    list.push(harness.sizingModeParam(r.sizing));
-    list.push(harness.commitModeParam(r.commit_write));
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
+    _ = steps.query(r, .{ .extra = &headers, .bounded = true }, typed.verb.encode, input);
     try harness.requireStatus(r, abi.Status.ok);
     const bound: usize = @intCast(r.response.byte_length);
     if (bound > bound_sink.len) return error.BoundRange;
 
-    var write_nodes: [14]harness.Node = undefined;
-    var write_count: usize = 0;
-    write_nodes[write_count] = harness.sourceSpan(input);
-    write_count += 1;
-    write_nodes[write_count] = harness.sinkSpan(r.encoded);
-    write_count += 1;
-    for (header_nodes) |node| {
-        write_nodes[write_count] = node;
-        write_count += 1;
-    }
-    _ = harness.call(r, harness.ids.write, write_nodes[0..write_count], .{ .ctx = true });
+    _ = steps.write(r, .{ .extra = &headers }, input, r.encoded);
     try harness.requireStatus(r, abi.Status.ok);
     const replay_len: usize = @intCast(r.response.byte_length);
     if (bound < replay_len) return error.BoundRange;
 
-    write_nodes[1] = harness.sinkSpan(bound_sink[0..bound]);
-    var bound_nodes: [14]harness.Node = undefined;
-    bound_nodes[0] = harness.paramSizingBound();
-    @memcpy(bound_nodes[1 .. write_count + 1], write_nodes[0..write_count]);
-    _ = harness.call(r, harness.ids.write, bound_nodes[0 .. write_count + 1], .{ .ctx = true });
+    _ = steps.write(r, .{ .extra = &headers, .bounded = true }, input, bound_sink[0..bound]);
     try harness.requireStatus(r, abi.Status.ok);
     const bound_len: usize = @intCast(r.response.byte_length);
     if (bound_len != replay_len or !std.mem.eql(u8, bound_sink[0..bound_len], r.encoded[0..replay_len])) return error.BoundNotIdentical;
 
-    var read_nodes: [2]harness.Node = undefined;
-    read_nodes[0] = harness.sourceSpan(bound_sink[0..bound_len]);
-    read_nodes[1] = harness.sinkSpan(r.output);
-    _ = harness.call(r, harness.ids.read, &read_nodes, .{ .ctx = true });
+    _ = steps.read(r, .{}, bound_sink[0..bound_len], r.output);
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != input.len or !std.mem.eql(u8, r.output[0..input.len], input)) return error.BoundReadMismatch;
 }
@@ -443,6 +400,7 @@ pub const scenarios = harness.scenarios("bound", &.{
     .{ .label = "bound limit rejects", .run = runLimitRejects, .workspace_size = 256 * 1024 * 1024, .output_size = 128 * 1024, .encoded_size = 384 * 1024 },
     .{ .label = "bound callback", .run = runCallback, .workspace_size = 256 * 1024 * 1024, .output_size = 1024, .encoded_size = 384 * 1024 },
     .{ .label = "bound gzip headers", .run = runGzipHeaders, .workspace_size = 2 * 1024 * 1024, .output_size = 128 * 1024, .encoded_size = 384 * 1024 },
+    .{ .label = "bound produced length", .run = runProducedLength, .workspace_size = 256 * 1024 * 1024, .output_size = 128 * 1024, .encoded_size = 384 * 1024 },
 }, &.{
     .{ .name = "bound pathological", .run = runPathological, .workspace_size = 320 * 1024 * 1024, .output_size = 9 * 1024 * 1024, .encoded_size = 28 * 1024 * 1024 },
     .{ .name = "bound misuse", .run = runMisuse, .workspace_size = 1024 * 1024, .output_size = 4096, .encoded_size = 65536 },

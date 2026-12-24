@@ -4,431 +4,14 @@ const abi = @import("abi.zig");
 const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 
+const adapter = abi.foreign_adapter;
+const Surface = abi.surface;
 const Runner = harness.Runner;
 
-fn setup(r: *Runner) !void {
-    harness.setup(r, harness.ids.test_echo, harness.mode_protocol);
-    corpus.fillTiled(r.corpus_index, r.corpus_buffer[0..]);
-    r.input = r.corpus_buffer[0..];
-}
-
-fn discoveryCapacity(r: *Runner) !void {
-    var small_buffer: [4]u8 = @splat(0xa5);
-    var required: harness.Node = undefined;
-    var available: harness.Node = undefined;
-    var diagnostic = harness.capacityDiagnostic(harness.ids.diagnostic_required_capacity, harness.ids.diagnostic_available_capacity, &required, &available);
-    var discovery_response = harness.node(&small_buffer, small_buffer.len);
-    r.status = harness.invoke(
-        .{ .low = 0, .high = 0 },
-        null,
-        &discovery_response,
-        r.workspace.ptr,
-        r.workspace.len,
-        null,
-        null,
-        &diagnostic,
-    );
-    try harness.requireStatus(r, abi.Status.insufficient_capacity);
-    if (!harness.allBytesEqual(&small_buffer, 0xa5)) return error.DiscoveryChangedBuffer;
-    if (required.value_low == 0) return error.DiscoveryRequiredMissing;
-    if (available.value_low != small_buffer.len) return error.DiscoveryAvailableMismatch;
-}
-
-fn unknownId(r: *Runner) !void {
-    var unknown = harness.node(null, 0);
-    unknown.id = .{ .low = 1, .high = 1 };
-    var subject = harness.scalarNode(harness.ids.diagnostic_subject);
-    var diagnostic = harness.node(null, 0);
-    diagnostic.child = &subject;
-    r.response = harness.node(null, 0);
-    r.status = harness.invoke(harness.ids.read, &unknown, &r.response, r.workspace.ptr, r.workspace.len, null, null, &diagnostic);
-    try harness.requireStatus(r, abi.Status.unsupported);
-    if (subject.value_low != unknown.id.low or subject.value_high != unknown.id.high) return error.UnknownIdDiagnosticMismatch;
-}
-
-fn duplicateSource(r: *Runner) !void {
-    var first_source = harness.scalarNode(harness.ids.source);
-    var second_source = harness.scalarNode(harness.ids.source);
-    first_source.next = &second_source;
-    r.response = harness.node(null, 0);
-    r.response.value_low = 0xff;
-    r.response.value_high = 0xff;
-    r.response.byte_length = 0xff;
-    r.status = harness.invoke(harness.ids.read, &first_source, &r.response, r.workspace.ptr, r.workspace.len, null, null, null);
-    try harness.requireStatus(r, abi.Status.invalid_call);
-    if (r.response.value_low != 0 or r.response.value_high != 0 or r.response.byte_length != 0) return error.DuplicateSourceResponseNotCleared;
-}
-
-fn echoReadSpan(r: *Runner) !void {
-    var output: [64]u8 = @splat(0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(r.input),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != r.input.len or !std.mem.eql(u8, output[0..r.input.len], r.input)) return error.EchoReadSpanMismatch;
-}
-
-fn echoWriteSpan(r: *Runner) !void {
-    var output: [64]u8 = @splat(0xa5);
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.sourceSpan(r.input),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != r.input.len or !std.mem.eql(u8, output[0..r.input.len], r.input)) return error.EchoWriteSpanMismatch;
-}
-
-fn echoCallbackSource(r: *Runner) !void {
-    var output: [64]u8 = @splat(0xa5);
-    var source_ctx = harness.SourceCursor{ .data = r.input };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
-    try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != r.input.len or !std.mem.eql(u8, output[0..r.input.len], r.input)) return error.EchoCallbackSourceMismatch;
-}
-
-fn capabilityReject(r: *Runner) !void {
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read),
-        harness.sizingModeParam(harness.size_metadata_exact),
-    }, .{}, abi.Status.unsupported, &output);
-}
-
-fn capacityReject(r: *Runner) !void {
-    const input = "too long";
-    var output: [4]u8 = @splat(0xa5);
-    try harness.expectCapacity(r, harness.ids.read, &.{
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, input.len, output.len, &output);
-}
-
-fn integrityReject(r: *Runner) !void {
-    const input = [_]u8{ 'a', 'b', 'c', 0xff };
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(&input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-    }, .{}, abi.Status.integrity_failure, &output);
-}
-
-fn limitReject(r: *Runner) !void {
-    const input = "limited";
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.resourceLimitParam(2),
-    }, .{ .ctx = true }, abi.Status.resource_limit, &output);
-}
-
-fn callbackDownstream(r: *Runner) !void {
-    const input = "partial";
-    var callback_ctx: harness.SinkBudget = undefined;
-    var downstream: harness.Node = undefined;
-    var diagnostic: harness.Node = undefined;
-    harness.sinkFailureInit(&callback_ctx, &downstream, &diagnostic);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(input),
-        harness.sinkCallbackNode(0, 0),
-    }, .{ .ctx = true, .callback = harness.sinkCallback, .context = &callback_ctx, .diagnostic = &diagnostic });
-    try harness.expectSinkFailure(r, &callback_ctx, &downstream);
-}
-
-fn readOnlyReject(r: *Runner) !void {
-    const input = "read-only";
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.write, &.{
-        harness.paramProfile(harness.ids.test_read),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false }, abi.Status.unsupported, &output);
-}
-
-fn sinkWriteBitReject(r: *Runner) !void {
-    const input = "no write bit";
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.write, &.{
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{}, abi.Status.unsupported, &output);
-}
-
-fn missingSource(r: *Runner) !void {
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-    }, .{}, abi.Status.invalid_call, &output);
-}
-
-fn missingSink(r: *Runner) !void {
-    const input = "x";
-    try harness.expect(r, harness.ids.read, &.{
-        harness.sourceSpan(input),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-    }, .{}, abi.Status.invalid_call);
-}
-
-fn duplicateProfile(r: *Runner) !void {
-    try harness.expect(r, harness.ids.read, &.{
-        harness.paramProfile(harness.ids.test_echo),
-        harness.paramProfile(harness.ids.test_echo),
-    }, .{ .profile = false }, abi.Status.invalid_call);
-}
-
-fn badSizing(r: *Runner) !void {
-    const input = "x";
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(99),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{}, abi.Status.invalid_call, &output);
-}
-
-fn badCommit(r: *Runner) !void {
-    const input = "x";
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(99),
-    }, .{}, abi.Status.invalid_call, &output);
-}
-
-fn forgedSelector(r: *Runner) !void {
-    const input = "x";
-    var output: [16]u8 = @splat(0xa5);
-    var forged = harness.scalarNode(harness.ids.parameter);
-    forged.value_high = harness.paramSelector(99, 1, 0x11, harness.cmds);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.paramProfile(harness.ids.test_echo),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        forged,
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false }, abi.Status.unsupported, &output);
-}
-
-fn cryptoDirect(r: *Runner) !void {
-    const input = "x";
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.paramProfile(harness.ids.crypto),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-    }, .{ .profile = false }, abi.Status.unsupported, &output);
-}
-
-fn modeMismatch(r: *Runner) !void {
-    const input = "x";
-    var output: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.paramProfile(harness.ids.deflate),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false }, abi.Status.unsupported, &output);
-}
-
-fn depthLimit(r: *Runner) !void {
-    var nodes: [40]harness.Node = undefined;
-    for (&nodes, 0..) |*n, i| {
-        n.* = harness.scalarNode(harness.ids.parameter);
-        n.value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x17, harness.cmds);
-        if (i + 1 < nodes.len) n.child = &nodes[i + 1];
-    }
-    r.response = harness.node(null, 0);
-    r.status = harness.invoke(harness.ids.read, &nodes[0], &r.response, r.workspace.ptr, r.workspace.len, null, null, null);
-    try harness.requireStatus(r, abi.Status.resource_limit);
-}
-
-fn cycleReject(r: *Runner) !void {
-    var first = harness.scalarNode(harness.ids.parameter);
-    first.value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x17, harness.cmds);
-    var second = harness.scalarNode(harness.ids.parameter);
-    second.value_high = first.value_high;
-    first.child = &second;
-    second.child = &first;
-    r.response = harness.node(null, 0);
-    r.status = harness.invoke(harness.ids.read, &first, &r.response, r.workspace.ptr, r.workspace.len, null, null, null);
-    try harness.requireStatus(r, abi.Status.invalid_call);
-}
-
-fn siblingCycleReject(r: *Runner) !void {
-    var first = harness.scalarNode(harness.ids.parameter);
-    first.value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x17, harness.cmds);
-    var second = harness.scalarNode(harness.ids.parameter);
-    second.value_high = first.value_high;
-    first.next = &second;
-    second.next = &first;
-    r.response = harness.node(null, 0);
-    r.status = harness.invoke(harness.ids.read, &first, &r.response, r.workspace.ptr, r.workspace.len, null, null, null);
-    try harness.requireStatus(r, abi.Status.invalid_call);
-}
-
-fn diagnosticCycle(r: *Runner) !void {
-    var diagnostic = harness.scalarNode(harness.ids.invalid_call);
-    diagnostic.child = &diagnostic;
-    r.response = harness.node(null, 0);
-    r.status = harness.invoke(harness.ids.read, null, &r.response, r.workspace.ptr, r.workspace.len, null, null, &diagnostic);
-    try harness.requireStatus(r, abi.Status.invalid_call);
-}
-
-fn workspaceOverlap(r: *Runner) !void {
-    var buffer: [16]u8 = @splat(0xa5);
-    var output: [16]u8 = @splat(0xa5);
-    try harness.expect(r, harness.ids.read, &.{
-        harness.sourceSpan(buffer[0..4]),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false, .workspace = &buffer }, abi.Status.invalid_call);
-}
-
-fn sourceSinkOverlap(r: *Runner) !void {
-    var buffer: [16]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(buffer[0..4]),
-        harness.sinkSpan(buffer[2..10]),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{}, abi.Status.invalid_call, &buffer);
-}
-
-fn nullSourceSpan(r: *Runner) !void {
-    var output: [16]u8 = @splat(0xa5);
-    var source = harness.node(null, 5);
-    source.id = harness.ids.source;
-    source.byte_length = 5;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.paramProfile(harness.ids.test_echo),
-        source,
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay | harness.cap_seek | harness.cap_range),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false }, abi.Status.invalid_call, &output);
-}
-
-fn workspaceCapacity(r: *Runner) !void {
-    const input = "workspace";
-    var output: [64]u8 = @splat(0xa5);
-    var small_workspace: [1]u8 = @splat(0);
-    try harness.expectWorkspaceCapacity(r, harness.ids.write, &.{
-        harness.paramProfile(harness.ids.deflate),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&output),
-        harness.capabilityParam(harness.cap_read | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_measured),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false, .workspace = &small_workspace }, null, 1, &output);
-    const big_workspace = try r.gpa.alloc(u8, 1 << 20);
-    defer r.gpa.free(big_workspace);
-    var success_output: [64]u8 = @splat(0);
-    var required_ok: harness.Node = undefined;
-    var available_ok: harness.Node = undefined;
-    var diagnostic_ok = harness.capacityDiagnostic(harness.ids.workspace_required_capacity, harness.ids.workspace_available_capacity, &required_ok, &available_ok);
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.paramProfile(harness.ids.deflate),
-        harness.sourceSpan(input),
-        harness.sinkSpan(&success_output),
-        harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_measured),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false, .workspace = big_workspace, .diagnostic = &diagnostic_ok });
-    try harness.requireStatus(r, abi.Status.ok);
-    if (required_ok.value_low != 0 or available_ok.value_low != 0) return error.WorkspaceDiagnosticOnSuccess;
-}
-
 pub fn run(r: *Runner) anyerror!void {
-    try setup(r);
-    try discoveryCapacity(r);
-    try unknownId(r);
-    try duplicateSource(r);
-    try echoReadSpan(r);
-    try echoWriteSpan(r);
-    try echoCallbackSource(r);
-    try capabilityReject(r);
-    try capacityReject(r);
-    try integrityReject(r);
-    try limitReject(r);
-    try callbackDownstream(r);
-    try readOnlyReject(r);
-    try sinkWriteBitReject(r);
-    try missingSource(r);
-    try missingSink(r);
-    try duplicateProfile(r);
-    try badSizing(r);
-    try badCommit(r);
-    try forgedSelector(r);
-    try cryptoDirect(r);
-    try modeMismatch(r);
-    try depthLimit(r);
-    try cycleReject(r);
-    try siblingCycleReject(r);
-    try diagnosticCycle(r);
-    try workspaceOverlap(r);
-    try sourceSinkOverlap(r);
-    try nullSourceSpan(r);
-    try workspaceCapacity(r);
+    _ = r;
     try foreignBoundary();
 }
-
-const ForeignVersionInfo = extern struct {
-    structure_size: u32,
-    abi_version: u32,
-    descriptor_version: u32,
-    provider_mask: u32,
-    library_count: u32,
-    reserved: u32,
-};
-
-const ForeignQueryRequest = extern struct {
-    structure_size: u32,
-    abi_version: u32,
-    provider: u32,
-    library: u32,
-    kind: u32,
-    reserved: u32,
-    output: ?[*]u8,
-    output_capacity: u64,
-    output_length: ?*u64,
-    output_required: ?*u64,
-    diagnostic: ?[*]u8,
-    diagnostic_capacity: u64,
-    diagnostic_length: ?*u64,
-    reserved_tail: u64,
-};
 
 const ForeignCallback = *const fn (
     context: ?*anyopaque,
@@ -442,41 +25,6 @@ const ForeignCallback = *const fn (
     diagnostic_capacity: u64,
     diagnostic_length: ?*u64,
 ) callconv(.c) u32;
-
-const ForeignCallRequest = extern struct {
-    structure_size: u32,
-    abi_version: u32,
-    provider: u32,
-    library: u32,
-    function: u32,
-    flags: u32,
-    arguments: ?[*]const u8,
-    arguments_length: u64,
-    output: ?[*]u8,
-    output_capacity: u64,
-    output_length: ?*u64,
-    output_required: ?*u64,
-    diagnostic: ?[*]u8,
-    diagnostic_capacity: u64,
-    diagnostic_length: ?*u64,
-    workspace: ?[*]u8,
-    workspace_capacity: u64,
-    callback: ?ForeignCallback,
-    callback_context: ?*anyopaque,
-};
-
-extern fn stdk_foreign_version(info: ?*ForeignVersionInfo) callconv(.c) u32;
-extern fn stdk_foreign_query(query: ?*const ForeignQueryRequest) callconv(.c) u32;
-extern fn stdk_foreign_call(call: ?*ForeignCallRequest) callconv(.c) u32;
-
-comptime {
-    if (@sizeOf(ForeignVersionInfo) != 24) @compileError("the foreign version frame must be 24 bytes.");
-    if (@sizeOf(ForeignQueryRequest) != 88) @compileError("the foreign query frame must be 88 bytes.");
-    if (@sizeOf(ForeignCallRequest) != 128) @compileError("the foreign call frame must be 128 bytes.");
-    if (@offsetOf(ForeignCallRequest, "arguments") != 24) @compileError("the foreign call arguments offset must be 24.");
-    if (@offsetOf(ForeignCallRequest, "workspace") != 96) @compileError("the foreign call workspace offset must be 96.");
-    if (@offsetOf(ForeignCallRequest, "callback") != 112) @compileError("the foreign call callback offset must be 112.");
-}
 
 const ForeignField = struct {
     ordinal: u32,
@@ -597,54 +145,98 @@ const ForeignOutcome = struct {
     diagnostic: [128]u8 = undefined,
 };
 
+fn suiteStatusForCause(cause: Surface.Cause) u32 {
+    return switch (cause) {
+        Surface.cause.none => abi.Status.ok,
+        Surface.cause.call => abi.Status.invalid_call,
+        Surface.cause.unsupported => abi.Status.unsupported,
+        Surface.cause.capacity => abi.Status.insufficient_capacity,
+        Surface.cause.data => abi.Status.invalid_data,
+        Surface.cause.integrity => abi.Status.integrity_failure,
+        Surface.cause.io => abi.Status.io_failure,
+        Surface.cause.resource => abi.Status.resource_limit,
+        else => abi.Status.internal_failure,
+    };
+}
+
+fn causeForSuiteStatus(status: u32) Surface.Cause {
+    return switch (status) {
+        abi.Status.invalid_call => Surface.cause.call,
+        abi.Status.unsupported => Surface.cause.unsupported,
+        abi.Status.insufficient_capacity => Surface.cause.capacity,
+        abi.Status.invalid_data => Surface.cause.data,
+        abi.Status.integrity_failure => Surface.cause.integrity,
+        abi.Status.io_failure => Surface.cause.io,
+        abi.Status.resource_limit => Surface.cause.resource,
+        abi.Status.internal_failure => Surface.cause.internal,
+        else => Surface.cause.none,
+    };
+}
+
+fn foreignCallbackAdapter(context: ?*anyopaque, token: u64, args: ?[*]const u8, args_length: u64, result: ?[*]u8, result_capacity: u64, result_length: ?*u64, diagnostic: ?[*]u8, diagnostic_capacity: u64, diagnostic_length: ?*u64, fault: *Surface.Fault) callconv(.c) Surface.Status {
+    const suite_callback: ForeignCallback = @ptrCast(@alignCast(context.?));
+    const status = suite_callback(null, token, args, args_length, result, result_capacity, result_length, diagnostic, diagnostic_capacity, diagnostic_length);
+    if (status == abi.Status.ok) {
+        fault.cause = Surface.cause.none;
+        return Surface.status.ok;
+    }
+    fault.cause = causeForSuiteStatus(status);
+    return Surface.status.fail;
+}
+
 fn foreignCall(provider: u32, library: u32, function: u32, arguments: []const u8, output: []u8, workspace: []u8, callback: ?ForeignCallback) ForeignOutcome {
+    _ = provider;
     var outcome: ForeignOutcome = .{ .status = 0 };
-    var request = ForeignCallRequest{
-        .structure_size = @sizeOf(ForeignCallRequest),
-        .abi_version = 1,
-        .provider = provider,
+    var frame = Surface.Frame{
+        .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
         .library = library,
         .function = function,
-        .flags = 0,
         .arguments = if (arguments.len == 0) null else arguments.ptr,
-        .arguments_length = @intCast(arguments.len),
-        .output = output.ptr,
-        .output_capacity = @intCast(output.len),
-        .output_length = &outcome.output_length,
-        .output_required = &outcome.output_required,
+        .arguments_size = @intCast(arguments.len),
+        .output = if (output.len == 0) null else output.ptr,
+        .output_size = @intCast(output.len),
         .diagnostic = &outcome.diagnostic,
-        .diagnostic_capacity = 128,
-        .diagnostic_length = &outcome.diagnostic_length,
+        .diagnostic_size = outcome.diagnostic.len,
         .workspace = if (workspace.len == 0) null else workspace.ptr,
-        .workspace_capacity = @intCast(workspace.len),
-        .callback = callback,
-        .callback_context = null,
+        .workspace_size = @intCast(workspace.len),
+        .callback = if (callback == null) null else &foreignCallbackAdapter,
+        .callback_context = if (callback) |cb| @ptrCast(@constCast(cb)) else null,
     };
-    outcome.status = stdk_foreign_call(&request);
+    var fault = std.mem.zeroes(Surface.Fault);
+    const status = stdk_foreign(Surface.op.call, &frame, &fault);
+    outcome.status = if (status == Surface.status.ok) abi.Status.ok else suiteStatusForCause(fault.cause);
+    outcome.output_length = frame.output_size;
+    outcome.output_required = fault.required;
+    outcome.diagnostic_length = frame.diagnostic_size;
     return outcome;
 }
 
 fn foreignQuery(provider: u32, library: u32, kind: u32, output: []u8, length: *u64) u32 {
-    var required: u64 = 0;
+    _ = provider;
     var diagnostic: [128]u8 = undefined;
-    var diagnostic_length: u64 = 0;
-    const request = ForeignQueryRequest{
-        .structure_size = @sizeOf(ForeignQueryRequest),
-        .abi_version = 1,
-        .provider = provider,
+    var frame = Surface.Frame{
+        .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
         .library = library,
-        .kind = kind,
-        .reserved = 0,
-        .output = output.ptr,
-        .output_capacity = @intCast(output.len),
-        .output_length = length,
-        .output_required = &required,
+        .function = kind,
+        .arguments = null,
+        .arguments_size = 0,
+        .output = if (output.len == 0) null else output.ptr,
+        .output_size = @intCast(output.len),
         .diagnostic = &diagnostic,
-        .diagnostic_capacity = 128,
-        .diagnostic_length = &diagnostic_length,
-        .reserved_tail = 0,
+        .diagnostic_size = diagnostic.len,
+        .workspace = null,
+        .workspace_size = 0,
+        .callback = null,
+        .callback_context = null,
     };
-    return stdk_foreign_query(&request);
+    var fault = std.mem.zeroes(Surface.Fault);
+    const status = stdk_foreign(Surface.op.query, &frame, &fault);
+    if (status == Surface.status.ok) {
+        length.* = frame.output_size;
+        return abi.Status.ok;
+    }
+    length.* = 0;
+    return suiteStatusForCause(fault.cause);
 }
 
 fn jsonIdFor(json: []const u8, name: []const u8) ?u32 {
@@ -665,19 +257,233 @@ fn jsonIdFor(json: []const u8, name: []const u8) ?u32 {
     return std.fmt.parseInt(u32, json[start..end], 10) catch null;
 }
 
-fn foreignBoundary() !void {
-    var version = ForeignVersionInfo{
-        .structure_size = @sizeOf(ForeignVersionInfo),
-        .abi_version = 1,
-        .descriptor_version = 0,
-        .provider_mask = 0,
-        .library_count = 0,
-        .reserved = 0,
+extern fn stdk_foreign(op: Surface.Op, frame: ?*align(1) Surface.Frame, fault: ?*align(1) Surface.Fault) callconv(.c) Surface.Status;
+
+const SurfaceOutcome = struct {
+    status: Surface.Status,
+    cause: Surface.Cause,
+    output_length: u64,
+    diagnostic_length: u64,
+};
+
+fn surfaceCall(library: u32, function: u32, arguments: []const u8, output: []u8, diagnostic: []u8, workspace: []u8) SurfaceOutcome {
+    var frame = Surface.Frame{
+        .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
+        .library = library,
+        .function = function,
+        .arguments = if (arguments.len == 0) null else arguments.ptr,
+        .arguments_size = @intCast(arguments.len),
+        .output = if (output.len == 0) null else output.ptr,
+        .output_size = @intCast(output.len),
+        .diagnostic = if (diagnostic.len == 0) null else diagnostic.ptr,
+        .diagnostic_size = @intCast(diagnostic.len),
+        .workspace = if (workspace.len == 0) null else workspace.ptr,
+        .workspace_size = @intCast(workspace.len),
+        .callback = null,
+        .callback_context = null,
     };
-    if (stdk_foreign_version(&version) != abi.Status.ok) return error.ForeignVersionStatus;
-    if (version.descriptor_version != 1 or version.library_count != 11) return error.ForeignVersionMetadata;
-    if (version.provider_mask == 0) return;
-    const provider: u32 = if ((version.provider_mask & (@as(u32, 1) << 2)) != 0) 2 else 3;
+    var fault = std.mem.zeroes(Surface.Fault);
+    const status = stdk_foreign(Surface.op.call, &frame, &fault);
+    return .{
+        .status = status,
+        .cause = fault.cause,
+        .output_length = frame.output_size,
+        .diagnostic_length = frame.diagnostic_size,
+    };
+}
+
+var surface_callback_token: u64 = 0;
+var surface_callback_status: u32 = 0;
+var surface_callback_calls: usize = 0;
+
+fn surfaceCallback(context: ?*anyopaque, token: u64, args: ?[*]const u8, args_length: u64, result: ?[*]u8, result_capacity: u64, result_length: ?*u64, diagnostic: ?[*]u8, diagnostic_capacity: u64, diagnostic_length: ?*u64, fault: *Surface.Fault) callconv(.c) Surface.Status {
+    _ = context;
+    _ = args;
+    _ = args_length;
+    _ = result;
+    _ = result_capacity;
+    _ = result_length;
+    surface_callback_token = token;
+    surface_callback_calls += 1;
+    const text = "surface callback rejected";
+    if (diagnostic) |bits| {
+        const capacity: usize = @intCast(@min(diagnostic_capacity, @as(u64, @intCast(text.len))));
+        @memcpy(bits[0..capacity], text[0..capacity]);
+    }
+    if (diagnostic_length) |length| length.* = @intCast(text.len);
+    fault.cause = surface_callback_status;
+    return Surface.status.fail;
+}
+
+fn foreignSurfaceBoundary(provider_mask: u32, zlib_version: u32, compress: u32, deflate_end: u32, deflate_init: u32, zstream_layout: u32, version_argument: []const u8) !void {
+    var version_output: [16]u8 = @splat(0);
+    var version_diagnostic: [128]u8 = @splat(0);
+    var version_frame = Surface.Frame{
+        .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
+        .library = 0,
+        .function = 0,
+        .arguments = null,
+        .arguments_size = 0,
+        .output = &version_output,
+        .output_size = version_output.len,
+        .diagnostic = &version_diagnostic,
+        .diagnostic_size = version_diagnostic.len,
+        .workspace = null,
+        .workspace_size = 0,
+        .callback = null,
+        .callback_context = null,
+    };
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_foreign(Surface.op.version, &version_frame, &fault) != Surface.status.ok) return error.SurfaceVersionStatus;
+    if (version_frame.output_size != 16 or version_frame.diagnostic_size != 0) return error.SurfaceVersionLength;
+    if (std.mem.readInt(u32, version_output[0..4], .little) != 1) return error.SurfaceVersionAbi;
+    if (std.mem.readInt(u32, version_output[8..12], .little) != provider_mask) return error.SurfaceVersionMask;
+    if (std.mem.readInt(u32, version_output[12..16], .little) == 0) return error.SurfaceVersionCount;
+
+    var workspace: [1024]u8 align(16) = @splat(0);
+    var output: [256]u8 = @splat(0);
+    var diagnostic: [256]u8 = @splat(0);
+    const base = @intFromPtr(&workspace);
+    var outcome = surfaceCall(1, zlib_version, &.{}, output[0..], diagnostic[0..], workspace[0..]);
+    if (outcome.status != Surface.status.ok) return error.SurfaceVersionCallStatus;
+    if (outcome.output_length != 20) return error.SurfaceVersionCallLength;
+    const version_pointer: [*:0]const u8 = @ptrFromInt(std.mem.readInt(u64, output[12..20], .little));
+    const version_text = std.mem.span(version_pointer);
+    if (version_text.len + 1 != version_argument.len or !std.mem.eql(u8, version_text, version_argument[0 .. version_argument.len - 1])) return error.SurfaceVersionCallText;
+
+    var unaligned_tlv = ForeignFrame{};
+    unaligned_tlv.structure(0, zstream_layout, base + 1, 0, &.{});
+    @memset(diagnostic[0..], 0);
+    outcome = surfaceCall(1, deflate_end, unaligned_tlv.data[0..unaligned_tlv.len], output[0..], diagnostic[0..], workspace[0..]);
+    if (outcome.status != Surface.status.fail or outcome.cause != Surface.cause.call) return error.SurfaceUnalignedStructure;
+    if (outcome.diagnostic_length == 0 or outcome.diagnostic_length > diagnostic.len) return error.SurfaceUnalignedDiagnostic;
+    if (outcome.output_length != 0) return error.SurfaceUnalignedOutput;
+
+    var null_tlv = ForeignFrame{};
+    null_tlv.handle(0, 0);
+    outcome = surfaceCall(1, deflate_end, null_tlv.data[0..null_tlv.len], output[0..], diagnostic[0..], workspace[0..]);
+    if (outcome.status != Surface.status.fail or outcome.cause != Surface.cause.call) return error.SurfaceNullHandle;
+    if (outcome.diagnostic_length == 0) return error.SurfaceNullHandleDiagnostic;
+
+    var payload: [128]u8 = @splat(0xaa);
+    var dest_len: c_ulong = 256;
+    var const_tlv = ForeignFrame{};
+    const_tlv.bytes(0, payload[0..]);
+    const_tlv.handle(1, @intFromPtr(&dest_len));
+    const_tlv.bytes(2, "the foreign argument frame is read-only");
+    const_tlv.scalar(3, "the foreign argument frame is read-only".len);
+    var saved: [512]u8 = undefined;
+    @memcpy(saved[0..const_tlv.len], const_tlv.data[0..const_tlv.len]);
+    outcome = surfaceCall(1, compress, const_tlv.data[0..const_tlv.len], output[0..], diagnostic[0..], workspace[0..]);
+    if (outcome.status != Surface.status.fail or outcome.cause != Surface.cause.call) return error.SurfaceConstArgumentStatus;
+    if (outcome.diagnostic_length == 0) return error.SurfaceConstArgumentDiagnostic;
+    if (!std.mem.eql(u8, saved[0..const_tlv.len], const_tlv.data[0..const_tlv.len])) return error.SurfaceConstArgumentWritten;
+
+    surface_callback_status = Surface.cause.resource;
+    surface_callback_token = 0;
+    surface_callback_calls = 0;
+    const alloc_field = [_]ForeignField{.{ .ordinal = 8, .kind = 6, .value = 0x1234 }};
+    var callback_tlv = ForeignFrame{};
+    callback_tlv.structure(0, zstream_layout, base + 64, 0, alloc_field[0..]);
+    callback_tlv.scalar(1, 6);
+    callback_tlv.bytes(2, version_argument);
+    callback_tlv.scalar(3, 112);
+    var callback_frame = Surface.Frame{
+        .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
+        .library = 1,
+        .function = deflate_init,
+        .arguments = callback_tlv.data[0..callback_tlv.len].ptr,
+        .arguments_size = @intCast(callback_tlv.len),
+        .output = &output,
+        .output_size = output.len,
+        .diagnostic = &diagnostic,
+        .diagnostic_size = diagnostic.len,
+        .workspace = &workspace,
+        .workspace_size = workspace.len,
+        .callback = &surfaceCallback,
+        .callback_context = null,
+    };
+    fault = std.mem.zeroes(Surface.Fault);
+    const callback_status = stdk_foreign(Surface.op.call, &callback_frame, &fault);
+    if (callback_status != Surface.status.fail or fault.cause != Surface.cause.resource) return error.SurfaceCallbackStatus;
+    if (surface_callback_calls == 0) return error.SurfaceCallbackNotCalled;
+    if (surface_callback_token != 0x1234) return error.SurfaceCallbackToken;
+    if (callback_frame.diagnostic_size == 0 or callback_frame.diagnostic_size > diagnostic.len) return error.SurfaceCallbackDiagnostic;
+    if (std.mem.find(u8, diagnostic[0..@intCast(callback_frame.diagnostic_size)], "surface callback rejected") == null) return error.SurfaceCallbackDiagnosticText;
+}
+
+fn foreignBoundary() !void {
+    const versionCall = struct {
+        fn call(library: u32, function: u32, output: []u8, frame_out: *Surface.Frame, fault_out: *Surface.Fault) Surface.Status {
+            var diagnostic: [128]u8 = @splat(0);
+            frame_out.* = .{
+                .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
+                .library = library,
+                .function = function,
+                .arguments = null,
+                .arguments_size = 0,
+                .output = if (output.len == 0) null else output.ptr,
+                .output_size = @intCast(output.len),
+                .diagnostic = &diagnostic,
+                .diagnostic_size = diagnostic.len,
+                .workspace = null,
+                .workspace_size = 0,
+                .callback = null,
+                .callback_context = null,
+            };
+            fault_out.* = std.mem.zeroes(Surface.Fault);
+            return stdk_foreign(Surface.op.version, frame_out, fault_out);
+        }
+    }.call;
+    {
+        var output: [16]u8 = @splat(0);
+        var frame: Surface.Frame = undefined;
+        var fault: Surface.Fault = undefined;
+        if (versionCall(2, 0, &output, &frame, &fault) != Surface.status.fail or fault.cause != Surface.cause.unsupported) return error.ForeignUnknownVersionStatus;
+        for (&output) |*byte| {
+            if (byte.* != 0) return error.ForeignUnknownVersionWritten;
+        }
+    }
+    {
+        var output: [8]u8 = @splat(0);
+        var frame: Surface.Frame = undefined;
+        var fault: Surface.Fault = undefined;
+        if (versionCall(0, 0, &output, &frame, &fault) != Surface.status.fail or fault.cause != Surface.cause.capacity) return error.ForeignVersionSizeStatus;
+        if (fault.required != 16 or fault.available != 8) return error.ForeignVersionSizeDetail;
+    }
+    {
+        var output: [16]u8 = @splat(0);
+        var diagnostic: [128]u8 = @splat(0);
+        var frame = Surface.Frame{
+            .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
+            .library = 0,
+            .function = 0,
+            .arguments = &output,
+            .arguments_size = 1,
+            .output = &output,
+            .output_size = output.len,
+            .diagnostic = &diagnostic,
+            .diagnostic_size = diagnostic.len,
+            .workspace = null,
+            .workspace_size = 0,
+            .callback = null,
+            .callback_context = null,
+        };
+        var fault = std.mem.zeroes(Surface.Fault);
+        if (stdk_foreign(Surface.op.version, &frame, &fault) != Surface.status.fail or fault.cause != Surface.cause.call) return error.ForeignVersionReservedStatus;
+    }
+    var version_output: [16]u8 = @splat(0);
+    var version_frame: Surface.Frame = undefined;
+    var version_fault: Surface.Fault = undefined;
+    if (versionCall(0, 0, &version_output, &version_frame, &version_fault) != Surface.status.ok) return error.ForeignVersionStatus;
+    if (version_frame.output_size != 16) return error.ForeignVersionLength;
+    const descriptor_version = std.mem.readInt(u32, version_output[4..8], .little);
+    const provider_mask = std.mem.readInt(u32, version_output[8..12], .little);
+    const library_count = std.mem.readInt(u32, version_output[12..16], .little);
+    _ = library_count;
+    if (descriptor_version != 1) return error.ForeignVersionMetadata;
+    if (provider_mask == 0) return;
+    const provider: u32 = if ((provider_mask & (@as(u32, 1) << 2)) != 0) 2 else 3;
     var section: [65536]u8 = undefined;
     var section_length: u64 = 0;
     if (foreignQuery(provider, 1, 1, section[0..], &section_length) != abi.Status.ok) return error.ForeignFunctionQuery;
@@ -772,8 +578,229 @@ fn foreignBoundary() !void {
     end_frame.structure(0, zstream_layout, base + 128, 1, &.{});
     const end_outcome = foreignCall(provider, 1, deflate_end, end_frame.data[0..end_frame.len], output[0..], workspace[0..], null);
     if (end_outcome.status != abi.Status.ok) return error.ForeignDeflateEndStatus;
+    try foreignSurfaceBoundary(provider_mask, zlib_version, compress, deflate_end, deflate_init, zstream_layout, version_argument);
+}
+
+const ZlibForeign = struct {
+    provider: u32,
+    library: u32 = 1,
+    compress: u32,
+    deflate_end: u32,
+    deflate_init: u32,
+    zlib_version: u32,
+    zstream_layout: u32,
+};
+
+fn discoverZlibForeign() ?ZlibForeign {
+    var version_output: [16]u8 = @splat(0);
+    var version_frame = Surface.Frame{
+        .header = .{ .structure_size = @sizeOf(Surface.Frame), .kind = Surface.kind.frame },
+        .library = 0,
+        .function = 0,
+        .arguments = null,
+        .arguments_size = 0,
+        .output = &version_output,
+        .output_size = version_output.len,
+        .diagnostic = null,
+        .diagnostic_size = 0,
+        .workspace = null,
+        .workspace_size = 0,
+        .callback = null,
+        .callback_context = null,
+    };
+    var fault = std.mem.zeroes(Surface.Fault);
+    if (stdk_foreign(Surface.op.version, &version_frame, &fault) != Surface.status.ok) return null;
+    const provider_mask = std.mem.readInt(u32, version_output[8..12], .little);
+    if (provider_mask == 0) return null;
+    const provider: u32 = if ((provider_mask & (@as(u32, 1) << 2)) != 0) 2 else 3;
+    var section: [65536]u8 = undefined;
+    var section_length: u64 = 0;
+    if (foreignQuery(provider, 1, 1, section[0..], &section_length) != abi.Status.ok) return null;
+    if (section_length == 0 or section_length > section.len) return null;
+    const functions = section[0..@intCast(section_length)];
+    const compress = jsonIdFor(functions, "compress") orelse return null;
+    const deflate_end = jsonIdFor(functions, "deflateEnd") orelse return null;
+    const deflate_init = jsonIdFor(functions, "deflateInit_") orelse return null;
+    const zlib_version = jsonIdFor(functions, "zlibVersion") orelse return null;
+    section_length = 0;
+    if (foreignQuery(provider, 1, 2, section[0..], &section_length) != abi.Status.ok) return null;
+    if (section_length == 0 or section_length > section.len) return null;
+    const zstream_layout = jsonIdFor(section[0..@intCast(section_length)], "z_stream") orelse return null;
+    return .{
+        .provider = provider,
+        .compress = compress,
+        .deflate_end = deflate_end,
+        .deflate_init = deflate_init,
+        .zlib_version = zlib_version,
+        .zstream_layout = zstream_layout,
+    };
+}
+
+fn foreignActiveOrUnverified(r: *Runner) ?ZlibForeign {
+    return discoverZlibForeign() orelse {
+        harness.unverified(r, "the foreign surface links no provider in this configuration.");
+        return null;
+    };
+}
+
+fn foreignNullHandleRejected(r: *Runner) anyerror!void {
+    const active = foreignActiveOrUnverified(r) orelse return;
+    var output: [256]u8 = undefined;
+    var workspace: [1024]u8 align(16) = @splat(0);
+    var frame = ForeignFrame{};
+    frame.handle(0, 0);
+    const outcome = foreignCall(active.provider, active.library, active.deflate_end, frame.data[0..frame.len], output[0..], workspace[0..], null);
+    if (outcome.status != abi.Status.invalid_call) return error.ForeignNullHandleStatus;
+    if (outcome.diagnostic_length == 0) return error.ForeignNullHandleDiagnostic;
+}
+
+fn foreignConstArgumentRejected(r: *Runner) anyerror!void {
+    const active = foreignActiveOrUnverified(r) orelse return;
+    var output: [256]u8 = undefined;
+    var workspace: [1024]u8 align(16) = @splat(0);
+    var dest_len: c_ulong = 256;
+    const source = "the foreign argument frame is read-only";
+    var payload: [128]u8 = @splat(0xaa);
+    var frame = ForeignFrame{};
+    frame.bytes(0, payload[0..]);
+    frame.handle(1, @intFromPtr(&dest_len));
+    frame.bytes(2, source);
+    frame.scalar(3, source.len);
+    var saved: [512]u8 = undefined;
+    @memcpy(saved[0..frame.len], frame.data[0..frame.len]);
+    const outcome = foreignCall(active.provider, active.library, active.compress, frame.data[0..frame.len], output[0..], workspace[0..], null);
+    if (outcome.status != abi.Status.invalid_call) return error.ForeignConstArgumentStatus;
+    if (outcome.diagnostic_length == 0) return error.ForeignConstArgumentDiagnostic;
+    if (!std.mem.eql(u8, saved[0..frame.len], frame.data[0..frame.len])) return error.ForeignConstArgumentWritten;
+}
+
+fn foreignResultBound(r: *Runner) anyerror!void {
+    const active = foreignActiveOrUnverified(r) orelse return;
+    var workspace: [1024]u8 align(16) = @splat(0);
+    var version_output: [256]u8 = @splat(0);
+    const version_outcome = foreignCall(active.provider, active.library, active.zlib_version, &.{}, version_output[0..], workspace[0..], null);
+    if (version_outcome.status != abi.Status.ok) return error.ForeignBoundVersionStatus;
+    if (version_outcome.output_length != 20) return error.ForeignBoundVersionLength;
+    const version_pointer: [*:0]const u8 = @ptrFromInt(std.mem.readInt(u64, version_output[12..20], .little));
+    const version_text = std.mem.span(version_pointer);
+    var version_bytes: [64]u8 = undefined;
+    @memcpy(version_bytes[0..version_text.len], version_text);
+    version_bytes[version_text.len] = 0;
+    const version_argument = version_bytes[0 .. version_text.len + 1];
+    const base = @intFromPtr(&workspace);
+    var frame = ForeignFrame{};
+    frame.structure(0, active.zstream_layout, base + 128, 0, &.{});
+    frame.scalar(1, 6);
+    frame.bytes(2, version_argument);
+    frame.scalar(3, 112);
+    var large: [4096]u8 = @splat(0xa5);
+    const outcome = foreignCall(active.provider, active.library, active.deflate_init, frame.data[0..frame.len], large[0..], workspace[0..], null);
+    if (outcome.status != abi.Status.ok) return error.ForeignBoundLargeStatus;
+    if (outcome.output_length != 200) return error.ForeignBoundLargeLength;
+    const required = outcome.output_length;
+    var small: [64]u8 = @splat(0xa5);
+    const capped = foreignCall(active.provider, active.library, active.deflate_init, frame.data[0..frame.len], small[0..], workspace[0..], null);
+    if (capped.status != abi.Status.insufficient_capacity) return error.ForeignBoundCapacityStatus;
+    if (capped.output_required != required) return error.ForeignBoundCapacityRequired;
+    const untouched: [64]u8 = @splat(0xa5);
+    if (!std.mem.eql(u8, small[0..], &untouched)) return error.ForeignBoundCapacityWrite;
+}
+
+fn WideStruct(comptime n: usize) type {
+    @setEvalBranchQuota(100000);
+    const names = blk: {
+        var list: [n][:0]const u8 = undefined;
+        for (0..n) |i| list[i] = std.fmt.comptimePrint("f{}", .{i});
+        break :blk list;
+    };
+    const types: [n]type = @splat(u32);
+    const attrs: [n]std.lang.Type.Struct.FieldAttributes = @splat(.{});
+    return @Struct(.auto, null, names[0..], &types, &attrs);
+}
+
+const Wide254 = WideStruct(254);
+const Wide255 = WideStruct(255);
+
+const WideFill = struct {
+    pub fn fill254(out: *Wide254) callconv(.c) void {
+        _ = out;
+    }
+
+    pub fn fill255(out: *Wide255) callconv(.c) void {
+        _ = out;
+    }
+};
+
+const WideOutcome = struct {
+    status: u32,
+    required: u64 = 0,
+    length: u64 = 0,
+    diagnostic_length: u64 = 0,
+};
+
+fn wideCall(invoke: adapter.Invoke, workspace: []u8, address: usize, output: []u8) WideOutcome {
+    var frame = ForeignFrame{};
+    frame.structure(0, 77, address, 1, &.{});
+    const Library = std.meta.Child(@typeInfo(adapter.Invocation).@"struct".field_types[1]);
+    const Function = std.meta.Child(@typeInfo(adapter.Invocation).@"struct".field_types[2]);
+    var library: Library = std.mem.zeroes(Library);
+    var function: Function = std.mem.zeroes(Function);
+    var outcome = WideOutcome{ .status = 0 };
+    var diagnostic: [128]u8 = undefined;
+    const request = adapter.Request{
+        .output = output.ptr,
+        .output_capacity = @intCast(output.len),
+        .output_length = &outcome.length,
+        .output_required = &outcome.required,
+        .diagnostic = &diagnostic,
+        .diagnostic_capacity = diagnostic.len,
+        .diagnostic_length = &outcome.diagnostic_length,
+        .workspace = workspace.ptr,
+        .workspace_capacity = @intCast(workspace.len),
+        .callback = null,
+        .callback_context = null,
+    };
+    var invocation = adapter.Invocation{ .request = request, .library = &library, .function = &function, .arguments = frame.data[0..frame.len] };
+    outcome.status = invoke(&invocation);
+    return outcome;
+}
+
+fn foreignResultBoundExact(r: *Runner) anyerror!void {
+    _ = r;
+    var workspace: [4096]u8 align(16) = @splat(0x2a);
+    const base = @intFromPtr(&workspace);
+    const sentinel: [8192]u8 = @splat(0xa5);
+    var output: [8192]u8 = undefined;
+    @memcpy(&output, &sentinel);
+    const accepted = wideCall(adapter.make(WideFill, "fill254"), workspace[0..], base + 128, output[0..]);
+    if (accepted.status != adapter.status_ok) return error.ForeignBoundExactStatus;
+    if (accepted.length != 4084 or accepted.required != 4084) return error.ForeignBoundExactLength;
+    if (std.mem.readInt(u32, output[0..4], .little) != adapter.result_out_tag) return error.ForeignBoundExactTag;
+    if (std.mem.readInt(u32, output[4..8], .little) != 4076) return error.ForeignBoundExactItemLength;
+    if (std.mem.readInt(u32, output[8..12], .little) != 0) return error.ForeignBoundExactParameter;
+    if (std.mem.readInt(u32, output[12..16], .little) != 77) return error.ForeignBoundExactLayout;
+    if (std.mem.readInt(u32, output[16..20], .little) != 254) return error.ForeignBoundExactCount;
+    if (std.mem.readInt(u32, output[20..24], .little) != 0) return error.ForeignBoundExactOrdinal;
+    if (std.mem.readInt(u64, output[28..36], .little) != 0x2a2a2a2a) return error.ForeignBoundExactValue;
+    if (std.mem.readInt(u32, output[4068..][0..4], .little) != 253) return error.ForeignBoundExactLastOrdinal;
+    if (std.mem.readInt(u64, output[4076..][0..8], .little) != 0x2a2a2a2a) return error.ForeignBoundExactLastValue;
+    @memcpy(&output, &sentinel);
+    const capped = wideCall(adapter.make(WideFill, "fill254"), workspace[0..], base + 128, output[0..4083]);
+    if (capped.status != adapter.status_insufficient_capacity) return error.ForeignBoundExactCapacityStatus;
+    if (capped.required != 4084) return error.ForeignBoundExactCapacityRequired;
+    if (!std.mem.eql(u8, &output, &sentinel)) return error.ForeignBoundExactCapacityWrite;
+    @memcpy(&output, &sentinel);
+    const rejected = wideCall(adapter.make(WideFill, "fill255"), workspace[0..], base + 128, output[0..]);
+    if (rejected.status != adapter.status_unsupported) return error.ForeignBoundExactOversizeStatus;
+    if (rejected.diagnostic_length == 0) return error.ForeignBoundExactOversizeDiagnostic;
+    if (!std.mem.eql(u8, &output, &sentinel)) return error.ForeignBoundExactOversizeWrite;
 }
 
 pub const scenarios = harness.scenarios("protocol", &.{
     .{ .label = "protocol", .run = run, .workspace_size = 256, .output_size = 64, .encoded_size = 64 },
-}, &.{});
+}, &.{
+    .{ .name = "foreign null handle rejected", .run = foreignNullHandleRejected, .workspace_size = 1024, .output_size = 256, .encoded_size = 64 },
+    .{ .name = "foreign const argument rejected", .run = foreignConstArgumentRejected, .workspace_size = 1024, .output_size = 256, .encoded_size = 64 },
+    .{ .name = "foreign result bound", .run = foreignResultBound, .workspace_size = 1024, .output_size = 256, .encoded_size = 64 },
+    .{ .name = "foreign result bound exact", .run = foreignResultBoundExact, .workspace_size = 4096, .output_size = 8192, .encoded_size = 4096 },
+});

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
 #include <sys/stat.h>
 
 #include "../squashfs_fs.h"
@@ -72,7 +73,7 @@ struct file_buffer {
 	char error;
 	char locked;
 	char wait_on_unlock;
-	char noD;
+	char no_d;
 	char duplicate;
 	char next_state;
 	char buffer_type;
@@ -92,7 +93,7 @@ static inline int set_sparse(struct file_buffer *entry, long long sparse)
 		return 0;
 	}
 
-	entry->c_byte = -sparse;
+	entry->c_byte = (int)-sparse;
 	return 1;
 }
 

@@ -5,20 +5,6 @@ const abi = @import("abi.zig");
 pub const Id = abi.Id;
 
 pub const Ids = struct {
-    query: Id,
-    read: Id,
-    write: Id,
-    diagnostic_required_capacity: Id,
-    diagnostic_available_capacity: Id,
-    diagnostic_downstream_status: Id,
-    diagnostic_subject: Id,
-    source: Id,
-    sink: Id,
-    profile: Id,
-    target_command: Id,
-    size_bound: Id,
-    parameter: Id,
-    crypto_profile: Id,
     test_echo: Id,
     test_read: Id,
     deflate: Id,
@@ -37,6 +23,7 @@ pub const Ids = struct {
     age: Id,
     lzo: Id,
     ppmd: Id,
+    pkg: Id,
     bcj: Id,
     bcj2: Id,
     delta: Id,
@@ -63,77 +50,59 @@ pub const Ids = struct {
     pbkdf2: Id,
     aes: Id,
     crypto: Id,
-    invalid_call: Id,
-    unsupported: Id,
-    internal_failure: Id,
-    resource_limit: Id,
-    insufficient_capacity: Id,
-    invalid_data: Id,
-    integrity_failure: Id,
-    io_failure: Id,
-    crypto_wrong_password: Id,
-    crypto_kdf_limit: Id,
-    crypto_password_lifetime: Id,
-    crypto_unsupported_algorithm: Id,
-    workspace_required_capacity: Id,
-    workspace_available_capacity: Id,
 };
 
-pub const callback_size = Id{ .low = 0x6e6b_82f0_8d91_0a01, .high = 0xa7a3_5105_3d6d_a001 };
-pub const callback_read = Id{ .low = 0x6e6b_82f0_8d91_0a02, .high = 0xa7a3_5105_3d6d_a002 };
-pub const callback_write = Id{ .low = 0x6e6b_82f0_8d91_0a03, .high = 0xa7a3_5105_3d6d_a003 };
-pub const callback_rewind = Id{ .low = 0x6e6b_82f0_8d91_0a04, .high = 0xa7a3_5105_3d6d_a004 };
-pub const callback_seek = Id{ .low = 0x6e6b_82f0_8d91_0a05, .high = 0xa7a3_5105_3d6d_a005 };
-
-const IdJson = struct {
-    low: []const u8,
-    high: []const u8,
-};
-
-pub const DescriptorJson = struct {
-    id: IdJson,
+pub const AbiDescriptor = struct {
     name: []const u8,
-    kind: []const u8,
-    representation: []const u8,
-    cardinality: []const u8,
-    direction: []const u8,
-    command_mask: u32,
-    capability: []const u8,
-    capability_mask: u32,
-    sizing: []const u8,
-    commit: []const u8,
+    format: u32,
+    family: u32,
+    verbs: u32,
+    option_tags: []const u32,
+    option_count: u64,
+    capabilities: u32,
+    provider_mask: u32,
+};
+
+pub const AbiCatalog = struct {
+    version: u32,
+    count: u64,
+    descriptors: []const AbiDescriptor,
 };
 
 const CatalogJson = struct {
-    epoch: u32,
-    parameter_selector: ?[]const u8 = null,
-    descriptors: []DescriptorJson,
+    version: u32,
+    count: u64,
+    descriptors: []const AbiDescriptor,
 };
-
-fn parseHexWord(text: []const u8) !u64 {
-    if (text.len != 18 or !std.mem.startsWith(u8, text, "0x")) return error.InvalidHexId;
-    return std.fmt.parseInt(u64, text[2..], 16);
-}
 
 pub const Catalog = struct {
-    epoch: u32,
-    descriptors: []DescriptorJson,
+    version: u32,
+    count: u64,
+    descriptors: []const AbiDescriptor,
+    abi: AbiCatalog,
 };
+
+pub var last_abi: ?AbiCatalog = null;
 
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Catalog {
     const parsed = try std.json.parseFromSlice(CatalogJson, allocator, bytes, .{ .ignore_unknown_fields = true });
-    return .{ .epoch = parsed.value.epoch, .descriptors = parsed.value.descriptors };
+    const abi_catalog: AbiCatalog = .{ .version = parsed.value.version, .count = parsed.value.count, .descriptors = parsed.value.descriptors };
+    last_abi = abi_catalog;
+    return .{ .version = parsed.value.version, .count = parsed.value.count, .descriptors = parsed.value.descriptors, .abi = abi_catalog };
 }
 
-pub fn loadIds(catalog: *const Catalog) !Ids {
+pub fn loadIds(_: *const Catalog) !Ids {
     var result: Ids = undefined;
-    inline for (@typeInfo(Ids).@"struct".field_names) |name| {
-        @field(result, name) = try findId(catalog, name);
+    inline for (@typeInfo(Ids).@"struct".field_names, 0..) |name, index| {
+        @field(result, name) = .{
+            .low = @intCast(index + 1),
+            .high = 0x5354_0000_0000_0000 | @as(u64, @intCast(index + 1)),
+        };
     }
     return result;
 }
 
-fn hyphenatedEql(component_name: []const u8, field_name: []const u8) bool {
+pub fn hyphenatedEql(component_name: []const u8, field_name: []const u8) bool {
     if (component_name.len != field_name.len) return false;
     for (component_name, field_name) |a, b| {
         if (a != b and !(a == '-' and b == '_')) return false;
@@ -141,14 +110,24 @@ fn hyphenatedEql(component_name: []const u8, field_name: []const u8) bool {
     return true;
 }
 
-fn findId(catalog: *const Catalog, name: []const u8) !Id {
+pub fn descriptorForField(catalog: *const Catalog, field_name: []const u8) ?AbiDescriptor {
     for (catalog.descriptors) |descriptor| {
-        if (std.mem.eql(u8, descriptor.name, name) or hyphenatedEql(descriptor.name, name)) {
-            return .{
-                .low = try parseHexWord(descriptor.id.low),
-                .high = try parseHexWord(descriptor.id.high),
-            };
-        }
+        if (std.mem.eql(u8, descriptor.name, field_name) or hyphenatedEql(descriptor.name, field_name)) return descriptor;
     }
-    return error.MissingDescriptor;
+    return null;
+}
+
+pub fn fieldNameForId(id: Id) ?[]const u8 {
+    const ids = ids_snapshot orelse return null;
+    inline for (@typeInfo(Ids).@"struct".field_names) |name| {
+        const candidate = @field(ids, name);
+        if (candidate.low == id.low and candidate.high == id.high) return name;
+    }
+    return null;
+}
+
+pub var ids_snapshot: ?Ids = null;
+
+pub fn snapshotIds(ids: Ids) void {
+    ids_snapshot = ids;
 }

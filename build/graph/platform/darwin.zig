@@ -66,14 +66,15 @@ fn buildArch(b: *std.Build, ctx: *const context.Settings, name: []const u8, inst
     var slice_ctx = ctx.*;
     slice_ctx.foreign = foreign.targetForeign(b, ctx, target);
     if (arch.zig) {
-        const lib = product.addLibrary(b, target, .fast, .dynamic, &slice_ctx);
+        const lib = product.addLibrary(b, target, ctx.optimize, .dynamic, &slice_ctx);
         lib.install_name = install_name;
         return lib.getEmittedBin();
     }
     const object = b.addObject(.{
         .name = b.fmt("std-{s}", .{name}),
-        .root_module = product.rootModule(b, target, .fast, &slice_ctx),
+        .root_module = product.rootModule(b, target, ctx.optimize, &slice_ctx),
     });
+    object.bundle_compiler_rt = true;
     const link_dylib = b.addSystemCommand(&.{ "xcrun", "--sdk", arch.sdk, "clang", "-target", arch.triple, "-dynamiclib" });
     if (providers.demandsCxx(slice_ctx.demand)) link_dylib.addArgs(&.{ "-lc++", "-lc++abi" });
     var system_iterator = slice_ctx.demand.system.iterator();

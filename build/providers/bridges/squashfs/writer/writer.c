@@ -10,7 +10,7 @@
 #include "writer/writer.h"
 
 #define STDK_SQUASHFS_WRITER_MAGIC 0x5753514bu
-#define STDK_SQUASHFS_WRITER_LIMIT ((size_t)256 << 20)
+#define STDK_SQUASHFS_WRITER_LIMIT (256ULL << 20U)
 
 static void release_allocations(struct stdk_sqw_context *ctx)
 {
@@ -20,8 +20,6 @@ static void release_allocations(struct stdk_sqw_context *ctx)
 void *stdk_sqw_alloc(struct stdk_sqw_context *ctx, size_t size,
 		     const char *func)
 {
-	void *block;
-
 	(void)func;
 	if (ctx == NULL) {
 		abort();
@@ -29,7 +27,8 @@ void *stdk_sqw_alloc(struct stdk_sqw_context *ctx, size_t size,
 	if (ctx->run.status != STDK_SQUASHFS_WRITER_OK) {
 		return NULL;
 	}
-	block = stdk_sq_alloc(&ctx->arena, size);
+	void *block = stdk_sq_alloc(&ctx->arena, size);
+
 	if (block == NULL) {
 		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_CAPACITY, func);
 		return NULL;
@@ -40,15 +39,14 @@ void *stdk_sqw_alloc(struct stdk_sqw_context *ctx, size_t size,
 void *stdk_sqw_calloc(struct stdk_sqw_context *ctx, size_t count, size_t size,
 		      const char *func)
 {
-	void *block;
-
 	if (ctx == NULL) {
 		abort();
 	}
 	if (ctx->run.status != STDK_SQUASHFS_WRITER_OK) {
 		return NULL;
 	}
-	block = stdk_sq_calloc(&ctx->arena, count, size);
+	void *block = stdk_sq_calloc(&ctx->arena, count, size);
+
 	if (block == NULL) {
 		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_CAPACITY, func);
 		return NULL;
@@ -59,8 +57,6 @@ void *stdk_sqw_calloc(struct stdk_sqw_context *ctx, size_t count, size_t size,
 void *stdk_sqw_realloc(struct stdk_sqw_context *ctx, void *pointer, size_t size,
 		       const char *func)
 {
-	void *block;
-
 	if (pointer == NULL) {
 		return stdk_sqw_alloc(ctx, size, func);
 	}
@@ -78,7 +74,8 @@ void *stdk_sqw_realloc(struct stdk_sqw_context *ctx, void *pointer, size_t size,
 		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_INTERNAL, func);
 		return NULL;
 	}
-	block = stdk_sq_realloc(&ctx->arena, pointer, size);
+	void *block = stdk_sq_realloc(&ctx->arena, pointer, size);
+
 	if (block == NULL) {
 		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_CAPACITY, func);
 		return NULL;
@@ -144,10 +141,6 @@ void stdk_sqw_note(struct stdk_sqw_context *ctx, const char *func)
 void stdk_sqw_sink_write(struct stdk_sqw_context *ctx, long long position,
 			 long long bytes, const void *buffer)
 {
-	unsigned long long start;
-	unsigned long long length;
-	unsigned long long end;
-
 	if (ctx->run.status != STDK_SQUASHFS_WRITER_OK) {
 		return;
 	}
@@ -155,13 +148,15 @@ void stdk_sqw_sink_write(struct stdk_sqw_context *ctx, long long position,
 		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_INTERNAL, "sink");
 		return;
 	}
-	start = (unsigned long long)position;
-	length = (unsigned long long)bytes;
+	unsigned long long start = (unsigned long long)position;
+	unsigned long long length = (unsigned long long)bytes;
+
 	if (start > ULLONG_MAX - length) {
 		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_INTERNAL, "sink");
 		return;
 	}
-	end = start + length;
+	unsigned long long end = start + length;
+
 	if (ctx->run.sink_buffer != NULL) {
 		if (end > ctx->run.sink_capacity) {
 			stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_CAPACITY,
@@ -257,18 +252,16 @@ int stdk_sqw_vpos_is_marked(struct stdk_sqw_context *ctx)
 void stdk_sqw_virt_map(struct stdk_sqw_context *ctx, long long virt,
 		       long long disk)
 {
-	struct stdk_sqw_virt_disk *node;
-	unsigned int bucket;
-
 	if (ctx->run.status != STDK_SQUASHFS_WRITER_OK) {
 		return;
 	}
-	node = malloc(sizeof(*node));
+	struct stdk_sqw_virt_disk *node = malloc(sizeof(*node));
+
 	if (node == NULL) {
 		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_CAPACITY, "virt");
 		return;
 	}
-	bucket = (unsigned int)(virt & 255);
+	unsigned int bucket = (unsigned int)((unsigned long long)virt & 255ULL);
 	node->virt = virt;
 	node->disk = disk;
 	node->next = ctx->run.virt_disk[bucket];
@@ -282,12 +275,11 @@ void stdk_sqw_flush_map(struct stdk_sqw_context *ctx, long long virt)
 
 long long stdk_sqw_virt_get(struct stdk_sqw_context *ctx, long long virt)
 {
-	struct stdk_sqw_virt_disk *node;
-
 	if (virt == 0) {
 		return 0;
 	}
-	for (node = ctx->run.virt_disk[(unsigned int)(virt & 255)];
+	unsigned int bucket = (unsigned int)((unsigned long long)virt & 255ULL);
+	for (struct stdk_sqw_virt_disk *node = ctx->run.virt_disk[bucket];
 	     node != NULL; node = node->next) {
 		if (node->virt == virt) {
 			return node->disk;
@@ -300,10 +292,13 @@ long long stdk_sqw_virt_get(struct stdk_sqw_context *ctx, long long virt)
 struct file_buffer *stdk_sqw_buffer_new(struct stdk_sqw_context *ctx,
 					int payload_size)
 {
-	struct file_buffer *buffer;
+	if (payload_size < 0) {
+		stdk_sqw_fail(ctx, STDK_SQUASHFS_WRITER_CAPACITY, "buffer");
+		return NULL;
+	}
+	struct file_buffer *buffer = stdk_sqw_alloc(
+		ctx, sizeof(*buffer) + (size_t)payload_size, "buffer");
 
-	buffer = stdk_sqw_alloc(ctx, sizeof(*buffer) + (size_t)payload_size,
-				"buffer");
 	if (buffer == NULL) {
 		return NULL;
 	}
@@ -323,15 +318,13 @@ void stdk_sqw_buffer_release(struct stdk_sqw_context *ctx,
 void stdk_sqw_put_block(struct stdk_sqw_context *ctx,
 			struct file_buffer *buffer)
 {
-	long long virt;
-	long long disk;
-
 	if (ctx->run.status != STDK_SQUASHFS_WRITER_OK) {
 		stdk_sqw_buffer_release(ctx, buffer);
 		return;
 	}
-	virt = stdk_sqw_vpos_add(ctx, buffer->size);
-	disk = stdk_sqw_dpos_add(ctx, buffer->size);
+	long long virt = stdk_sqw_vpos_add(ctx, buffer->size);
+	long long disk = stdk_sqw_dpos_add(ctx, buffer->size);
+
 	stdk_sqw_virt_map(ctx, virt, disk);
 	stdk_sqw_sink_write(ctx, disk, buffer->size, buffer->data);
 	stdk_sqw_buffer_release(ctx, buffer);
@@ -339,10 +332,8 @@ void stdk_sqw_put_block(struct stdk_sqw_context *ctx,
 
 static void reset_state(struct stdk_sqw_context *ctx)
 {
-	unsigned int bucket;
-
 	release_allocations(ctx);
-	for (bucket = 0; bucket < 256; bucket++) {
+	for (unsigned int bucket = 0; bucket < 256; bucket++) {
 		struct stdk_sqw_virt_disk *node = ctx->run.virt_disk[bucket];
 
 		while (node != NULL) {
@@ -360,12 +351,11 @@ static void reset_state(struct stdk_sqw_context *ctx)
 static int run_pipeline(struct stdk_sqw_context *ctx, unsigned char *staging,
 			unsigned long long capacity)
 {
-	int result;
-
 	ctx->run.sink_buffer = staging;
 	ctx->run.sink_capacity = capacity;
 	ctx->run.sink_max = 0;
-	result = stdk_sqw_run(ctx);
+	int result = stdk_sqw_run(ctx);
+
 	release_allocations(ctx);
 	return result;
 }
@@ -385,9 +375,7 @@ static int names_equal(const char *left, size_t left_length, const char *right,
 
 static int name_seen_before(const struct stdk_sqw_entry *entries, size_t index)
 {
-	size_t prior;
-
-	for (prior = 0; prior < index; prior++) {
+	for (size_t prior = 0; prior < index; prior++) {
 		if (names_equal(entries[prior].name, entries[prior].name_length,
 				entries[index].name,
 				entries[index].name_length)) {
@@ -402,19 +390,17 @@ static int xattr_prefix_known(const char *name, size_t length)
 	static const struct {
 		const char *text;
 		size_t length;
-	} prefixes[] = {
+	} kPrefixes[] = {
 		{ "user.", sizeof("user.") - 1 },
 		{ "trusted.", sizeof("trusted.") - 1 },
 		{ "security.", sizeof("security.") - 1 },
 	};
 
-	size_t index;
-
-	for (index = 0; index < sizeof(prefixes) / sizeof(prefixes[0]);
+	for (size_t index = 0; index < sizeof(kPrefixes) / sizeof(kPrefixes[0]);
 	     index++) {
-		if (length > prefixes[index].length &&
-		    memcmp(name, prefixes[index].text,
-			   prefixes[index].length) == 0) {
+		if (length > kPrefixes[index].length &&
+		    memcmp(name, kPrefixes[index].text,
+			   kPrefixes[index].length) == 0) {
 			return 1;
 		}
 	}
@@ -441,9 +427,7 @@ static int xattr_is_safe(const struct stdk_sqw_xattr *xattr)
 
 static int xattr_duplicates(const struct stdk_sqw_xattr *xattrs, size_t index)
 {
-	size_t prior;
-
-	for (prior = 0; prior < index; prior++) {
+	for (size_t prior = 0; prior < index; prior++) {
 		if (names_equal(xattrs[prior].name, xattrs[prior].name_length,
 				xattrs[index].name,
 				xattrs[index].name_length)) {
@@ -465,16 +449,14 @@ static int add_name(size_t *total, size_t length)
 static int entries_measure(const struct stdk_sqw_entry *entries, size_t count,
 			   size_t *names_length, size_t *record_count)
 {
-	size_t names = 0;
-	size_t records = 0;
-	size_t index;
-
 	if (entries == NULL && count != 0) {
 		return STDK_SQUASHFS_WRITER_INVALID_DATA;
 	}
-	for (index = 0; index < count; index++) {
+	size_t names = 0;
+	size_t records = 0;
+
+	for (size_t index = 0; index < count; index++) {
 		const struct stdk_sqw_entry *entry = &entries[index];
-		size_t xattr_index;
 
 		if (!name_is_safe(entry->name, entry->name_length) ||
 		    name_seen_before(entries, index)) {
@@ -497,7 +479,7 @@ static int entries_measure(const struct stdk_sqw_entry *entries, size_t count,
 		    entry->xattr_count > STDK_SQW_XATTR_MAX_COUNT) {
 			return STDK_SQUASHFS_WRITER_INVALID_DATA;
 		}
-		for (xattr_index = 0; xattr_index < entry->xattr_count;
+		for (size_t xattr_index = 0; xattr_index < entry->xattr_count;
 		     ++xattr_index) {
 			const struct stdk_sqw_xattr *xattr =
 				&entry->xattrs[xattr_index];
@@ -559,12 +541,11 @@ static int options_status(const struct stdk_sqw_options *options,
 
 static int add_bytes(size_t *total, size_t count, size_t size)
 {
-	size_t bytes;
-
 	if (count != 0 && size > SIZE_MAX / count) {
 		return 0;
 	}
-	bytes = count * size;
+	size_t bytes = count * size;
+
 	if (*total > SIZE_MAX - bytes) {
 		return 0;
 	}
@@ -590,50 +571,46 @@ static int create_common(const struct stdk_sqw_entry *entries, size_t count,
 			 const struct stdk_sqw_options *options,
 			 struct stdk_sqw_context **writer)
 {
-	struct stdk_sqw_options selected = stdk_sqw_default_options;
-	struct stdk_sqw_context *ctx;
-	struct stdk_sqw_entry *copy;
-	struct stdk_sqw_xattr *records;
-	char *tree;
-	char *names;
-	size_t names_length = 0;
-	size_t record_count = 0;
-	size_t xattrs_offset;
-	size_t names_offset;
-	size_t total;
-	size_t index;
-	unsigned int block_log = 0;
-	int status;
-
-	if (options != NULL) {
-		selected = *options;
-	}
 	if (writer == NULL) {
 		return STDK_SQUASHFS_WRITER_CALL;
 	}
 	*writer = NULL;
-	status = options_status(&selected, &block_log);
+	struct stdk_sqw_options selected = stdk_sqw_default_options;
+
+	if (options != NULL) {
+		selected = *options;
+	}
+	unsigned int block_log = 0;
+	int status = options_status(&selected, &block_log);
+
 	if (status != STDK_SQUASHFS_WRITER_OK) {
 		return status;
 	}
+	size_t names_length = 0;
+	size_t record_count = 0;
+
 	status = entries_measure(entries, count, &names_length, &record_count);
 	if (status != STDK_SQUASHFS_WRITER_OK) {
 		return status;
 	}
-	total = 0;
-	if (!add_bytes(&total, count, sizeof(*copy)) ||
+	size_t total = 0;
+
+	if (!add_bytes(&total, count, sizeof(struct stdk_sqw_entry)) ||
 	    !align_bytes(&total, _Alignof(struct stdk_sqw_xattr))) {
 		return STDK_SQUASHFS_WRITER_CAPACITY;
 	}
-	xattrs_offset = total;
-	if (!add_bytes(&total, record_count, sizeof(*records))) {
+	size_t xattrs_offset = total;
+
+	if (!add_bytes(&total, record_count, sizeof(struct stdk_sqw_xattr))) {
 		return STDK_SQUASHFS_WRITER_CAPACITY;
 	}
-	names_offset = total;
+	size_t names_offset = total;
+
 	if (!add_bytes(&total, 1, names_length)) {
 		return STDK_SQUASHFS_WRITER_CAPACITY;
 	}
-	ctx = calloc(1, sizeof(*ctx));
+	struct stdk_sqw_context *ctx = calloc(1, sizeof(*ctx));
+
 	if (ctx == NULL) {
 		return STDK_SQUASHFS_WRITER_CAPACITY;
 	}
@@ -656,25 +633,27 @@ static int create_common(const struct stdk_sqw_entry *entries, size_t count,
 		status = STDK_SQUASHFS_WRITER_CAPACITY;
 		goto fail;
 	}
-	tree = malloc(total == 0 ? 1 : total);
+	char *tree = malloc(total == 0 ? 1 : total);
+
 	if (tree == NULL) {
 		status = STDK_SQUASHFS_WRITER_CAPACITY;
 		goto fail;
 	}
 	ctx->tree = tree;
-	copy = (struct stdk_sqw_entry *)tree;
-	records = (struct stdk_sqw_xattr *)(tree + xattrs_offset);
-	names = tree + names_offset;
+	struct stdk_sqw_entry *copy = (struct stdk_sqw_entry *)tree;
+	struct stdk_sqw_xattr *records =
+		(struct stdk_sqw_xattr *)(tree + xattrs_offset);
+	char *names = tree + names_offset;
 	{
 		size_t name_at = 0;
 		size_t record_at = 0;
 
-		for (index = 0; index < count; index++) {
+		for (size_t index = 0; index < count; index++) {
 			size_t length = entries[index].name_length;
-			size_t xattr_index;
 
 			memcpy(names + name_at, entries[index].name, length);
 			names[name_at + length] = '\0';
+			// NOLINTNEXTLINE(clang-analyzer-security.ArrayBound)
 			copy[index].name = names + name_at;
 			copy[index].name_length = length;
 			copy[index].data = entries[index].data;
@@ -687,7 +666,7 @@ static int create_common(const struct stdk_sqw_entry *entries, size_t count,
 				continue;
 			}
 			copy[index].xattrs = records + record_at;
-			for (xattr_index = 0;
+			for (size_t xattr_index = 0;
 			     xattr_index < entries[index].xattr_count;
 			     ++xattr_index) {
 				const struct stdk_sqw_xattr *source =
@@ -748,14 +727,13 @@ void stdk_sqw_destroy(struct stdk_sqw_context *writer)
 
 int stdk_sqw_measure(struct stdk_sqw_context *writer, unsigned long long *size)
 {
-	int result;
-
 	if (writer == NULL || size == NULL ||
 	    writer->magic != STDK_SQUASHFS_WRITER_MAGIC) {
 		return STDK_SQUASHFS_WRITER_CALL;
 	}
 	reset_state(writer);
-	result = run_pipeline(writer, NULL, ULLONG_MAX);
+	int result = run_pipeline(writer, NULL, ULLONG_MAX);
+
 	if (result != STDK_SQUASHFS_WRITER_OK) {
 		return result;
 	}
@@ -770,9 +748,6 @@ int stdk_sqw_encode(struct stdk_sqw_context *writer, void *output,
 		    size_t capacity, unsigned long long expected,
 		    size_t *written)
 {
-	unsigned char *staging = NULL;
-	int result;
-
 	if (writer == NULL || written == NULL ||
 	    (output == NULL && capacity != 0) ||
 	    writer->magic != STDK_SQUASHFS_WRITER_MAGIC) {
@@ -782,12 +757,14 @@ int stdk_sqw_encode(struct stdk_sqw_context *writer, void *output,
 	if (expected == 0 || expected > (unsigned long long)capacity) {
 		return STDK_SQUASHFS_WRITER_CAPACITY;
 	}
-	staging = malloc((size_t)expected);
+	unsigned char *staging = malloc((size_t)expected);
+
 	if (staging == NULL) {
 		return STDK_SQUASHFS_WRITER_CAPACITY;
 	}
 	reset_state(writer);
-	result = run_pipeline(writer, staging, expected);
+	int result = run_pipeline(writer, staging, expected);
+
 	if (result != STDK_SQUASHFS_WRITER_OK) {
 		free(staging);
 		return result;

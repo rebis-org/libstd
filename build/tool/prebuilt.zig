@@ -13,7 +13,7 @@ fn nextArg(iterator: *std.process.Args.Iterator) []const u8 {
     return iterator.next() orelse fail("is missing a command-line argument.", .{});
 }
 
-fn runVisible(
+fn runChecked(
     allocator: std.mem.Allocator,
     io: std.Io,
     argv: []const []const u8,
@@ -24,9 +24,11 @@ fn runVisible(
 ) void {
     const result = std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .path = cwd }, .environ_map = env }) catch |err|
         fail("could not run {s} ({s}).", .{ argv[0], @errorName(err) });
-    if (result.stdout.len != 0) std.debug.print("{s}", .{result.stdout});
-    if (result.stderr.len != 0) std.debug.print("{s}", .{result.stderr});
-    if (!support.succeeded(result)) fail(message, args);
+    if (!support.succeeded(result)) {
+        if (result.stdout.len != 0) std.debug.print("{s}", .{result.stdout});
+        if (result.stderr.len != 0) std.debug.print("{s}", .{result.stderr});
+        fail(message, args);
+    }
 }
 
 fn requireOnPath(allocator: std.mem.Allocator, io: std.Io, path_env: []const u8, name: []const u8) void {
@@ -260,13 +262,13 @@ pub fn hostMain(init: std.process.Init, skip: usize) !void {
     try build_env.put("CFLAGS", "-fvisibility=hidden -fno-sanitize=undefined");
     try build_env.put("ZERO_AR_DATE", "1");
 
-    runVisible(allocator, io, &.{
+    runChecked(allocator, io, &.{
         "perl",   "Configure", configure_target, "no-shared", "no-tests",  "no-docs",
         "no-asm", "no-apps",   "no-zlib",        "no-zstd",   "no-brotli",
     }, work, &build_env, "could not build libcrypto and libssl for {s}.", .{configure_target});
     const jobs = std.Thread.getCpuCount() catch 4;
     const make_jobs = try allocator.print("-j{d}", .{jobs});
-    runVisible(allocator, io, &.{ "make", make_jobs, "build_libs" }, work, &build_env, "could not build libcrypto and libssl for {s}.", .{configure_target});
+    runChecked(allocator, io, &.{ "make", make_jobs, "build_libs" }, work, &build_env, "could not build libcrypto and libssl for {s}.", .{configure_target});
 
     try copyTree(io, allocator, try std.Io.Dir.path.join(allocator, &.{ work, "include" }), try std.Io.Dir.path.join(allocator, &.{ output, "include" }));
     const crypto_source = try std.Io.Dir.path.join(allocator, &.{ work, "libcrypto.a" });
@@ -319,8 +321,8 @@ pub fn hostMain(init: std.process.Init, skip: usize) !void {
     if (prefixed != mangled.items.len) fail("defines {d} prefixed symbols but the manifest names {d}.", .{ prefixed, mangled.items.len });
     if (unprefixed != 0) fail("still defines {d} unprefixed C symbols.", .{unprefixed});
 
-    runVisible(allocator, io, &.{ "ar", "x", crypto_output }, try std.Io.Dir.path.join(allocator, &.{ output, "objects", "crypto" }), parent_env, "could not extract the libcrypto archive.", .{});
-    runVisible(allocator, io, &.{ "ar", "x", ssl_output }, try std.Io.Dir.path.join(allocator, &.{ output, "objects", "ssl" }), parent_env, "could not extract the libssl archive.", .{});
+    runChecked(allocator, io, &.{ "ar", "x", crypto_output }, try std.Io.Dir.path.join(allocator, &.{ output, "objects", "crypto" }), parent_env, "could not extract the libcrypto archive.", .{});
+    runChecked(allocator, io, &.{ "ar", "x", ssl_output }, try std.Io.Dir.path.join(allocator, &.{ output, "objects", "ssl" }), parent_env, "could not extract the libssl archive.", .{});
 
     const crypto_members = std.process.run(allocator, io, .{ .argv = &.{ "ar", "t", crypto_output }, .environ_map = parent_env }) catch |err|
         fail("could not list the libcrypto archive ({s}).", .{@errorName(err)});

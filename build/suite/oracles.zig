@@ -1,11 +1,13 @@
 const std = @import("std");
 
 const components = @import("components");
+const digest = @import("digest");
 const options = @import("options");
 
 const api = @import("api.zig");
 const archive = @import("archive.zig");
 const bound = @import("bound.zig");
+const boundary = @import("boundary.zig");
 const checksum = @import("checksum.zig");
 const containers = @import("containers.zig");
 const harness = @import("harness.zig");
@@ -137,6 +139,7 @@ const scenarios = scenario_block: {
     const groups = [_][]const harness.Scenario{
         &protocol.scenarios,
         &bound.scenarios,
+        &boundary.scenarios,
         &.{registry_checks.scenario},
         &api.scenarios,
         &interop.scenarios,
@@ -168,6 +171,8 @@ pub fn main(init: std.process.Init) !void {
     var filter_scenario: ?[]const u8 = null;
     var catalog_path: ?[]const u8 = null;
     var strict = false;
+    var inventory = false;
+    var inventory_check: ?[]const u8 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--suite")) {
             filter_suite = args.next() orelse return error.MissingSuiteArgument;
@@ -175,6 +180,10 @@ pub fn main(init: std.process.Init) !void {
             filter_scenario = args.next() orelse return error.MissingScenarioArgument;
         } else if (std.mem.eql(u8, arg, "--strict")) {
             strict = true;
+        } else if (std.mem.eql(u8, arg, "--inventory")) {
+            inventory = true;
+        } else if (std.mem.startsWith(u8, arg, "--inventory=")) {
+            inventory_check = arg["--inventory=".len..];
         } else if (catalog_path == null) {
             catalog_path = arg;
         } else {
@@ -182,9 +191,56 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (inventory) {
+        var line_buffer: [512]u8 = undefined;
+        for (scenarios) |scenario| {
+            const line = std.mem.print(&line_buffer, "{s}\t{s}\n", .{ scenario.suite, scenario.name }) catch return error.InventoryNameTooLong;
+            std.Io.File.stdout().writeStreamingAll(init.io, line) catch {};
+        }
+        return;
+    }
+    if (inventory_check) |path| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(1 << 24));
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var rows: usize = 0;
+        var missing: usize = 0;
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const tab = std.mem.findScalar(u8, line, '\t') orelse return error.InventoryRowMalformed;
+            const suite = line[0..tab];
+            const name = line[tab + 1 ..];
+            var found = false;
+            for (scenarios) |scenario| {
+                if (std.mem.eql(u8, scenario.suite, suite) and std.mem.eql(u8, scenario.name, name)) {
+                    found = true;
+                    break;
+                }
+            }
+            rows += 1;
+            if (!found) {
+                missing += 1;
+                std.debug.print("inventory row lost: {s}\t{s}\n", .{ suite, name });
+            }
+        }
+        if (missing != 0) {
+            std.debug.print("inventory check failed: {d} of {d} rows are not in this configuration.\n", .{ missing, rows });
+            std.process.exit(1);
+        }
+        std.debug.print("inventory check: {d} rows present.\n", .{rows});
+        return;
+    }
+
     std.debug.print("oracles start.\n", .{});
     const parsed = try harness.loadCatalog(catalog_path orelse return error.MissingCatalogArgument);
-    std.debug.print("oracle catalog epoch: {d}.\n", .{parsed.epoch});
+    std.debug.print("oracle catalog epoch: {d}.\n", .{parsed.version});
+    var reference_buffer: [128]u8 = undefined;
+    const reference_line = std.mem.print(&reference_buffer, "oracle reference digest: {s}.\n", .{digest.digest}) catch "oracle reference digest unavailable.\n";
+    std.debug.print("{s}", .{reference_line});
+    std.Io.File.stdout().writeStreamingAll(init.io, reference_line) catch {};
+    if (!std.mem.eql(u8, digest.digest, lib.digest)) {
+        std.debug.print("oracle reference digest mismatch: recorded {s}, observed {s}.\n", .{ lib.digest, digest.digest });
+        std.process.exit(1);
+    }
     for (lib.requiredStatuses()) |entry| {
         std.debug.print("oracle lib {s}: available.\n", .{entry.name});
     }
@@ -247,7 +303,7 @@ fn grammarArmedScenario(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "archive squashfs ");
 }
 
-const grammar_only_suites = [_][]const u8{ "bound", "lzma", "xz", "tar", "zip", "sevenzip", "archive", "containers", "interop" };
+const grammar_only_suites = [_][]const u8{ "bound", "lzma", "xz", "tar", "zip", "seven_zip", "archive", "containers", "interop" };
 
 fn grammarOnly(suite: []const u8) bool {
     for (grammar_only_suites) |name| {

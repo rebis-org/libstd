@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const crypto = @import("common/primitive/crypto.zig");
+const crypto = @import("substrate").primitive.crypto;
 
 const traces = 1_000_000;
 const partitions = 64;

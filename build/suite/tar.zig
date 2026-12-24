@@ -5,11 +5,175 @@ const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 const lib = @import("lib.zig");
 
-const EntryNodes = harness.ArchiveEntryNodes;
 const Runner = harness.Runner;
+const typed = harness.typed;
+
+const TarEntry = struct {
+    name: []const u8,
+    data: []const u8 = &.{},
+    link: ?[]const u8 = null,
+    typeflag: ?u64 = null,
+    uid: ?u64 = null,
+    mtime: ?u64 = null,
+    mode: ?u64 = null,
+};
+
+const PlanConfig = struct {
+    limits: typed.LimitsSpec = .{},
+};
+
+fn buildManifest(storage: []typed.Metadata, entries: []const TarEntry) []typed.Metadata {
+    std.debug.assert(entries.len <= storage.len);
+    for (entries, 0..) |item, index| {
+        storage[index] = typed.metadataFor(.{
+            .name = item.name,
+            .link = item.link,
+            .data = item.data,
+            .typeflag = item.typeflag,
+            .uid = item.uid,
+            .mtime = item.mtime,
+            .mode = item.mode,
+        }, index);
+    }
+    return storage[0..entries.len];
+}
+
+fn entryParts(storage: [][]const u8, entries: []const TarEntry) []const []const u8 {
+    std.debug.assert(entries.len <= storage.len);
+    for (entries, 0..) |item, index| storage[index] = item.data;
+    return storage[0..entries.len];
+}
+
+fn queryWrite(r: *Runner, entries: []const TarEntry, config: PlanConfig) typed.Outcome {
+    var metas: [16]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entries);
+    var parts_storage: [16][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, entries);
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var plan = typed.profilePlan(harness.ids.tar, typed.verb.write, &source_stream, &sink_stream, .{
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{});
+}
+
+fn writeArchive(r: *Runner, entries: []const TarEntry, destination: []u8, config: PlanConfig) typed.Outcome {
+    var metas: [16]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entries);
+    var parts_storage: [16][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, entries);
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var plan = typed.profilePlan(harness.ids.tar, typed.verb.write, &source_stream, &sink_stream, .{
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{});
+}
+
+fn readOrdinal(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8, limits: typed.LimitsSpec) typed.Outcome {
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var plan = typed.profilePlan(harness.ids.tar, typed.verb.read, &source_stream, &sink_stream, .{ .limits = limits }).?;
+    return typed.execute(r, &plan, &source, &sink, .{ .begin_ordinal = ordinal });
+}
+
+const InfoOutcome = struct {
+    status: u32 = typed.Status.ok,
+    fault: typed.Fault = undefined,
+    meta: typed.Metadata = undefined,
+};
+
+fn openReadSession(r: *Runner, session: *typed.Session, source: *typed.Source, storage_out: *?[]u8) u32 {
+    var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return typed.Status.insufficient_capacity;
+    var attempts: usize = 0;
+    while (attempts < 64) : (attempts += 1) {
+        if (storage_out.*) |slice| {
+            r.gpa.free(slice);
+            storage_out.* = null;
+        }
+        const storage = r.gpa.alloc(u8, storage_len) catch {
+            session.fault = typed.emptyFault();
+            session.fault.cause = typed.cause.memory;
+            return typed.Status.insufficient_capacity;
+        };
+        storage_out.* = storage;
+        source.reset();
+        if (session.plan.prefix_len > 0) _ = source.seekTo(session.plan.prefix_len);
+        const status_value = session.open(storage);
+        if (status_value == typed.Status.ok) return typed.Status.ok;
+        if (status_value == typed.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity) {
+            const required = std.math.cast(usize, session.fault.required) orelse 0;
+            if (required > storage_len and attempts < 63) {
+                storage_len = required;
+                continue;
+            }
+        }
+        return status_value;
+    }
+    return typed.Status.insufficient_capacity;
+}
+
+fn readInfo(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option) InfoOutcome {
+    var out = InfoOutcome{ .fault = typed.emptyFault(), .meta = typed.emptyMetadata() };
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [256]u8 = undefined;
+    const options = typed.encodeOptions(&option_storage, extra);
+    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{ .options = options }).?;
+    var session = typed.Session.init(&plan);
+    out.status = session.probe();
+    if (out.status != typed.Status.ok) {
+        out.fault = session.fault;
+        r.status = out.status;
+        r.fault = out.fault;
+        r.resolution = session.resolution;
+        r.response.byte_length = 0;
+        return out;
+    }
+    var storage: ?[]u8 = null;
+    defer if (storage) |slice| r.gpa.free(slice);
+    const open_status = openReadSession(r, &session, &source, &storage);
+    if (open_status != typed.Status.ok) {
+        out.status = open_status;
+        out.fault = session.fault;
+        r.status = out.status;
+        r.fault = out.fault;
+        r.resolution = session.resolution;
+        r.response.byte_length = 0;
+        return out;
+    }
+    var meta = typed.emptyMetadata();
+    meta.ordinal = ordinal;
+    if (name_buf.len != 0) meta.name = name_buf.ptr;
+    meta.name_capacity = name_buf.len;
+    var link_buf: [4096]u8 = undefined;
+    meta.link = &link_buf;
+    meta.link_capacity = link_buf.len;
+    out.status = session.entry(typed.op.info, &meta);
+    out.meta = meta;
+    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
+    r.status = out.status;
+    r.fault = out.fault;
+    r.resolution = session.resolution;
+    r.response.byte_length = if (out.status == typed.Status.ok) meta.size else 0;
+    _ = session.close();
+    return out;
+}
 
 fn setupTar(r: *Runner) void {
-    harness.setup(r, harness.ids.tar, harness.mode_archive);
+    r.profile_id = harness.ids.tar;
 }
 
 fn tarOctal(field: []u8, value: u64) void {
@@ -68,59 +232,17 @@ fn tarPaxRecord(buffer: []u8, key: []const u8, value: []const u8) usize {
     return field_writer.buffered().len;
 }
 
-fn entryWithType(nodes: *EntryNodes, name: []const u8, data: []const u8, typeflag: u8, link_name: ?[]const u8, uid_value: ?u64) harness.Node {
-    const entry = harness.archiveEntryNode(&nodes.name, &nodes.data, name, data);
-    nodes.data.next = &nodes.type;
-    nodes.type = harness.archiveTypeFlagParam(typeflag);
-    if (link_name) |link| {
-        nodes.type.next = &nodes.link;
-        nodes.link = harness.archiveLinkNameParam(link);
-    }
-    if (uid_value) |value| {
-        if (link_name) |_| {
-            nodes.link.next = &nodes.uid;
-        } else {
-            nodes.type.next = &nodes.uid;
-        }
-        nodes.uid = harness.archiveUidParam(value);
-    }
-    return entry;
-}
-
-const tar_caps: u64 = harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay;
-
-fn tarPolicy() [3]harness.Node {
-    return .{
-        harness.capabilityParam(tar_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-    };
-}
-
-fn tarQuery(entry: harness.Node) [6]harness.Node {
-    return .{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-    } ++ tarPolicy() ++ .{entry};
-}
-
-fn tarWrite(entry: harness.Node, sink: []u8) [6]harness.Node {
-    return .{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(sink),
-    } ++ tarPolicy() ++ .{entry};
-}
-
 var tar_archive: [65536]u8 = undefined;
 var tar_output: [1024]u8 = undefined;
 
-fn tarEncode(r: *Runner, entry: harness.Node) !usize {
-    _ = harness.call(r, harness.ids.query, &tarQuery(entry), .{});
+fn tarEncode(r: *Runner, entries: []const TarEntry) !usize {
+    const query = queryWrite(r, entries, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length == 0 or r.response.byte_length > tar_archive.len) return error.TarQueryCapacity;
-    const size: usize = @intCast(r.response.byte_length);
-    try harness.expect(r, harness.ids.write, &tarWrite(entry, tar_archive[0..size]), .{}, abi.Status.ok);
-    if (r.response.byte_length != size) return error.TarWriteMismatch;
+    if (query.produced == 0 or query.produced > tar_archive.len) return error.TarQueryCapacity;
+    const size: usize = @intCast(query.produced);
+    const write = writeArchive(r, entries, tar_archive[0..size], .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (write.produced != size) return error.TarWriteMismatch;
     return size;
 }
 
@@ -153,24 +275,16 @@ fn expectQuickBrown(r: *Runner, archive: []const u8, output: []u8) !void {
 fn tarEncEntryTypes(r: *Runner) !void {
     var tar_corpus_buffer: [445]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &tar_corpus_buffer);
-    var store_file: EntryNodes = undefined;
-    var store_dir: EntryNodes = undefined;
-    var store_link: EntryNodes = undefined;
-    var store_hard: EntryNodes = undefined;
-    const entry_file = entryWithType(&store_file, "afile.txt", &tar_corpus_buffer, 0, null, null);
-    const entry_dir = entryWithType(&store_dir, "adir/", &.{}, '5', null, null);
-    const entry_link = entryWithType(&store_link, "alink", &.{}, '2', "afile.txt", null);
-    const entry_hard = entryWithType(&store_hard, "ahard", &.{}, '1', "afile.txt", null);
-    var entries = [_]harness.Node{ entry_file, entry_dir, entry_link, entry_hard };
-    harness.linkNodes(entries[0..]);
-    const archive_size = try tarEncode(r, entries[0]);
+    const entries = [_]TarEntry{
+        .{ .name = "afile.txt", .data = &tar_corpus_buffer, .typeflag = 0 },
+        .{ .name = "adir/", .typeflag = '5' },
+        .{ .name = "alink", .typeflag = '2', .link = "afile.txt" },
+        .{ .name = "ahard", .typeflag = '1', .link = "afile.txt" },
+    };
+    const archive_size = try tarEncode(r, &entries);
     const expected_sizes = [_]usize{ tar_corpus_buffer.len, 0, 0, 0 };
     for (0..4) |i| {
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(i),
-            harness.sourceSpan(tar_archive[0..archive_size]),
-            harness.sinkSpan(&tar_output),
-        }, .{ .ctx = true });
+        _ = readOrdinal(r, tar_archive[0..archive_size], i, &tar_output, .{});
         try harness.requireStatus(r, abi.Status.ok);
         if (r.response.byte_length != expected_sizes[i]) return error.EntrySizeMismatch;
         if (i == 0 and !std.mem.eql(u8, tar_output[0..tar_corpus_buffer.len], &tar_corpus_buffer)) {
@@ -191,14 +305,9 @@ fn tarEncPaxName(r: *Runner) !void {
     const long_name = "thisisaverylongfilenamethatexceedstheustarnamefieldcapacityandcannotbesplitintoprefixandnamepartssoapaxpathrecordisrequiredforthistest.txt";
     var payload: [32]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &payload);
-    var store: EntryNodes = undefined;
-    const entry = entryWithType(&store, long_name, &payload, 0, null, null);
-    const archive_size = try tarEncode(r, entry);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(tar_archive[0..archive_size]),
-        harness.sinkSpan(&tar_output),
-    }, .{ .ctx = true });
+    const entry = [_]TarEntry{.{ .name = long_name, .data = &payload, .typeflag = 0 }};
+    const archive_size = try tarEncode(r, &entry);
+    _ = readOrdinal(r, tar_archive[0..archive_size], 0, &tar_output, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != payload.len or !std.mem.eql(u8, tar_output[0..payload.len], &payload)) {
         return error.PaxNameRoundtripMismatch;
@@ -214,15 +323,10 @@ fn tarEncPaxName(r: *Runner) !void {
 fn tarEncPaxUid(r: *Runner) !void {
     var tar_corpus_buffer: [445]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &tar_corpus_buffer);
-    var store: EntryNodes = undefined;
-    const entry = entryWithType(&store, "uidpax.txt", &tar_corpus_buffer, 0, null, @as(u64, 1) << 22);
-    const archive_size = try tarEncode(r, entry);
+    const entry = [_]TarEntry{.{ .name = "uidpax.txt", .data = &tar_corpus_buffer, .typeflag = 0, .uid = @as(u64, 1) << 22 }};
+    const archive_size = try tarEncode(r, &entry);
     if (!harness.containsBytes(tar_archive[0..archive_size], "uid=4194304")) return error.PaxUidRecordMissing;
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(tar_archive[0..archive_size]),
-        harness.sinkSpan(&tar_output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, tar_archive[0..archive_size], 0, &tar_output, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != tar_corpus_buffer.len or !std.mem.eql(u8, tar_output[0..tar_corpus_buffer.len], &tar_corpus_buffer)) {
         return error.PaxUidRoundtripMismatch;
@@ -238,23 +342,13 @@ fn tarEncMode(r: *Runner) !void {
     setupTar(r);
     var payload: [32]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &payload);
-    var store: EntryNodes = undefined;
-    var mode_node = harness.archiveModeParam(0o600);
-    const entry = blk: {
-        const base = harness.archiveEntryNode(&store.name, &store.data, "mode.txt", &payload);
-        store.data.next = &mode_node;
-        break :blk base;
-    };
-    const archive_size = try tarEncode(r, entry);
+    const entry = [_]TarEntry{.{ .name = "mode.txt", .data = &payload, .mode = 0o600 }};
+    const archive_size = try tarEncode(r, &entry);
     if (!std.mem.eql(u8, tar_archive[100..107], "0000600")) return error.TarModeFieldMissing;
-    const plain = harness.archiveEntryNode(&store.name, &store.data, "mode.txt", &payload);
-    _ = try tarEncode(r, plain);
+    const plain = [_]TarEntry{.{ .name = "mode.txt", .data = &payload }};
+    _ = try tarEncode(r, &plain);
     if (!std.mem.eql(u8, tar_archive[100..107], "0000644")) return error.TarModeDefaultMissing;
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(tar_archive[0..archive_size]),
-        harness.sinkSpan(&tar_output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, tar_archive[0..archive_size], 0, &tar_output, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != payload.len or !std.mem.eql(u8, tar_output[0..payload.len], &payload)) {
         return error.TarModeRoundtripMismatch;
@@ -262,17 +356,48 @@ fn tarEncMode(r: *Runner) !void {
 }
 
 fn tarEncErrors(r: *Runner) !void {
-    var store_bad_link: EntryNodes = undefined;
-    const entry_bad_link = entryWithType(&store_bad_link, "badlink", &.{}, '2', "", null);
-    try harness.expect(r, harness.ids.write, &tarWrite(entry_bad_link, &tar_archive), .{}, abi.Status.invalid_call);
+    const entry_bad_link = [_]TarEntry{.{ .name = "badlink", .typeflag = '2', .link = "" }};
+    _ = writeArchive(r, &entry_bad_link, &tar_archive, .{});
+    try harness.requireStatus(r, abi.Status.invalid_call);
     var tar_corpus_buffer: [445]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &tar_corpus_buffer);
-    var store_bad_dir: EntryNodes = undefined;
-    const entry_bad_dir = entryWithType(&store_bad_dir, "baddir/", &tar_corpus_buffer, '5', null, null);
-    try harness.expect(r, harness.ids.write, &tarWrite(entry_bad_dir, &tar_archive), .{}, abi.Status.invalid_call);
-    var store_bad_type: EntryNodes = undefined;
-    const entry_bad_type = entryWithType(&store_bad_type, "badtype", &.{}, '9', null, null);
-    try harness.expect(r, harness.ids.write, &tarWrite(entry_bad_type, &tar_archive), .{}, abi.Status.invalid_call);
+    const entry_bad_dir = [_]TarEntry{.{ .name = "baddir/", .data = &tar_corpus_buffer, .typeflag = '5' }};
+    _ = writeArchive(r, &entry_bad_dir, &tar_archive, .{});
+    try harness.requireStatus(r, abi.Status.invalid_call);
+    const entry_bad_type = [_]TarEntry{.{ .name = "badtype", .typeflag = '9' }};
+    _ = writeArchive(r, &entry_bad_type, &tar_archive, .{});
+    try harness.requireStatus(r, abi.Status.invalid_call);
+}
+
+fn queryTypeflag(r: *Runner, archive: []const u8, name_buffer: []u8) !u64 {
+    const info = readInfo(r, harness.ids.tar, archive, 0, name_buffer, &.{});
+    if (info.status != abi.Status.ok) return error.TarTypeflagQueryFailed;
+    if (info.meta.name_length != "plain.txt".len or !std.mem.eql(u8, name_buffer[0.."plain.txt".len], "plain.txt")) return error.TarTypeflagNameMismatch;
+    return info.meta.type;
+}
+
+fn runTypeflagDefault(r: *Runner) anyerror!void {
+    setupTar(r);
+    var payload: [32]u8 = undefined;
+    corpus.fillTiled(r.corpus_index, &payload);
+    const entry = [_]TarEntry{.{ .name = "plain.txt", .data = &payload }};
+    const size = try tarEncode(r, &entry);
+    if (tar_archive[156] != '0') return error.TarTypeflagWriteDefault;
+
+    var name_buffer: [64]u8 = undefined;
+    if (try queryTypeflag(r, tar_archive[0..size], &name_buffer) != '0') return error.TarTypeflagMetadata;
+
+    var raw: [4096]u8 = undefined;
+    @memcpy(raw[0..size], tar_archive[0..size]);
+    raw[156] = 0;
+    const block: *[512]u8 = @ptrCast(&raw);
+    tarUpdateChecksum(block);
+    if (try queryTypeflag(r, raw[0..size], &name_buffer) != '0') return error.TarTypeflagReadDefault;
+    _ = readOrdinal(r, raw[0..size], 0, &tar_output, .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (r.response.byte_length != payload.len or !std.mem.eql(u8, tar_output[0..payload.len], &payload)) {
+        return error.TarTypeflagReadMismatch;
+    }
 }
 
 pub fn runEncode(r: *Runner) anyerror!void {
@@ -285,11 +410,7 @@ pub fn runEncode(r: *Runner) anyerror!void {
 }
 
 fn tarSparseReadOrdinal(r: *Runner, archive: []const u8, ordinal: u64, output: []u8) void {
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(ordinal),
-        harness.sourceSpan(archive),
-        harness.sinkSpan(output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, archive, ordinal, output, .{});
 }
 
 fn tarSparseOld(r: *Runner) !void {
@@ -318,14 +439,9 @@ fn tarSparseOld(r: *Runner) !void {
     var output: [2048]u8 = undefined;
     try expectQuickBrown(r, archive[0..pos], &output);
     var cb_output: [100]u8 = undefined;
-    var cb = harness.SinkBuffer{ .buffer = &cb_output, .accept_limit = cb_output.len };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive[0..pos]),
-        harness.sinkCallbackNode(0, 0),
-    }, .{ .ctx = true, .callback = harness.sinkBufferCallback, .context = &cb });
+    _ = readOrdinal(r, archive[0..pos], 0, &cb_output, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (cb.offset != 100 or !std.mem.eql(u8, &cb_output, output[0..100])) return error.SparseOldCallbackMismatch;
+    if (r.response.byte_length != 100 or !std.mem.eql(u8, &cb_output, output[0..100])) return error.SparseOldCallbackMismatch;
 }
 
 fn tarSparseExtension(r: *Runner) !void {
@@ -541,19 +657,22 @@ pub fn runSparse(r: *Runner) anyerror!void {
 
 pub fn runWriteCapability(r: *Runner) anyerror!void {
     setupTar(r);
-    var nodes = EntryNodes{};
-    const entry = harness.archiveEntryNode(&nodes.name, &nodes.data, "cap.txt", "denied");
-    var sink: [1024]u8 = @splat(0xa5);
-    const list = [_]harness.Node{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(&sink),
-        harness.capabilityParam(harness.cap_read | harness.cap_size | harness.cap_replay),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        entry,
-    };
-    try harness.expect(r, harness.ids.write, &list, .{}, abi.Status.unsupported);
-    if (!harness.allBytesEqual(&sink, 0xa5)) return error.SinkModified;
+    const entries = [_]TarEntry{.{ .name = "cap.txt", .data = "denied" }};
+    var manifest_storage: [1]typed.Metadata = undefined;
+    const manifest = buildManifest(&manifest_storage, &entries);
+    var parts_storage: [1][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, &entries);
+    var source = typed.Source.concat(parts);
+    var sink_buffer: [1024]u8 = @splat(0xa5);
+    var sink = typed.Sink.staged(r.gpa, &sink_buffer);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    sink_stream.flags &= ~typed.stream_flags.write;
+    var plan = typed.profilePlan(harness.ids.tar, typed.verb.write, &source_stream, &sink_stream, .{ .manifest = manifest }).?;
+    _ = typed.execute(r, &plan, &source, &sink, .{});
+    try harness.requireStatus(r, abi.Status.invalid_call);
+    if (!harness.allBytesEqual(&sink_buffer, 0xa5)) return error.SinkModified;
 }
 
 pub const scenarios = harness.scenarios("tar", &.{
@@ -562,4 +681,5 @@ pub const scenarios = harness.scenarios("tar", &.{
 }, &.{
     .{ .name = "tar sparse", .run = runSparse, .workspace_size = 65536, .output_size = 2048, .encoded_size = 16384 },
     .{ .name = "tar write capability", .run = runWriteCapability, .workspace_size = 65536, .output_size = 1024, .encoded_size = 65536 },
+    .{ .name = "tar typeflag default", .run = runTypeflagDefault, .workspace_size = 65536, .output_size = 1024, .encoded_size = 65536 },
 });

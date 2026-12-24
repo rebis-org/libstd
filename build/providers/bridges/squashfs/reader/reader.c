@@ -86,19 +86,18 @@ void *stdk_squashfs_reader_calloc(size_t count, size_t size, const char *func)
 
 void *stdk_squashfs_reader_realloc(void *pointer, size_t size, const char *func)
 {
-	struct stdk_squashfs_reader *ctx;
-	void *block;
-
 	if (pointer == NULL) {
 		return stdk_squashfs_reader_alloc(size, func);
 	}
-	ctx = reader_allocation_context();
+	struct stdk_squashfs_reader *ctx = reader_allocation_context();
+
 	if (!stdk_sq_owns(pointer)) {
 		stdk_squashfs_reader_fatal(STDK_SQUASHFS_READER_INTERNAL,
 					   "realloc of an untracked block (%s)",
 					   func);
 	}
-	block = stdk_sq_realloc(&ctx->arena, pointer, size);
+	void *block = stdk_sq_realloc(&ctx->arena, pointer, size);
+
 	if (block == NULL) {
 		stdk_squashfs_reader_fatal(STDK_SQUASHFS_READER_CAPACITY,
 					   "allocation refused (%s)", func);
@@ -128,12 +127,11 @@ char *stdk_squashfs_reader_strndup(const char *text, size_t length,
 
 void stdk_squashfs_reader_free(void *pointer)
 {
-	struct stdk_squashfs_reader *ctx;
-
 	if (pointer == NULL) {
 		return;
 	}
-	ctx = stdk_squashfs_reader_active();
+	struct stdk_squashfs_reader *ctx = stdk_squashfs_reader_active();
+
 	if (ctx == NULL || !stdk_sq_owns(pointer)) {
 		abort();
 	}
@@ -185,12 +183,9 @@ struct stdk_squashfs_metadata_entry *
 stdk_squashfs_reader_metadata(struct stdk_squashfs_metadata_cache *cache,
 			      long long start)
 {
-	struct stdk_squashfs_reader *ctx = stdk_squashfs_reader_active();
 	struct stdk_squashfs_metadata_entry *entry =
 		&cache->entries[(unsigned long long)start %
 				STDK_SQUASHFS_CACHE_ENTRIES];
-	long long next;
-	int result;
 
 	if (entry->used != 0 && entry->start == start) {
 		return entry;
@@ -199,7 +194,9 @@ stdk_squashfs_reader_metadata(struct stdk_squashfs_metadata_cache *cache,
 		entry->buffer = stdk_squashfs_reader_alloc(
 			SQUASHFS_METADATA_SIZE, __func__);
 	}
-	result = read_block(-1, start, &next, 0, entry->buffer);
+	long long next = 0;
+	int result = read_block(-1, start, &next, 0, entry->buffer);
+
 	if (result == 0) {
 		stdk_squashfs_reader_note("metadata block read failed");
 		return NULL;
@@ -260,9 +257,6 @@ static void ensure_buffers(struct stdk_squashfs_reader *ctx)
 static int decompress_at(struct stdk_squashfs_reader *ctx, long long position,
 			 unsigned int compressed_size, unsigned int *produced)
 {
-	int error = 0;
-	int result;
-
 	ensure_buffers(ctx);
 	if (compressed_size == 0 || compressed_size > ctx->block_size) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
@@ -272,10 +266,12 @@ static int decompress_at(struct stdk_squashfs_reader *ctx, long long position,
 	    (long long)compressed_size) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
-	result = compressor_uncompress(ctx->compressor, ctx->data_buffer,
-				       ctx->compressed_buffer,
-				       (int)compressed_size,
-				       (int)ctx->block_size, &error);
+	int error = 0;
+	int result = compressor_uncompress(ctx->compressor, ctx->data_buffer,
+					   ctx->compressed_buffer,
+					   (int)compressed_size,
+					   (int)ctx->block_size, &error);
+
 	if (result < 0) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
@@ -288,29 +284,28 @@ static int decode_file(struct stdk_squashfs_reader *ctx, struct inode *inode,
 		       size_t *output_length)
 {
 	unsigned int block_size = ctx->sblk.s.block_size;
-	size_t file_size;
-	size_t written = 0;
-	long long position = inode->start;
 	int blocks = inode->blocks;
-	size_t file_end;
-	int index;
 	unsigned char *target = output;
 
 	if (inode->data < 0) {
 		return STDK_SQUASHFS_READER_CAPACITY;
 	}
-	file_size = (size_t)inode->data;
+	size_t file_size = (size_t)inode->data;
+
 	if (file_size > output_capacity) {
 		return STDK_SQUASHFS_READER_CAPACITY;
 	}
 	if (blocks < 0 ||
-	    (unsigned long long)blocks > ctx->archive_length / 4 + 1) {
+	    (unsigned long long)blocks > (ctx->archive_length / 4) + 1) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
 	if ((size_t)blocks > SIZE_MAX / sizeof(unsigned int)) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
-	file_end = file_size / block_size;
+	size_t file_end = file_size / block_size;
+	long long position = inode->start;
+	size_t written = 0;
+
 	ensure_buffers(ctx);
 	if (blocks > 0) {
 		size_t bytes = (size_t)blocks * sizeof(unsigned int);
@@ -324,9 +319,10 @@ static int decode_file(struct stdk_squashfs_reader *ctx, struct inode *inode,
 						inode->block_start,
 						inode->block_offset, blocks);
 	}
-	for (index = 0; index < blocks; index++) {
+	for (int index = 0; index < blocks; index++) {
 		unsigned int word = ctx->block_list[index];
 		unsigned int compressed_size =
+			// NOLINTNEXTLINE(bugprone-signed-bitwise)
 			SQUASHFS_COMPRESSED_SIZE_BLOCK(word);
 		size_t take = (size_t)index == file_end ?
 				      file_size & (block_size - 1) :
@@ -337,6 +333,7 @@ static int decode_file(struct stdk_squashfs_reader *ctx, struct inode *inode,
 		}
 		if (word == 0) {
 			memset(target + written, 0, take);
+			// NOLINTNEXTLINE(bugprone-signed-bitwise)
 		} else if (!SQUASHFS_COMPRESSED_BLOCK(word)) {
 			if (compressed_size != take) {
 				return STDK_SQUASHFS_READER_INVALID_DATA;
@@ -347,7 +344,7 @@ static int decode_file(struct stdk_squashfs_reader *ctx, struct inode *inode,
 				return STDK_SQUASHFS_READER_INVALID_DATA;
 			}
 		} else {
-			unsigned int produced;
+			unsigned int produced = 0;
 			int status = decompress_at(ctx, position,
 						   compressed_size, &produced);
 
@@ -361,17 +358,11 @@ static int decode_file(struct stdk_squashfs_reader *ctx, struct inode *inode,
 		written += take;
 	}
 	if (inode->fragment != SQUASHFS_INVALID_FRAG && inode->frag_bytes > 0) {
-		unsigned int frag_bytes;
-		long long start;
-		int fragment_size;
-		unsigned int compressed_size;
-		size_t offset;
-		const unsigned char *data;
-
 		if (inode->frag_bytes < 0) {
 			return STDK_SQUASHFS_READER_INVALID_DATA;
 		}
-		frag_bytes = (unsigned int)inode->frag_bytes;
+		unsigned int frag_bytes = (unsigned int)inode->frag_bytes;
+
 		if (written > file_size || frag_bytes > file_size - written) {
 			return STDK_SQUASHFS_READER_INVALID_DATA;
 		}
@@ -379,18 +370,27 @@ static int decode_file(struct stdk_squashfs_reader *ctx, struct inode *inode,
 		    inode->offset < 0) {
 			return STDK_SQUASHFS_READER_INVALID_DATA;
 		}
-		offset = (size_t)inode->offset;
+		size_t offset = (size_t)inode->offset;
+		long long start = 0;
+		int fragment_size = 0;
+
 		ctx->operations.read_fragment(inode->fragment, &start,
 					      &fragment_size);
 		if (fragment_size <= 0) {
 			return STDK_SQUASHFS_READER_INVALID_DATA;
 		}
-		compressed_size = SQUASHFS_COMPRESSED_SIZE_BLOCK(fragment_size);
+		unsigned int compressed_size =
+			// NOLINTNEXTLINE(bugprone-signed-bitwise)
+			SQUASHFS_COMPRESSED_SIZE_BLOCK(fragment_size);
+
 		if (compressed_size == 0 || compressed_size > block_size) {
 			return STDK_SQUASHFS_READER_INVALID_DATA;
 		}
+		// NOLINTNEXTLINE(cppcoreguidelines-init-variables)
+		const unsigned char *data;
+		// NOLINTNEXTLINE(bugprone-signed-bitwise)
 		if (SQUASHFS_COMPRESSED_BLOCK(fragment_size)) {
-			unsigned int produced;
+			unsigned int produced = 0;
 			int status = decompress_at(ctx, start, compressed_size,
 						   &produced);
 
@@ -454,9 +454,9 @@ static int resolve_entry(struct stdk_squashfs_reader *ctx,
 			 struct dir_ent *entry)
 {
 	struct inode *inode = NULL;
-	int status;
+	int status =
+		read_inode_at(ctx, entry->start_block, entry->offset, &inode);
 
-	status = read_inode_at(ctx, entry->start_block, entry->offset, &inode);
 	if (status != STDK_SQUASHFS_READER_OK) {
 		return status;
 	}
@@ -486,19 +486,24 @@ static int walk(struct stdk_squashfs_reader *ctx,
 		struct stdk_squashfs_walk *state)
 {
 	struct dir *root = NULL;
-	unsigned int root_inode_number = 0;
-	int status;
+	unsigned int root_inode = 0;
 
 	free_inumber_table();
 	ctx->path_length = 0;
 	ctx->frame_count = 0;
-	status = open_directory(ctx, SQUASHFS_INODE_BLK(ctx->sblk.s.root_inode),
-				SQUASHFS_INODE_OFFSET(ctx->sblk.s.root_inode),
-				&root, &root_inode_number);
+	unsigned int root_block =
+		// NOLINTNEXTLINE(bugprone-signed-bitwise)
+		SQUASHFS_INODE_BLK(ctx->sblk.s.root_inode);
+	unsigned int root_offset =
+		// NOLINTNEXTLINE(bugprone-signed-bitwise)
+		SQUASHFS_INODE_OFFSET(ctx->sblk.s.root_inode);
+	int status = open_directory(ctx, root_block, root_offset, &root,
+				    &root_inode);
+
 	if (status != STDK_SQUASHFS_READER_OK) {
 		return status;
 	}
-	if (inumber_lookup(root_inode_number)) {
+	if (inumber_lookup(root_inode)) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
 	ctx->frame_count = 1;
@@ -527,7 +532,6 @@ static int walk(struct stdk_squashfs_reader *ctx,
 			unsigned int saved = ctx->path_length;
 			unsigned int inode_number = 0;
 			struct dir *child = NULL;
-			struct stdk_squashfs_frame *next_frame;
 
 			if (!path_push(ctx, entry->name, strlen(entry->name))) {
 				return STDK_SQUASHFS_READER_INVALID_DATA;
@@ -547,7 +551,9 @@ static int walk(struct stdk_squashfs_reader *ctx,
 			if (inumber_lookup(inode_number)) {
 				return STDK_SQUASHFS_READER_INVALID_DATA;
 			}
-			next_frame = &ctx->frames[ctx->frame_count];
+			struct stdk_squashfs_frame *next_frame =
+				&ctx->frames[ctx->frame_count];
+
 			next_frame->dir = child;
 			next_frame->next = child->dirs;
 			next_frame->depth = frame->depth + 1;
@@ -574,10 +580,8 @@ static int walk(struct stdk_squashfs_reader *ctx,
 
 static int init_reader(struct stdk_squashfs_reader *ctx)
 {
-	struct squashfs_super_block probe;
+	struct squashfs_super_block probe = { 0 };
 	squashfs_operations *loaded = NULL;
-	int version;
-	int result;
 
 	if (ctx->archive_length < sizeof(probe)) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
@@ -593,13 +597,17 @@ static int init_reader(struct stdk_squashfs_reader *ctx)
 	if (probe.s_magic != SQUASHFS_MAGIC) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
+	// NOLINTNEXTLINE(cppcoreguidelines-init-variables)
+	int version;
+	// NOLINTNEXTLINE(cppcoreguidelines-init-variables)
+	int result;
+
 	if (probe.s_major == 3) {
-		squashfs_super_block_3 legacy;
+		squashfs_super_block_3 legacy = { 0 };
 
 		if (probe.s_minor > 1) {
 			return STDK_SQUASHFS_READER_UNSUPPORTED;
 		}
-		memset(&legacy, 0, sizeof(legacy));
 		version = 3;
 		result = read_super_3("", &loaded, &legacy);
 	} else if (probe.s_major == 4 && probe.s_minor == 0) {
@@ -621,7 +629,7 @@ static int init_reader(struct stdk_squashfs_reader *ctx)
 		return STDK_SQUASHFS_READER_UNSUPPORTED;
 	}
 	{
-		unsigned int block_log;
+		unsigned int block_log = 0;
 
 		if (!stdk_sq_block_log(ctx->sblk.s.block_size, &block_log) ||
 		    ctx->sblk.s.block_log != block_log) {
@@ -648,20 +656,21 @@ typedef int (*stdk_squashfs_reader_action)(struct stdk_squashfs_reader *ctx,
 static int reader_guard(struct stdk_squashfs_reader *ctx,
 			stdk_squashfs_reader_action action, void *argument)
 {
-	struct stdk_squashfs_reader *previous;
-	int status;
+	struct stdk_squashfs_reader *previous =
+		stdk_squashfs_reader_current_slot;
 
-	previous = stdk_squashfs_reader_current_slot;
 	stdk_squashfs_reader_current_slot = ctx;
 	if (setjmp(ctx->panic) != 0) {
-		status = ctx->status_set ? ctx->status :
-					   STDK_SQUASHFS_READER_INTERNAL;
+		int status = ctx->status_set ? ctx->status :
+					       STDK_SQUASHFS_READER_INTERNAL;
+
 		release_allocations(ctx);
 		ctx->magic = 0;
 		stdk_squashfs_reader_current_slot = previous;
 		return status;
 	}
-	status = action(ctx, argument);
+	int status = action(ctx, argument);
+
 	if (status != STDK_SQUASHFS_READER_OK) {
 		release_allocations(ctx);
 		ctx->magic = 0;
@@ -692,7 +701,6 @@ int StdkSquashfsReaderInit(void *storage, size_t storage_length,
 			   size_t allocation_limit)
 {
 	struct stdk_squashfs_reader *ctx = storage;
-	int status;
 
 	if (storage == NULL || storage_length < sizeof(*ctx)) {
 		return STDK_SQUASHFS_READER_CAPACITY;
@@ -705,7 +713,8 @@ int StdkSquashfsReaderInit(void *storage, size_t storage_length,
 	ctx->archive_length = archive_length;
 	ctx->arena.limit = allocation_limit;
 	ctx->no_xattrs = TRUE;
-	status = reader_guard(ctx, init_action, NULL);
+	int status = reader_guard(ctx, init_action, NULL);
+
 	if (status == STDK_SQUASHFS_READER_OK) {
 		ctx->magic = STDK_SQUASHFS_READER_MAGIC;
 	}
@@ -752,14 +761,13 @@ static int reader_entry(struct stdk_squashfs_reader *ctx,
 int StdkSquashfsReaderCount(void *storage, unsigned long long *count)
 {
 	struct stdk_squashfs_reader *ctx = storage;
-	struct stdk_squashfs_walk state;
-	int status;
 
 	if (count == NULL) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
-	memset(&state, 0, sizeof(state));
-	status = reader_entry(ctx, &state);
+	struct stdk_squashfs_walk state = { 0 };
+	int status = reader_entry(ctx, &state);
+
 	if (status != STDK_SQUASHFS_READER_OK) {
 		return status;
 	}
@@ -772,22 +780,24 @@ int StdkSquashfsReaderOrdinal(void *storage, unsigned long long ordinal,
 			      size_t name_capacity)
 {
 	struct stdk_squashfs_reader *ctx = storage;
-	struct stdk_squashfs_walk state;
-	int status;
 
 	if (info == NULL) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
 	info->size = 0;
 	info->name_length = 0;
-	memset(&state, 0, sizeof(state));
+	struct stdk_squashfs_walk state = { 0 };
+
 	state.resolve = TRUE;
 	state.target = ordinal;
 	state.name_out = name;
 	state.name_capacity = name_capacity;
-	status = reader_entry(ctx, &state);
-	info->size = state.size;
-	info->name_length = state.name_length;
+	int status = reader_entry(ctx, &state);
+
+	if (status == STDK_SQUASHFS_READER_OK) {
+		info->size = state.size;
+		info->name_length = state.name_length;
+	}
 	return status;
 }
 
@@ -796,19 +806,19 @@ int StdkSquashfsReaderDecode(void *storage, unsigned long long ordinal,
 			     size_t *output_length)
 {
 	struct stdk_squashfs_reader *ctx = storage;
-	struct stdk_squashfs_walk state;
-	int status;
 
 	if (output == NULL || output_length == NULL) {
 		return STDK_SQUASHFS_READER_INVALID_DATA;
 	}
 	*output_length = 0;
-	memset(&state, 0, sizeof(state));
+	struct stdk_squashfs_walk state = { 0 };
+
 	state.resolve = TRUE;
 	state.target = ordinal;
 	state.output = output;
 	state.output_capacity = output_capacity;
-	status = reader_entry(ctx, &state);
+	int status = reader_entry(ctx, &state);
+
 	if (status != STDK_SQUASHFS_READER_OK) {
 		return status;
 	}

@@ -5,11 +5,12 @@ const corpus = @import("corpus.zig");
 const harness = @import("harness.zig");
 const lib = @import("lib.zig");
 const steps = @import("steps.zig");
+const typed = @import("typed.zig");
 
 const Runner = harness.Runner;
 
 fn setupXz(r: *Runner) void {
-    harness.setup(r, harness.ids.xz, harness.mode_xz);
+    r.profile_id = harness.ids.xz;
     r.lzma_dictionary = 4096;
 }
 
@@ -30,37 +31,38 @@ fn xzMakeReference(data: []const u8, check: u64, delta_dist: ?u32, bcj: ?u32, ou
     return lib.xzEncode(data, out, check, delta_dist, bcj, 4096);
 }
 
-fn dict(r: *Runner) harness.Node {
-    return harness.lzmaDictionaryParam(r.lzma_dictionary);
+fn dict(r: *Runner) steps.Option {
+    return steps.scalarOption(harness.param_family_xz, 4, r.lzma_dictionary);
 }
 
-fn dictParams(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+fn dictParams(r: *Runner, out: *[steps.max_extra]steps.Option) usize {
     out[0] = dict(r);
     return 1;
 }
 
-fn checkParams(comptime check: u64) steps.Params {
+fn checkParams(comptime check: u64) steps.TypedParams {
     return struct {
-        fn params(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+        fn params(r: *Runner, out: *[steps.max_extra]steps.Option) usize {
             out[0] = dict(r);
-            out[1] = harness.xzCheckParam(check);
+            out[1] = steps.scalarOption(harness.param_family_xz, harness.xz_check, check);
             return 2;
         }
     }.params;
 }
 
-fn filterParams(comptime filter: u64) steps.Params {
+fn filterParams(comptime filter: u64) steps.TypedParams {
     return struct {
-        fn params(r: *Runner, out: *[steps.max_extra]harness.Node) usize {
+        fn params(r: *Runner, out: *[steps.max_extra]steps.Option) usize {
             out[0] = dict(r);
-            out[1] = harness.xzFiltersParam(filter);
+            out[1] = steps.scalarOption(harness.param_family_xz, harness.xz_filters, filter);
             return 2;
         }
     }.params;
 }
 
 fn readOk(r: *Runner, source: []const u8, output: []u8) !void {
-    try harness.spanProduce(r, harness.ids.read, &.{ dict(r), harness.sourceSpan(source), harness.sinkSpan(output) });
+    const dictionary = [_]steps.Option{dict(r)};
+    try steps.readOk(r, .{ .extra = &dictionary }, source, output);
 }
 
 fn runChecks(r: *Runner) !void {
@@ -69,12 +71,12 @@ fn runChecks(r: *Runner) !void {
     r.output = &output;
     r.encoded = &xz_encoded;
     inline for ([_]u64{ 0, 1, 4 }) |check| {
-        try steps.queryWrite(checkParams(check), r);
-        try steps.writeSpan(checkParams(check), r);
+        try steps.tQueryWrite(checkParams(check), r);
+        try steps.tWriteSpan(checkParams(check), r);
         if (r.encoded_len != r.required) return error.CheckWriteLengthMismatch;
-        try steps.queryRead(&dictParams, r);
+        try steps.tQueryRead(&dictParams, r);
         @memset(&output, 0xa5);
-        try steps.readSpan(&dictParams, r);
+        try steps.tReadSpan(&dictParams, r);
     }
 }
 
@@ -85,7 +87,7 @@ fn runCallback(r: *Runner) !void {
     r.output = &output;
     try steps.writeCallbackSource(&dictParams, r);
     @memset(&output, 0xa5);
-    try steps.readSpan(&dictParams, r);
+    try steps.tReadSpan(&dictParams, r);
 }
 
 fn runCombined(r: *Runner) !void {
@@ -95,26 +97,15 @@ fn runCombined(r: *Runner) !void {
     var output: [4096]u8 = undefined;
     const stream1_size = r.encoded_len;
     @memcpy(stream1[0..stream1_size], r.encoded[0..stream1_size]);
-    try steps.plan(checkParams(4), r, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.sourceSpan(&xz_payload_a),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_write),
-    });
-    const write_nodes = steps.build(checkParams(4), r, &.{ harness.sourceSpan(&xz_payload_a), harness.sinkSpan(&stream2) });
-    try harness.spanProduce(r, harness.ids.write, write_nodes.items[0..write_nodes.len]);
+    _ = steps.query(r, .{ .params = checkParams(4) }, typed.verb.encode, &xz_payload_a);
+    try harness.requireStatus(r, abi.Status.ok);
+    try steps.writeProduce(r, .{ .params = checkParams(4) }, &xz_payload_a, &stream2);
     const stream2_size: usize = @intCast(r.response.byte_length);
     @memcpy(combined[0..stream1_size], stream1[0..stream1_size]);
     @memcpy(combined[stream1_size .. stream1_size + stream2_size], stream2[0..stream2_size]);
     const combined_size = stream1_size + stream2_size;
-    try steps.plan(&dictParams, r, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(combined[0..combined_size]),
-        harness.capabilityParam(r.caps_query),
-        harness.sizingModeParam(r.sizing),
-        harness.commitModeParam(r.commit_read),
-    });
+    _ = steps.query(r, .{ .params = &dictParams }, typed.verb.decode, combined[0..combined_size]);
+    try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != 32 + xz_payload_a.len) return error.CombinedQueryLength;
     @memset(&output, 0xa5);
     try readOk(r, combined[0..combined_size], &output);
@@ -150,37 +141,18 @@ fn runEdgeCases(r: *Runner) !void {
     var reserved_flags: [4096]u8 = undefined;
     var two_filters: [4096]u8 = undefined;
     const invalid_magic = [_]u8{ 0x00, 0x37, 0x7a, 0x58, 0x5a, 0x00 };
+    const dictionary = [_]steps.Option{dict(r)};
     @memcpy(stream1[0..r.encoded_len], r.encoded[0..r.encoded_len]);
-    {
-        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(stream1[0 .. r.encoded_len - 1]), harness.sinkSpan(&output) });
-        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
-    }
+    try steps.rejectAny(r, .{ .extra = &dictionary }, typed.verb.decode, stream1[0 .. r.encoded_len - 1], &output);
     @memcpy(corrupted[0..r.encoded_len], stream1[0..r.encoded_len]);
     corrupted[r.encoded_len - 3] ^= 0xff;
-    {
-        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(corrupted[0..r.encoded_len]), harness.sinkSpan(&output) });
-        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
-    }
-    {
-        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(&invalid_magic), harness.sinkSpan(&output) });
-        try harness.rejectAny(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, &output);
-    }
-    {
-        const nodes = steps.build(checkParams(2), r, &.{
-            harness.paramTargetCommand(harness.ids.write),
-            harness.sourceSpan(xz_corpus[0..32]),
-            harness.capabilityParam(r.caps_query),
-            harness.sizingModeParam(r.sizing),
-            harness.commitModeParam(r.commit_write),
-        });
-        try harness.expect(r, harness.ids.query, nodes.items[0..nodes.len], .{}, abi.Status.unsupported);
-    }
+    try steps.rejectAny(r, .{ .extra = &dictionary }, typed.verb.decode, corrupted[0..r.encoded_len], &output);
+    try steps.rejectAny(r, .{ .extra = &dictionary }, typed.verb.decode, &invalid_magic, &output);
+    _ = steps.query(r, .{ .params = checkParams(2) }, typed.verb.encode, xz_corpus[0..32]);
+    try harness.requireStatus(r, abi.Status.unsupported);
     @memcpy(reserved_flags[0..r.encoded_len], stream1[0..r.encoded_len]);
     reserved_flags[13] |= 0x04;
-    {
-        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(reserved_flags[0..r.encoded_len]), harness.sinkSpan(&output) });
-        try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_data, &output);
-    }
+    try steps.reject(r, .{ .extra = &dictionary }, typed.verb.decode, reserved_flags[0..r.encoded_len], &output, abi.Status.invalid_data);
     @memset(&two_filters, 0);
     @memcpy(two_filters[0..12], stream1[0..12]);
     two_filters[12] = 0x03;
@@ -195,10 +167,7 @@ fn runEdgeCases(r: *Runner) !void {
     const header_crc = harness.crc32Ieee(two_filters[12..24]);
     std.mem.writeInt(u32, two_filters[24..28], header_crc, .little);
     @memcpy(two_filters[28 .. 28 + (r.encoded_len - 24)], stream1[24..r.encoded_len]);
-    {
-        const nodes = steps.build(&dictParams, r, &.{ harness.sourceSpan(two_filters[0 .. r.encoded_len + 4]), harness.sinkSpan(&output) });
-        try harness.reject(r, harness.ids.read, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.unsupported, &output);
-    }
+    try steps.reject(r, .{ .extra = &dictionary }, typed.verb.decode, two_filters[0 .. r.encoded_len + 4], &output, abi.Status.unsupported);
 }
 
 pub fn runRoundtrip(r: *Runner) anyerror!void {
@@ -263,11 +232,8 @@ fn runFilterCases(r: *Runner) !void {
     const header_crc = harness.crc32Ieee(bad[12 .. 12 + header_size - 4]);
     std.mem.writeInt(u32, bad[12 + header_size - 4 ..][0..4], header_crc, .little);
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(bad[0..ref_size]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
+    const dictionary = [_]steps.Option{dict(r)};
+    _ = steps.read(r, .{ .extra = &dictionary }, bad[0..ref_size], &output);
     if (r.status != abi.Status.invalid_data and r.status != abi.Status.unsupported) {
         return error.BadFilterHeaderStatus;
     }
@@ -286,6 +252,7 @@ fn runOptionalBody(r: *Runner) !void {
     var stream_b: [4096]u8 = undefined;
     var combined_payload: [16384]u8 = undefined;
     var output: [4096]u8 = undefined;
+    const dictionary = [_]steps.Option{dict(r)};
     const stream_a_size = xzMakeReference(&xz_payload_a, 10, null, null, &stream_a) orelse return error.StreamAReferenceFailed;
     const stream_b_size = xzMakeReference(&xz_payload_b, 10, null, null, &stream_b) orelse return error.StreamBReferenceFailed;
     @memset(&output, 0xa5);
@@ -294,11 +261,7 @@ fn runOptionalBody(r: *Runner) !void {
         return error.Sha256StreamMismatch;
     }
     stream_a[stream_a_size - 4] ^= 0xff;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.lzmaDictionaryParam(r.lzma_dictionary),
-        harness.sourceSpan(stream_a[0..stream_a_size]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, abi.Status.integrity_failure, &output);
+    try steps.reject(r, .{ .extra = &dictionary }, typed.verb.decode, stream_a[0..stream_a_size], &output, abi.Status.integrity_failure);
     const stream_a_size2 = xzMakeReference(&xz_payload_a, 10, null, null, &stream_a) orelse return error.StreamARegenerationFailed;
     @memcpy(combined_payload[0..stream_a_size2], stream_a[0..stream_a_size2]);
     @memset(combined_payload[stream_a_size2 .. stream_a_size2 + 4], 0);
@@ -316,11 +279,7 @@ fn runOptionalBody(r: *Runner) !void {
         var combined: [8192]u8 = undefined;
         @memset(&combined, 0);
         @memcpy(combined[0..stream_a3], stream_a[0..stream_a3]);
-        try harness.reject(r, harness.ids.read, &.{
-            harness.lzmaDictionaryParam(r.lzma_dictionary),
-            harness.sourceSpan(combined[0 .. stream_a3 + pad_len]),
-            harness.sinkSpan(&output),
-        }, .{ .ctx = true }, abi.Status.invalid_data, &output);
+        try steps.reject(r, .{ .extra = &dictionary }, typed.verb.decode, combined[0 .. stream_a3 + pad_len], &output, abi.Status.invalid_data);
     }
     var mutated: [4096]u8 = undefined;
     const old_header_size = (@as(usize, stream_a[12] & 0x3f) + 1) * 4;
@@ -403,9 +362,9 @@ fn runEncodeFilters(r: *Runner) !void {
     r.encoded = &encoded;
     r.output = &output;
     inline for ([_]u64{ 1, 2 }) |filter| {
-        try steps.writeSpan(filterParams(filter), r);
+        try steps.tWriteSpan(filterParams(filter), r);
         @memset(&output, 0xa5);
-        try steps.readSpan(&dictParams, r);
+        try steps.tReadSpan(&dictParams, r);
         var foreign_output: [1024]u8 = undefined;
         const decoded = lib.lzmaBufferDecode(encoded[0..r.encoded_len], &foreign_output);
         if (decoded == null) return error.XzToolRejectedFilteredEncode;
@@ -419,9 +378,9 @@ fn runEncodeSha256(r: *Runner) !void {
     r.input = xz_corpus[0..100];
     r.encoded = &encoded;
     r.output = &output;
-    try steps.writeSpan(checkParams(0x0A), r);
+    try steps.tWriteSpan(checkParams(0x0A), r);
     @memset(&output, 0xa5);
-    try steps.readSpan(&dictParams, r);
+    try steps.tReadSpan(&dictParams, r);
     var foreign_output: [1024]u8 = undefined;
     const decoded = lib.lzmaBufferDecode(encoded[0..r.encoded_len], &foreign_output);
     if (decoded == null) return error.XzToolRejectedSha256Encode;
@@ -429,8 +388,13 @@ fn runEncodeSha256(r: *Runner) !void {
 
 fn runEncodeInvalidFilter(r: *Runner) !void {
     var encoded: [16384]u8 = undefined;
-    const nodes = steps.build(filterParams(99), r, &.{ harness.sourceSpan(xz_corpus[0..100]), harness.sinkSpan(&encoded) });
-    try harness.expect(r, harness.ids.write, nodes.items[0..nodes.len], .{ .ctx = true }, abi.Status.invalid_call);
+    const dictionary = dict(r);
+    const bad_filter = [_]steps.Option{ dictionary, steps.scalarOption(harness.param_family_xz, harness.xz_filters, 99) };
+    _ = steps.write(r, .{ .extra = &bad_filter }, xz_corpus[0..100], &encoded);
+    try harness.requireStatus(r, abi.Status.invalid_call);
+    const wide_filter = [_]steps.Option{ dictionary, steps.scalarOption(harness.param_family_xz, harness.xz_filters, 0x1_0000_0001) };
+    _ = steps.write(r, .{ .extra = &wide_filter }, xz_corpus[0..100], &encoded);
+    try harness.requireStatus(r, abi.Status.invalid_call);
 }
 
 fn runEncodeMultistream(r: *Runner) !void {
@@ -447,9 +411,9 @@ fn runEncodeMultistream(r: *Runner) !void {
     r.input = big_payload;
     r.encoded = big_encoded;
     r.output = big_output;
-    try steps.writeSpan(&dictParams, r);
+    try steps.tWriteSpan(&dictParams, r);
     @memset(big_output, 0xa5);
-    try steps.readSpan(&dictParams, r);
+    try steps.tReadSpan(&dictParams, r);
     const foreign_output = try allocator.alloc(u8, 6 * 1024 * 1024);
     defer allocator.free(foreign_output);
     const decoded = lib.lzmaBufferDecode(big_encoded[0..r.encoded_len], foreign_output);
@@ -466,6 +430,13 @@ pub fn runEncode(r: *Runner) anyerror!void {
     try runEncodeMultistream(r);
 }
 
+fn runFilterTruncation(r: *Runner) anyerror!void {
+    if (harness.leafVendorSkip(r, "xz decode binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
+    setupXz(r);
+    corpus.fillTiled(r.corpus_index, &xz_corpus);
+    try runEncodeInvalidFilter(r);
+}
+
 const xz_base: harness.Plan = .{ .label = "", .run = undefined, .workspace_size = undefined, .output_size = 4096, .encoded_size = 16384 };
 
 pub const scenarios = harness.scenarios("xz", harness.planRows(xz_base, &.{
@@ -473,4 +444,6 @@ pub const scenarios = harness.scenarios("xz", harness.planRows(xz_base, &.{
     .{ .label = "xz filters", .run = runFilters, .workspace_size = 8 * 1024 * 1024 },
     .{ .label = "xz optional", .run = runOptional, .workspace_size = 8 * 1024 * 1024 },
     .{ .label = "xz encode advanced", .run = runEncode, .workspace_size = 12 * 1024 * 1024 },
-}), &.{});
+}), &.{
+    .{ .name = "xz filter truncation", .run = runFilterTruncation, .workspace_size = 12 * 1024 * 1024, .output_size = 4096, .encoded_size = 16384 },
+});

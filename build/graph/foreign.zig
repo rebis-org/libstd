@@ -40,11 +40,11 @@ pub fn attachForeignSurface(b: *std.Build, module: *std.Build.Module, target: st
 
 fn buildForeignModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, foreign: ?Foreign) ForeignModules {
     const descriptor_module = b.createModule(.{
-        .root_source_file = b.path("src/compose/foreign/descriptor.zig"),
+        .root_source_file = b.path("src/foreign/descriptor.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const root = if (foreign) |surface| surface.root else b.path("src/compose/foreign/empty/descriptor.zig");
+    const root = if (foreign) |surface| surface.root else b.path("src/foreign/empty/descriptor.zig");
     const generated = b.createModule(.{
         .root_source_file = root,
         .target = target,
@@ -52,18 +52,18 @@ fn buildForeignModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     });
     generated.addImport("descriptor", descriptor_module);
     const tlv_module = b.createModule(.{
-        .root_source_file = b.path("src/compose/foreign/tlv.zig"),
+        .root_source_file = b.path("src/foreign/tlv.zig"),
         .target = target,
         .optimize = optimize,
     });
     const adapter_module = b.createModule(.{
-        .root_source_file = b.path("src/compose/foreign/adapter.zig"),
+        .root_source_file = b.path("src/foreign/adapter.zig"),
         .target = target,
         .optimize = optimize,
     });
     adapter_module.addImport("descriptor", descriptor_module);
     adapter_module.addImport("tlv", tlv_module);
-    var adapters_root: std.Build.LazyPath = b.path("src/compose/foreign/empty/adapter.zig");
+    var adapters_root: std.Build.LazyPath = b.path("src/foreign/empty/adapter.zig");
     if (foreign) |surface| {
         for (surface.fragments) |fragment| {
             const fragment_module = b.createModule(.{

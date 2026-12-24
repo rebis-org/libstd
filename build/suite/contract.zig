@@ -1,28 +1,21 @@
 const std = @import("std");
 
-const kernel = @import("kernel");
-const contract = @import("interface").contract;
-const surface = @import("interface").surface;
+const components = @import("components");
+const abi_catalog = @import("libstd").assembly.formats;
+const contract = @import("substrate").contract;
+const exception = @import("substrate").primitive.exception;
+const io = @import("substrate").primitive.io;
+const surface = @import("substrate").surface;
 
-const CatalogEntry = struct {
-    name: []const u8,
-    kind: []const u8,
-};
+const abi = @import("abi.zig");
+const catalog_abi = @import("catalog.zig");
 
-const LibraryEntry = struct {
-    id: u32,
-    name: []const u8,
-};
+const abi_types = abi_catalog.types;
 
-const VendorCatalog = struct {
-    descriptor_version: u32 = 0,
-    libraries: []const LibraryEntry = &.{},
-};
-
-const Catalog = struct {
-    epoch: u32 = 0,
-    descriptors: []CatalogEntry,
-    vendor: VendorCatalog = .{},
+const CatalogJson = struct {
+    version: u32,
+    count: u64,
+    descriptors: []const catalog_abi.AbiDescriptor,
 };
 
 var failures: usize = 0;
@@ -36,120 +29,15 @@ fn check(ok_condition: bool, label: []const u8) void {
     }
 }
 
-const MockSource = struct {
-    data: []const u8,
-    offset: usize = 0,
-    seen_low: u64 = 0,
-    seen_high: u64 = 0,
-    seek_calls: usize = 0,
-    seek_target: u64 = 0,
-    rewind_calls: usize = 0,
-};
-
-const MockSink = struct {
-    buffer: [64]u8 = undefined,
-    written: usize = 0,
-    accept: usize = 0,
-    calls: usize = 0,
-    zero_first: bool = false,
-};
-
-fn mockSourceCallback(call: *kernel.envelope.Call) callconv(.c) u32 {
-    const source: *MockSource = @ptrCast(@alignCast(call.callback_context orelse return kernel.envelope.Status.unsupported));
-    const response = call.response orelse return kernel.envelope.Status.unsupported;
-    const request = call.request orelse return kernel.envelope.Status.unsupported;
-    source.seen_low = request.value_low;
-    source.seen_high = request.value_high;
-    if (call.operation.eql(kernel.vocabulary.ids.callback_size)) {
-        response.value_low = source.data.len;
-        return kernel.envelope.Status.ok;
+fn findDescriptor(name: []const u8) ?*const contract.Descriptor {
+    for (&components.descriptors) |*descriptor| {
+        if (std.mem.eql(u8, descriptor.name, name)) return descriptor;
     }
-    if (call.operation.eql(kernel.vocabulary.ids.callback_rewind)) {
-        source.rewind_calls += 1;
-        source.offset = 0;
-        return kernel.envelope.Status.ok;
-    }
-    if (call.operation.eql(kernel.vocabulary.ids.callback_seek)) {
-        source.seek_calls += 1;
-        source.seek_target = request.value_low;
-        source.offset = std.math.cast(usize, request.value_low) orelse return kernel.envelope.Status.invalid_data;
-        return kernel.envelope.Status.ok;
-    }
-    if (!call.operation.eql(kernel.vocabulary.ids.callback_read)) return kernel.envelope.Status.unsupported;
-    const remaining = source.data.len - source.offset;
-    const capacity: usize = @intCast(response.byte_capacity);
-    const count = @min(capacity, remaining);
-    if (count > 0) {
-        const destination = response.bytes orelse return kernel.envelope.Status.unsupported;
-        @memcpy(destination[0..count], source.data[source.offset..][0..count]);
-    }
-    source.offset += count;
-    response.byte_length = count;
-    return kernel.envelope.Status.ok;
-}
-
-fn mockSinkCallback(call: *kernel.envelope.Call) callconv(.c) u32 {
-    const sink: *MockSink = @ptrCast(@alignCast(call.callback_context orelse return kernel.envelope.Status.unsupported));
-    const response = call.response orelse return kernel.envelope.Status.unsupported;
-    if (!call.operation.eql(kernel.vocabulary.ids.callback_write)) return kernel.envelope.Status.unsupported;
-    sink.calls += 1;
-    if (sink.zero_first) {
-        if (sink.calls > 1) return kernel.envelope.Status.io_failure;
-        response.byte_length = 0;
-        return kernel.envelope.Status.ok;
-    }
-    const request = call.request orelse return kernel.envelope.Status.unsupported;
-    const source = request.bytes orelse return kernel.envelope.Status.unsupported;
-    const request_len = std.math.cast(usize, request.byte_length) orelse return kernel.envelope.Status.unsupported;
-    var count = @min(request_len, sink.accept);
-    if (sink.written + count > sink.buffer.len) count = sink.buffer.len - sink.written;
-    if (count > 0) @memcpy(sink.buffer[sink.written..][0..count], source[0..count]);
-    sink.written += count;
-    response.byte_length = count;
-    return kernel.envelope.Status.ok;
-}
-
-fn checkResourceStreamContract() void {
-    var input: [37]u8 = undefined;
-    for (&input, 0..) |*byte, index| byte.* = @intCast((index * 7 + 3) % 251);
-    var source_context = MockSource{ .data = &input };
-    var source_call = kernel.envelope.Call.init();
-    source_call.callback = &mockSourceCallback;
-    source_call.callback_context = &source_context;
-    var source = kernel.resource.Resource.callbackRead(&source_call, 0, 0, 0);
-    var sink_context = MockSink{ .accept = 2 };
-    var sink_call = kernel.envelope.Call.init();
-    sink_call.callback = &mockSinkCallback;
-    sink_call.callback_context = &sink_context;
-    var sink = kernel.resource.Resource.callbackWrite(&sink_call, 0, 1, 0);
-    var bounded_writer = kernel.resource.BoundedWriter.init(&sink, 1 << 20);
-    var bounded_reader: kernel.resource.BoundedReader = undefined;
-    bounded_reader.init(&source, input.len);
-    var reader_ok = true;
-    const total = bounded_reader.reader.streamRemaining(&bounded_writer.writer) catch blk: {
-        reader_ok = false;
-        break :blk 0;
-    };
-    check(reader_ok and total == input.len and sink_context.written == input.len and bounded_reader.limit == 0 and std.mem.eql(u8, sink_context.buffer[0..input.len], &input), "bounded reader preserves partial writes");
-    var zero_context = MockSink{ .zero_first = true };
-    sink_call.callback_context = &zero_context;
-    var zero_sink = kernel.resource.Resource.callbackWrite(&sink_call, 0, 1, 0);
-    var zero_writer = kernel.resource.BoundedWriter.init(&zero_sink, 16);
-    var zero_failed = false;
-    zero_writer.writer.writeAll("abc") catch |err| {
-        zero_failed = err == error.WriteFailed;
-    };
-    check(zero_failed and zero_context.calls == 1 and zero_context.written == 0, "bounded writer rejects zero progress");
-}
-
-fn containsMacro(header: []const u8, name: []const u8, value: anytype) bool {
-    var buffer: [96]u8 = undefined;
-    const line = std.mem.print(&buffer, "#define {s} UINT32_C({d})", .{ name, value }) catch return false;
-    return std.mem.find(u8, header, line) != null;
+    return null;
 }
 
 fn checkWorkspaceContract() void {
-    var plan = kernel.resource.WorkspacePlan.init(null);
+    var plan = io.WorkspacePlan.init(null);
     plan.take(u64, 1) catch unreachable;
     plan.take(u8, 1) catch unreachable;
     plan.take(u64, 1) catch unreachable;
@@ -158,7 +46,7 @@ fn checkWorkspaceContract() void {
     var covered = true;
     var residue: usize = 0;
     while (residue < @alignOf(u64)) : (residue += 1) {
-        var workspace = kernel.resource.Workspace.init(storage[residue..].ptr, plan.required()) catch {
+        var workspace = io.Workspace.init(storage[residue..].ptr, plan.required()) catch {
             covered = false;
             continue;
         };
@@ -176,127 +64,227 @@ fn checkWorkspaceContract() void {
         };
     }
     check(covered, "workspace plan capacity covers every unaligned base residue");
-    var zero_plan = kernel.resource.WorkspacePlan.init(null);
+    var zero_plan = io.WorkspacePlan.init(null);
     zero_plan.take(u8, 1) catch unreachable;
     zero_plan.take(u64, 0) catch unreachable;
     zero_plan.take(u8, 1) catch unreachable;
     check(zero_plan.required() == 2, "zero-count plan take is a no-op");
-    var zero_workspace = kernel.resource.Workspace.init(null, 0) catch unreachable;
+    var zero_workspace = io.Workspace.init(null, 0) catch unreachable;
     _ = zero_workspace.take(u64, 0) catch unreachable;
     check(zero_workspace.cursor == 0 and zero_workspace.remaining() == 0, "zero-count workspace take is a no-op");
     var raw: [1]u8 = undefined;
-    const zero_slice = kernel.resource.checkedMutBytes(raw[0..].ptr, 0) catch unreachable;
+    const zero_slice = io.checkedMutBytes(raw[0..].ptr, 0) catch unreachable;
     check(zero_slice.len == 0 and zero_slice.ptr == raw[0..].ptr, "zero-length checked slice preserves the supplied pointer");
 }
 
-fn checkKernelAuthorities(catalog: Catalog) void {
-    const id: contract.Id = kernel.envelope.Id{ .low = 3, .high = 7 };
+fn checkIdContract(catalog: catalog_abi.AbiCatalog) void {
+    const id: contract.Id = .{ .low = 3, .high = 7 };
     check(id.low == 3 and id.high == 7, "envelope id is the interface contract id");
-    check(id.eql(contract.Id{ .low = 3, .high = 7 }) and contract.eql(id, kernel.envelope.Id{ .low = 3, .high = 7 }), "id equality helpers agree");
-    check(!id.isZero() and (kernel.envelope.Id{ .low = 0, .high = 0 }).isZero(), "id zero detection");
-    check((kernel.envelope.Id{ .low = 1, .high = 2 }).lessThan(kernel.envelope.Id{ .low = 9, .high = 2 }), "id order compares high then low");
-    check(kernel.envelope.abi_epoch == 13 and catalog.epoch == kernel.envelope.abi_epoch, "catalog epoch matches the kernel epoch authority");
-    const header = kernel.render.header;
-    check(std.mem.find(u8, header, "@STDK_") == null, "rendered header has no unresolved marker");
-    check(containsMacro(header, "STDK_ABI_EPOCH", kernel.envelope.abi_epoch), "rendered header carries the kernel epoch");
-    check(kernel.envelope.Status.definitions.len == 10, "status definitions cover the vocabulary");
-    for (kernel.envelope.Status.definitions, 0..) |definition, index| {
-        check(definition.value == index, "status definitions follow the enum order");
-        var name_buffer: [48]u8 = undefined;
-        const macro_name = std.mem.print(&name_buffer, "STDK_STATUS_{s}", .{definition.name}) catch unreachable;
-        check(containsMacro(header, macro_name, definition.value), definition.name);
-    }
-    const error_map = [_]struct { failure: kernel.vocabulary.Exception, status: u32 }{
-        .{ .failure = error.CallException, .status = kernel.envelope.Status.invalid_call },
-        .{ .failure = error.UnsupportedException, .status = kernel.envelope.Status.unsupported },
-        .{ .failure = error.InternalException, .status = kernel.envelope.Status.internal_failure },
-        .{ .failure = error.ResourceException, .status = kernel.envelope.Status.resource_limit },
-        .{ .failure = error.CapacityException, .status = kernel.envelope.Status.insufficient_capacity },
-        .{ .failure = error.DataException, .status = kernel.envelope.Status.invalid_data },
-        .{ .failure = error.IntegrityException, .status = kernel.envelope.Status.integrity_failure },
-        .{ .failure = error.IoException, .status = kernel.envelope.Status.io_failure },
+    check(id.eql(contract.Id{ .low = 3, .high = 7 }) and contract.eql(id, contract.Id{ .low = 3, .high = 7 }), "id equality helpers agree");
+    check(!id.isZero() and (contract.Id{ .low = 0, .high = 0 }).isZero(), "id zero detection");
+    check((contract.Id{ .low = 1, .high = 2 }).lessThan(contract.Id{ .low = 9, .high = 2 }), "id order compares high then low");
+    check(catalog.version == abi_types.catalog_version, "catalog version matches the abi catalog authority");
+
+    const error_map = [_]struct { failure: exception.Exception, status: u32 }{
+        .{ .failure = error.CallException, .status = 1 },
+        .{ .failure = error.UnsupportedException, .status = 2 },
+        .{ .failure = error.InternalException, .status = 8 },
+        .{ .failure = error.ResourceException, .status = 7 },
+        .{ .failure = error.CapacityException, .status = 3 },
+        .{ .failure = error.DataException, .status = 4 },
+        .{ .failure = error.IntegrityException, .status = 5 },
+        .{ .failure = error.IoException, .status = 6 },
     };
     for (error_map) |row| {
-        check(kernel.vocabulary.statusFor(row.failure) == row.status, @errorName(row.failure));
+        check(exception.statusFor(row.failure) == row.status, @errorName(row.failure));
     }
-    check(containsMacro(header, "STDK_PROVIDER_ONPREM", kernel.envelope.provider.onprem), "provider onprem macro");
-    check(containsMacro(header, "STDK_PROVIDER_OFFPREM", kernel.envelope.provider.offprem), "provider offprem macro");
-    check(containsMacro(header, "STDK_PROVIDER_VENDOR", kernel.envelope.provider.vendor), "provider vendor macro");
-    check(containsMacro(header, "STDK_PROVIDER_SYSTEM", kernel.envelope.provider.system), "provider system macro");
-    check(containsMacro(header, "STDK_FOREIGN_ABI_VERSION", kernel.foreign.abi_version), "foreign abi version macro");
-    check(containsMacro(header, "STDK_FOREIGN_DESCRIPTOR_VERSION", kernel.foreign.descriptor_version), "foreign descriptor version macro");
-    check(containsMacro(header, "STDK_FOREIGN_QUERY_LIBRARIES", kernel.foreign.query_libraries), "foreign libraries macro");
-    check(containsMacro(header, "STDK_FOREIGN_QUERY_FUNCTIONS", kernel.foreign.query_functions), "foreign functions macro");
-    check(containsMacro(header, "STDK_FOREIGN_QUERY_LAYOUTS", kernel.foreign.query_layouts), "foreign layouts macro");
-    check(containsMacro(header, "STDK_FOREIGN_QUERY_ENUMS", kernel.foreign.query_enums), "foreign enums macro");
-    check(containsMacro(header, "STDK_FOREIGN_QUERY_CONSTANTS", kernel.foreign.query_constants), "foreign constants macro");
-    check(containsMacro(header, "STDK_FOREIGN_QUERY_UNSUPPORTED", kernel.foreign.query_unsupported), "foreign unsupported macro");
-    check(containsMacro(header, "STDK_COMPLETION_IN_PROGRESS", kernel.envelope.Completion.in_progress), "completion in-progress macro");
-    check(containsMacro(header, "STDK_COMPLETION_DONE", kernel.envelope.Completion.done), "completion done macro");
-    check(containsMacro(header, "STDK_COMPLETION_CANCELLING", kernel.envelope.Completion.cancelling), "completion cancelling macro");
-    check(containsMacro(header, "STDK_COMPLETION_PENDING", kernel.envelope.Completion.pending), "completion pending macro");
-    check(@sizeOf(kernel.envelope.Completion) == 16 and @sizeOf(kernel.envelope.Submission) == 16, "completion records keep their ABI size");
-    var completion = kernel.envelope.Completion.init();
-    check(completion.structure_size == 16 and completion.isValid(), "completion starts in progress");
-    completion.state = kernel.envelope.Completion.cancelling;
-    check(completion.isValid() and kernel.envelope.Completion.cancelling == 2, "completion accepts the cancelling state");
-    check(kernel.envelope.Completion.pending == std.math.maxInt(u32), "completion pending sentinel");
-    check(containsMacro(header, "STDK_SIZEOF_ID", @sizeOf(kernel.envelope.Id)), "id size macro");
-    check(containsMacro(header, "STDK_SIZEOF_NODE", @sizeOf(kernel.envelope.Node)), "node size macro");
-    check(containsMacro(header, "STDK_SIZEOF_CALL", @sizeOf(kernel.envelope.Call)), "call size macro");
-    check(containsMacro(header, "STDK_SIZEOF_FOREIGN_VERSION", @sizeOf(kernel.foreign.VersionInfo)), "foreign version size macro");
-    check(containsMacro(header, "STDK_SIZEOF_FOREIGN_QUERY", @sizeOf(kernel.foreign.QueryRequest)), "foreign query size macro");
-    check(containsMacro(header, "STDK_SIZEOF_FOREIGN_CALL", @sizeOf(kernel.foreign.CallRequest)), "foreign call size macro");
-    check(containsMacro(header, "STDK_SIZEOF_COMPLETION", @sizeOf(kernel.envelope.Completion)), "completion size macro");
-    check(containsMacro(header, "STDK_SIZEOF_SUBMISSION", @sizeOf(kernel.envelope.Submission)), "submission size macro");
-    check(std.mem.find(u8, header, "#define STDK_SIZEOF_TASK ") != null and std.mem.find(u8, header, "#define STDK_SIZEOF_EXECUTOR_VTABLE ") != null and std.mem.find(u8, header, "#define STDK_SIZEOF_EXECUTOR ") != null, "execution layout macros rendered");
-    check(kernel.foreign.libraries.len == 11, "foreign library table count");
-    for (kernel.foreign.libraries, 0..) |library, index| {
-        const library_id: u32 = @intCast(index + 1);
-        check(@backingInt(library) == library_id and kernel.foreign.Library.fromId(library_id) == library, "foreign library table order");
-    }
-    check(catalog.vendor.descriptor_version == kernel.foreign.descriptor_version, "catalog vendor descriptor version matches the authority");
-    check(catalog.vendor.libraries.len == kernel.foreign.libraries.len, "catalog vendor library count matches the authority");
-    for (catalog.vendor.libraries, 0..) |entry, index| {
-        if (index >= kernel.foreign.libraries.len) break;
-        const library = kernel.foreign.libraries[index];
-        check(entry.id == @backingInt(library) and std.mem.eql(u8, entry.name, library.name()), "catalog vendor library row");
-    }
+
     const external_profiles = [_][]const u8{
         "adler32", "crc32", "deflate",  "gzip",     "zlib", "bzip2",  "lzma",      "lzma2",       "zstd",
         "lz4",     "zip",   "sevenzip", "squashfs", "sha1", "sha256", "hmac_sha1", "hmac_sha256", "pbkdf2",
         "aes",     "xxh32", "xxh64",
     };
     inline for (external_profiles) |name| {
-        if (kernel.catalog.findByName(name)) |descriptor| {
-            check(kernel.availability.hasPolicy(descriptor.id), name);
+        if (findDescriptor(name) != null) {
+            check(components.providerPolicy(name) != null, name);
         } else {
             check(false, name);
         }
     }
-    check(!kernel.availability.hasPolicy(comptime kernel.catalog.idNamed("tar")), "internal-only profile has no availability policy");
+    check(components.providerPolicy("tar") == null, "internal-only profile has no availability policy");
+    inline for (.{ "test_echo", "test_read", "crypto", "lzma-file", "zstd-seekable", "rar", "xz" }) |name| {
+        check(components.providerPolicy(name) == null, std.fmt.comptimePrint("internal profile has no provider policy: {s}", .{name}));
+    }
+    inline for (.{ "squashfs", "xxh32", "xxh64" }) |name| {
+        if (components.providerPolicy(name)) |policy| {
+            check(policy.target == .none and policy.capability == .none and !policy.onprem_only, std.fmt.comptimePrint("empty provider policy row: {s}", .{name}));
+        } else {
+            check(false, std.fmt.comptimePrint("empty provider policy row is missing: {s}", .{name}));
+        }
+    }
 }
 
-fn checkCallbackTokenContract() void {
-    var input: [37]u8 = undefined;
-    for (&input, 0..) |*byte, index| byte.* = @intCast((index * 5 + 1) % 251);
-    var source_context = MockSource{ .data = &input };
-    var source_call = kernel.envelope.Call.init();
-    source_call.callback = &mockSourceCallback;
-    source_call.callback_context = &source_context;
-    var source = kernel.resource.Resource.callbackRead(&source_call, 7, 11, 0);
-    const declared = source.size() catch 0;
-    check(declared == input.len and source_context.seen_low == 7 and source_context.seen_high == 11, "callback size carries both token words");
-    var seek_ok = true;
-    source.seek(5) catch {
-        seek_ok = false;
-    };
-    check(seek_ok and source_context.seek_calls == 1 and source_context.seek_target == 5 and source_context.seen_low == 5 and source_context.seen_high == 0, "callback seek carries the offset in value_low and routes by callback context");
-    var chunk: [8]u8 = undefined;
-    const read_count = source.read(&chunk) catch 0;
-    check(read_count == 8 and std.mem.eql(u8, &chunk, input[5..13]) and source_context.seen_low == 7 and source_context.seen_high == 11, "callback read after seek restores the token words");
-    source.rewind() catch {};
-    check(source_context.rewind_calls == 1 and source_context.seen_low == 7 and source_context.seen_high == 11 and source_context.offset == 0, "callback rewind carries both token words");
+fn checkFacadeProjection() void {
+    const projected = @import("libstd").assembly.descriptors;
+    check(projected.len == 42, "facade descriptor count");
+    const excluded = [_][]const u8{ "test_echo", "test_read", "crypto" };
+    const primitives = [_][]const u8{ "adler32", "aes", "crc32", "hmac_sha1", "hmac_sha256", "pbkdf2", "sha1", "sha256", "xxh32", "xxh64" };
+    var primitive_count: usize = 0;
+    var excluded_present = false;
+    for (projected) |entry| {
+        for (excluded) |name| {
+            if (std.mem.eql(u8, entry.name, name)) excluded_present = true;
+        }
+        for (primitives) |name| {
+            if (std.mem.eql(u8, entry.name, name)) primitive_count += 1;
+        }
+    }
+    check(!excluded_present, "facade descriptors exclude the three protocol fixtures");
+    check(primitive_count == primitives.len, "facade descriptors include the ten primitives");
+}
+
+const LayoutPair = struct { label: []const u8, Actual: type, Mirror: type };
+
+const abi_layout_pairs = [_]LayoutPair{
+    .{ .label = "stdk_header", .Actual = abi_types.Header, .Mirror = abi.surface.Header },
+    .{ .label = "stdk_stream", .Actual = abi_types.Stream, .Mirror = abi.surface.Stream },
+    .{ .label = "stdk_allocator", .Actual = abi_types.Allocator, .Mirror = abi.surface.Allocator },
+    .{ .label = "stdk_limits", .Actual = abi_types.Limits, .Mirror = abi.surface.Limits },
+    .{ .label = "stdk_plan", .Actual = abi_types.Plan, .Mirror = abi.surface.Plan },
+    .{ .label = "stdk_resolution", .Actual = abi_types.Resolution, .Mirror = abi.surface.Resolution },
+    .{ .label = "stdk_progress", .Actual = abi_types.Progress, .Mirror = abi.surface.Progress },
+    .{ .label = "stdk_fault", .Actual = abi_types.Fault, .Mirror = abi.surface.Fault },
+    .{ .label = "stdk_metadata", .Actual = abi_types.Metadata, .Mirror = abi.surface.Metadata },
+    .{ .label = "stdk_frame", .Actual = abi_types.Frame, .Mirror = abi.surface.Frame },
+    .{ .label = "stdk_descriptor", .Actual = abi_types.Descriptor, .Mirror = abi.surface.Descriptor },
+    .{ .label = "stdk_index", .Actual = abi_types.Index, .Mirror = abi.surface.Index },
+    .{ .label = "stdk_abi", .Actual = abi_types.Abi, .Mirror = abi.surface.Abi },
+};
+
+fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var start: usize = 0;
+    while (std.mem.findPos(u8, haystack, start, needle)) |found| {
+        count += 1;
+        start = found + needle.len;
+    }
+    return count;
+}
+
+fn containsMacro(header: []const u8, name: []const u8, value: anytype) bool {
+    var buffer: [96]u8 = undefined;
+    const line = std.mem.print(&buffer, "#define {s} UINT32_C({d})", .{ name, value }) catch return false;
+    return std.mem.find(u8, header, line) != null;
+}
+
+fn checkAbiVocabulary(header: []const u8) void {
+    @setEvalBranchQuota(1_000_000);
+    if (comptime abi_types.groups.len != abi.surface.groups.len) @compileError("the ABI vocabulary mirror has a different group count.");
+    inline for (abi_types.groups, abi.surface.groups) |group, mirror| {
+        check(std.mem.eql(u8, group.prefix, mirror.prefix), "abi vocabulary mirror prefix");
+        check(group.definitions.len == mirror.definitions.len, "abi vocabulary mirror definition count");
+        for (group.definitions, 0..) |definition, definition_index| {
+            if (definition_index >= mirror.definitions.len) break;
+            const mirror_definition = mirror.definitions[definition_index];
+            var macro_buffer: [96]u8 = undefined;
+            const macro = std.mem.print(&macro_buffer, "{s}{s}", .{ group.prefix, definition.name }) catch unreachable;
+            check(definition.value == mirror_definition.value and std.mem.eql(u8, definition.name, mirror_definition.name), macro);
+            check(containsMacro(header, macro, definition.value), macro);
+        }
+    }
+    for (abi_types.typedefs) |name| {
+        var buffer: [96]u8 = undefined;
+        const line = std.mem.print(&buffer, "typedef uint32_t {s};", .{name}) catch unreachable;
+        check(std.mem.find(u8, header, line) != null, name);
+    }
+}
+
+fn checkAbiLayouts() void {
+    @setEvalBranchQuota(1_000_000);
+    inline for (abi_layout_pairs) |pair| {
+        check(@sizeOf(pair.Mirror) == @sizeOf(pair.Actual), std.fmt.comptimePrint("{s} mirror size", .{pair.label}));
+        const actual_fields = @typeInfo(pair.Actual).@"struct".field_names;
+        const mirror_fields = @typeInfo(pair.Mirror).@"struct".field_names;
+        check(actual_fields.len == mirror_fields.len, std.fmt.comptimePrint("{s} mirror field count", .{pair.label}));
+        inline for (actual_fields, 0..) |field_name, field_index| {
+            if (comptime field_index < mirror_fields.len) {
+                check(std.mem.eql(u8, field_name, mirror_fields[field_index]), std.fmt.comptimePrint("{s} mirror field order", .{pair.label}));
+            }
+            if (comptime @hasField(pair.Mirror, field_name)) {
+                check(@offsetOf(pair.Actual, field_name) == @offsetOf(pair.Mirror, field_name), std.fmt.comptimePrint("{s}.{s} mirror offset", .{ pair.label, field_name }));
+            } else {
+                check(false, std.fmt.comptimePrint("{s}.{s} mirror field missing", .{ pair.label, field_name }));
+            }
+        }
+    }
+}
+
+fn checkAbiCatalog(catalog: catalog_abi.AbiCatalog) void {
+    const projected = abi_catalog;
+    check(catalog.version == abi_types.catalog_version, "abi catalog version matches the ABI authority");
+    check(catalog.version == projected.index.version, "abi catalog version matches the static index");
+    check(catalog.count == projected.descriptor_count, "abi catalog count matches the registry projection");
+    check(catalog.count == catalog.descriptors.len, "abi catalog count matches its row list");
+    for (catalog.descriptors, 0..) |entry, index| {
+        if (index >= projected.rows.len) break;
+        const row = projected.rows[index];
+        const descriptor = &projected.descriptors[index];
+        check(std.mem.eql(u8, entry.name, row.name), "abi catalog row name");
+        check(entry.format == row.format, "abi catalog row format");
+        check(entry.family == row.family, "abi catalog row family");
+        check(entry.verbs == row.verbs, "abi catalog row verbs");
+        check(entry.capabilities == row.capabilities, "abi catalog row capabilities");
+        check(entry.provider_mask == row.provider_mask, "abi catalog row provider mask");
+        check(entry.option_count == row.option_count and entry.option_tags.len == row.option_count, "abi catalog row option count");
+        const expected_tags = projected.rowTags(row);
+        for (entry.option_tags, 0..) |tag, tag_index| {
+            if (tag_index < expected_tags.len) check(tag == expected_tags[tag_index], "abi catalog option tag");
+        }
+        check(findDescriptor(entry.name) != null, "abi catalog row names a registry descriptor");
+        const descriptor_name = std.mem.sliceTo(&descriptor.name, 0);
+        check(std.mem.eql(u8, descriptor_name, entry.name), "abi static descriptor name");
+        check(descriptor.header.structure_size == @sizeOf(abi_types.Descriptor) and descriptor.header.kind == abi_types.kind.descriptor, "abi static descriptor header");
+        check(descriptor.family == entry.family and descriptor.verbs == entry.verbs and descriptor.option_count == entry.option_count and descriptor.capabilities == entry.capabilities and descriptor.provider_mask == entry.provider_mask, "abi static descriptor row");
+        if (entry.option_count == 0) {
+            check(descriptor.option_tags == null, "abi static descriptor has no option tags");
+        } else if (descriptor.option_tags) |tags| {
+            for (expected_tags, 0..) |tag, tag_index| check(tags[tag_index] == tag, "abi static descriptor option tag");
+        } else {
+            check(false, "abi static descriptor carries option tags");
+        }
+    }
+    for (projected.formats) |format| {
+        if (findDescriptor(format.name)) |registry| {
+            check(std.mem.eql(u8, registry.name, format.name), "abi format names the registry descriptor");
+            check(projected.rowForFormat(format.value) != null, "registered format has a catalog row");
+        } else {
+            check(projected.rowForFormat(format.value) == null, "unregistered format has no catalog row");
+        }
+    }
+}
+
+fn checkAbiSurface(catalog: catalog_abi.AbiCatalog, header: []const u8) void {
+    const projected = abi_catalog;
+    check(abi_types.op_reserved == 12 and abi_types.op.call + 1 == abi_types.op_reserved, "ops reserve values from 12");
+    check(projected.format_reserved == 100, "formats reserve values from 100");
+    check(abi_types.abi_version == projected.version_info.abi, "abi version matches the static version record");
+    check(abi_types.catalog_version == projected.version_info.catalog, "catalog version matches the static version record");
+    check(projected.index.header.structure_size == @sizeOf(abi_types.Index) and projected.index.header.kind == abi_types.kind.index, "static index header");
+    check(projected.index.version == abi_types.catalog_version, "static index version");
+    check(projected.index.count == projected.descriptor_count, "static index count");
+    check(projected.descriptors.len == projected.rows.len, "static descriptor count");
+    check(projected.formats.len == projected.rows.len + projected.missing_formats.len, "format vocabulary count");
+    check(projected.formats.len < projected.format_reserved, "active formats stay below the reserved band");
+    check(countOccurrences(header, "#define STDK_FORMAT_") == projected.formats.len, "header renders each format value");
+    for (projected.formats) |format| check(containsMacro(header, format.macro, format.value), format.macro);
+    for (projected.missing_formats) |format| check(projected.rowForFormat(format.value) == null, "unregistered format has no catalog row");
+    const export_names = [_][]const u8{ "stdk_version(", "stdk_catalog(", "stdk_probe(", "stdk_open(", "stdk_advance(", "stdk_control(", "stdk_failure(", "stdk_entry(", "stdk_foreign(" };
+    for (export_names) |export_name| check(std.mem.find(u8, header, export_name) != null, export_name);
+    const reserved_names = [_][]const u8{ "stdk_primitive", "stdk_protocol", "stdk_event", "stdk_action" };
+    for (reserved_names) |name| check(std.mem.find(u8, header, name) == null, name);
+    checkAbiVocabulary(header);
+    checkAbiLayouts();
+    checkAbiCatalog(catalog);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -307,53 +295,24 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     _ = args.next();
     const catalog_path = args.next() orelse return error.missing_argument;
+    const header_path = args.next() orelse return error.missing_argument;
     const text = try std.Io.Dir.cwd().readFileAlloc(init.io, catalog_path, allocator, .limited(1 << 24));
-    const catalog = try std.json.parseFromSliceLeaky(Catalog, allocator, text, .{ .ignore_unknown_fields = true });
-
-    const mapping = [_]struct { profile: []const u8, component: []const u8 }{
-        .{ .profile = "deflate", .component = "deflate" },
-        .{ .profile = "gzip", .component = "gzip" },
-        .{ .profile = "tar", .component = "tar" },
-        .{ .profile = "zip", .component = "zip" },
-        .{ .profile = "zstd", .component = "zstd" },
-        .{ .profile = "sevenzip", .component = "sevenzip" },
-        .{ .profile = "bzip2", .component = "bzip2" },
-        .{ .profile = "lzma", .component = "lzma" },
-        .{ .profile = "lzma_file", .component = "lzma-file" },
-        .{ .profile = "lzma2", .component = "lzma2" },
-        .{ .profile = "xz", .component = "xz" },
-        .{ .profile = "rar", .component = "rar" },
-        .{ .profile = "zlib", .component = "zlib" },
-        .{ .profile = "lz4", .component = "lz4" },
-        .{ .profile = "zstd_seekable", .component = "zstd-seekable" },
-        .{ .profile = "zdict", .component = "zdict" },
-        .{ .profile = "crc32", .component = "crc32" },
-        .{ .profile = "adler32", .component = "adler32" },
-        .{ .profile = "xxh32", .component = "xxh32" },
-        .{ .profile = "xxh64", .component = "xxh64" },
-        .{ .profile = "sha1", .component = "sha1" },
-        .{ .profile = "sha256", .component = "sha256" },
-        .{ .profile = "hmac_sha1", .component = "hmac_sha1" },
-        .{ .profile = "hmac_sha256", .component = "hmac_sha256" },
-        .{ .profile = "pbkdf2", .component = "pbkdf2" },
-        .{ .profile = "aes", .component = "aes" },
+    const header = try std.Io.Dir.cwd().readFileAlloc(init.io, header_path, allocator, .limited(1 << 24));
+    const parsed = try std.json.parseFromSliceLeaky(CatalogJson, allocator, text, .{ .ignore_unknown_fields = true });
+    const catalog: catalog_abi.AbiCatalog = .{
+        .version = parsed.version,
+        .count = parsed.count,
+        .descriptors = parsed.descriptors,
     };
 
-    var catalog_profiles: usize = 0;
-    for (catalog.descriptors) |entry| {
-        if (!std.mem.eql(u8, entry.kind, "profile")) continue;
-        catalog_profiles += 1;
-        for (&mapping) |pair| {
-            if (std.mem.eql(u8, entry.name, pair.profile)) {
-                check(kernel.catalog.findByName(pair.component) != null, pair.profile);
-            }
-        }
-    }
-    const all = kernel.catalog.enumerate();
-    check(catalog_profiles == all.len, "catalog profile count");
+    const all = &components.descriptors;
     check(all.len == 45, "descriptor count");
     for (all) |*descriptor| {
-        check(kernel.catalog.findById(descriptor.id) == descriptor, "id lookup round trip");
+        var found: ?*const contract.Descriptor = null;
+        for (all) |*candidate| {
+            if (candidate.id.eql(descriptor.id)) found = candidate;
+        }
+        check(found == descriptor, "id lookup round trip");
     }
 
     for (all) |*descriptor| {
@@ -381,16 +340,16 @@ pub fn main(init: std.process.Init) !void {
         check(volume_size_param, descriptor.name);
     }
 
-    check(kernel.catalog.findByName("absent-component") == null, "absent lookup omitted");
+    check(findDescriptor("absent-component") == null, "absent lookup omitted");
 
-    check(surface.status_ok == kernel.envelope.Status.ok, "surface ok matches the boundary status");
-    check(surface.status_invalid_call == kernel.envelope.Status.invalid_call, "surface invalid_call matches the boundary status");
-    check(surface.status_resource_limit == kernel.envelope.Status.resource_limit, "surface resource_limit matches the boundary status");
+    check(surface.status_ok == abi_types.status.ok, "surface ok matches the abi status");
+    check(surface.status_invalid_call == 1, "surface invalid_call carries status 1");
+    check(surface.status_resource_limit == 7, "surface resource_limit carries status 7");
 
-    checkResourceStreamContract();
     checkWorkspaceContract();
-    checkKernelAuthorities(catalog);
-    checkCallbackTokenContract();
+    checkIdContract(catalog);
+    checkFacadeProjection();
+    checkAbiSurface(catalog, header);
 
     if (failures != 0) std.process.exit(1);
     std.debug.print("contract check: all checks passed.\n", .{});

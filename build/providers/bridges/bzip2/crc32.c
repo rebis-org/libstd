@@ -7,7 +7,8 @@ UInt32 StdkBzip2Crc32Update(UInt32 crc, const void *data, size_t size)
 	const UChar *bytes = (const UChar *)data;
 
 	while (size-- != 0) {
-		BZ_UPDATE_CRC(crc, *bytes++);
+		// NOLINTNEXTLINE(bugprone-signed-bitwise)
+		BZ_UPDATE_CRC(crc, (UInt32)*bytes++);
 	}
 	return crc;
 }

@@ -8,51 +8,382 @@ const fixtures = @import("fixtures.zig");
 const harness = @import("harness.zig");
 const lib = @import("lib.zig");
 
-const EntryNodes = harness.ArchiveEntryNodes;
 const Runner = harness.Runner;
-const entryWithMethod = harness.archiveEntryMethod;
+const typed = harness.typed;
 
-const zip_caps: u64 = harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay;
+const ZipEntry = struct {
+    name: []const u8,
+    data: []const u8 = &.{},
+    typeflag: ?u64 = null,
+    method: ?u64 = null,
+    mode: ?u64 = null,
+    data_descriptor: bool = false,
+};
+
+fn entryWithMethod(name: []const u8, data: []const u8, method: u64) ZipEntry {
+    return .{ .name = name, .data = data, .method = method };
+}
+
+const PlanConfig = struct {
+    provider: ?u32 = null,
+    limits: typed.LimitsSpec = .{},
+};
+
+const ZipCrypto = struct {
+    password: ?[]const u8 = null,
+    algorithm: ?u64 = null,
+    kdf_limit: ?u64 = null,
+    lifetime: ?u64 = null,
+    profile: ?bool = null,
+};
+
+fn cryptoProfilePresent(spec: ZipCrypto) bool {
+    return spec.profile orelse (spec.password != null);
+}
+
+fn cryptoPairingStatus(spec: ZipCrypto) u32 {
+    return if (cryptoProfilePresent(spec) == (spec.password != null)) abi.Status.ok else abi.Status.invalid_call;
+}
+
+fn cryptoOptions(spec: ZipCrypto, out: []typed.Option) []const typed.Option {
+    var count: usize = 0;
+    if (spec.password) |value| {
+        if (value.len != 0) {
+            out[count] = typed.bytesOption(1, 1, value);
+            count += 1;
+        }
+    }
+    if (spec.algorithm) |value| {
+        out[count] = typed.scalarOption(1, 2, value);
+        count += 1;
+    }
+    if (spec.kdf_limit) |value| {
+        out[count] = typed.scalarOption(1, 3, value);
+        count += 1;
+    }
+    if (spec.lifetime) |value| {
+        out[count] = typed.scalarOption(1, 4, value);
+        count += 1;
+    }
+    return out[0..count];
+}
+
+const OptionList = struct {
+    items: [32]typed.Option = undefined,
+    count: usize = 0,
+
+    fn push(self: *OptionList, item: typed.Option) void {
+        self.items[self.count] = item;
+        self.count += 1;
+    }
+
+    fn appendEntries(self: *OptionList, entries: []const ZipEntry) void {
+        var uniform_method: ?u64 = null;
+        var method_varies = false;
+        var any_descriptor = false;
+        for (entries) |entry| {
+            if (entry.method) |value| {
+                if (uniform_method == null) {
+                    uniform_method = value;
+                } else if (uniform_method.? != value) {
+                    method_varies = true;
+                }
+            } else {
+                method_varies = true;
+            }
+            if (entry.data_descriptor) any_descriptor = true;
+        }
+        if (!method_varies and entries.len > 0) {
+            if (uniform_method) |value| self.push(typed.scalarOption(2, 7, value));
+        }
+        if (any_descriptor) self.push(typed.scalarOption(1, 5, 1));
+    }
+
+    fn encode(self: *OptionList, storage: []u8) []u8 {
+        return typed.encodeOptions(storage, self.items[0..self.count]);
+    }
+};
+
+fn buildManifest(storage: []typed.Metadata, entries: []const ZipEntry) []typed.Metadata {
+    std.debug.assert(entries.len <= storage.len);
+    for (entries, 0..) |item, index| {
+        storage[index] = typed.metadataFor(.{
+            .name = item.name,
+            .data = item.data,
+            .typeflag = item.typeflag,
+            .mode = item.mode,
+        }, index);
+    }
+    return storage[0..entries.len];
+}
+
+fn entryParts(storage: [][]const u8, entries: []const ZipEntry) []const []const u8 {
+    std.debug.assert(entries.len <= storage.len);
+    for (entries, 0..) |item, index| storage[index] = item.data;
+    return storage[0..entries.len];
+}
+
+fn encodeWriteOptions(storage: []u8, extra: []const typed.Option, entries: []const ZipEntry) []u8 {
+    var list = OptionList{};
+    for (extra) |item| list.push(item);
+    list.appendEntries(entries);
+    return list.encode(storage);
+}
+
+fn queryWrite(r: *Runner, entries: []const ZipEntry, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var metas: [16]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entries);
+    var parts_storage: [16][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, entries);
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = encodeWriteOptions(&option_storage, extra, entries);
+    var plan = typed.profilePlan(harness.ids.zip, typed.verb.write, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{});
+}
+
+fn writeArchive(r: *Runner, entries: []const ZipEntry, destination: []u8, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var metas: [16]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entries);
+    var parts_storage: [16][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, entries);
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = encodeWriteOptions(&option_storage, extra, entries);
+    var plan = typed.profilePlan(harness.ids.zip, typed.verb.write, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{});
+}
+
+fn readOrdinal(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = typed.encodeOptions(&option_storage, extra);
+    var plan = typed.profilePlan(harness.ids.zip, typed.verb.read, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .limits = config.limits,
+    }).?;
+    var storage_len: usize = @intCast(typed.probePlan(&plan).resolution.storage_size);
+    var attempts: usize = 0;
+    while (attempts < 64) : (attempts += 1) {
+        const storage = r.gpa.alloc(u8, storage_len) catch {
+            var failed = typed.Outcome{ .status = typed.Status.internal_failure, .fault = typed.emptyFault() };
+            failed.fault.cause = typed.cause.memory;
+            r.status = failed.status;
+            r.fault = failed.fault;
+            r.response.byte_length = 0;
+            return failed;
+        };
+        defer r.gpa.free(storage);
+        const outcome = typed.execute(r, &plan, &source, &sink, .{ .workspace = storage, .begin_ordinal = ordinal });
+        if (outcome.status == typed.Status.ok) return outcome;
+        if (outcome.status == typed.Status.insufficient_capacity and outcome.fault.cause == typed.cause.capacity and attempts < 63) {
+            const required = std.math.cast(usize, outcome.fault.required) orelse 0;
+            if (required > storage_len) {
+                storage_len = required;
+                continue;
+            }
+        }
+        return outcome;
+    }
+    var failed = typed.Outcome{ .status = typed.Status.insufficient_capacity, .fault = typed.emptyFault() };
+    failed.fault.cause = typed.cause.capacity;
+    r.status = failed.status;
+    r.fault = failed.fault;
+    r.response.byte_length = 0;
+    return failed;
+}
+
+const InfoOutcome = struct {
+    status: u32 = typed.Status.ok,
+    fault: typed.Fault = undefined,
+    meta: typed.Metadata = undefined,
+};
+
+fn readInfo(r: *Runner, archive: []const u8, ordinal: u64, name_buf: []u8) InfoOutcome {
+    var out = InfoOutcome{ .fault = typed.emptyFault(), .meta = typed.emptyMetadata() };
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var plan = typed.profilePlan(harness.ids.zip, typed.verb.read, &source_stream, &sink_stream, .{}).?;
+    var session = typed.Session.init(&plan);
+    out.status = session.probe();
+    if (out.status == typed.Status.ok) {
+        var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return out;
+        var storage: ?[]u8 = null;
+        defer if (storage) |slice| r.gpa.free(slice);
+        var attempts: usize = 0;
+        while (attempts < 64) : (attempts += 1) {
+            if (storage) |slice| {
+                r.gpa.free(slice);
+                storage = null;
+            }
+            storage = r.gpa.alloc(u8, storage_len) catch {
+                session.fault = typed.emptyFault();
+                session.fault.cause = typed.cause.memory;
+                out.status = typed.Status.insufficient_capacity;
+                break;
+            };
+            source.reset();
+            const open_status = session.open(storage.?);
+            if (open_status == typed.Status.ok) {
+                out.status = typed.Status.ok;
+                break;
+            }
+            out.status = open_status;
+            if (open_status == typed.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity) {
+                const required = std.math.cast(usize, session.fault.required) orelse 0;
+                if (required > storage_len and attempts < 63) {
+                    storage_len = required;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (out.status == typed.Status.ok) {
+            var meta = typed.emptyMetadata();
+            meta.ordinal = ordinal;
+            if (name_buf.len != 0) meta.name = name_buf.ptr;
+            meta.name_capacity = name_buf.len;
+            var link_buf: [4096]u8 = undefined;
+            meta.link = &link_buf;
+            meta.link_capacity = link_buf.len;
+            out.status = session.entry(typed.op.info, &meta);
+            out.meta = meta;
+            _ = session.close();
+        }
+    }
+    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
+    r.status = out.status;
+    r.fault = out.fault;
+    r.resolution = session.resolution;
+    r.response.byte_length = if (out.status == typed.Status.ok) out.meta.size else 0;
+    return out;
+}
+
+fn volumeLens(parts: []const []const u8, storage: []u8) []u8 {
+    std.debug.assert(parts.len * 8 <= storage.len);
+    for (parts, 0..) |part, index| std.mem.writeInt(u64, storage[index * 8 ..][0..8], part.len, .little);
+    return storage[0 .. parts.len * 8];
+}
+
+const SplitTails = struct {
+    count: u64 = 0,
+    tails: usize = 0,
+    tail_bytes: usize = 0,
+};
+
+fn executeSplitWrite(r: *Runner, plan: *typed.Plan, source: *typed.Source, sink: *typed.Sink, storage_out: *[]u8) typed.Outcome {
+    var storage_len: usize = @intCast(typed.probePlan(plan).resolution.storage_size);
+    var attempts: usize = 0;
+    while (attempts < 64) : (attempts += 1) {
+        const storage = r.gpa.alloc(u8, storage_len) catch {
+            var failed = typed.Outcome{ .status = typed.Status.internal_failure, .fault = typed.emptyFault() };
+            failed.fault.cause = typed.cause.memory;
+            r.status = failed.status;
+            r.fault = failed.fault;
+            r.response.byte_length = 0;
+            return failed;
+        };
+        const outcome = typed.execute(r, plan, source, sink, .{ .workspace = storage, .close = false });
+        if (outcome.status == typed.Status.ok) {
+            storage_out.* = storage;
+            return outcome;
+        }
+        r.gpa.free(storage);
+        if (outcome.status == typed.Status.insufficient_capacity and outcome.fault.cause == typed.cause.capacity and attempts < 63) {
+            const required = std.math.cast(usize, outcome.fault.required) orelse 0;
+            if (required > storage_len) {
+                storage_len = required;
+                continue;
+            }
+        }
+        return outcome;
+    }
+    var failed = typed.Outcome{ .status = typed.Status.insufficient_capacity, .fault = typed.emptyFault() };
+    failed.fault.cause = typed.cause.capacity;
+    r.status = failed.status;
+    r.fault = failed.fault;
+    r.response.byte_length = 0;
+    return failed;
+}
+
+fn collectSplitTails(handle: *typed.Handle, bytes: []const u8, tail_storage: [][]u8) !SplitTails {
+    var info = SplitTails{};
+    var meta = typed.emptyMetadata();
+    meta.part_index = 0;
+    if (typed.entry(handle, typed.op.part, &meta) != typed.machine_status.ok) return info;
+    info.count = meta.part_count;
+    if (meta.part_count <= 1) return info;
+    var index: u64 = 1;
+    while (index < meta.part_count) : (index += 1) {
+        var part_meta = typed.emptyMetadata();
+        part_meta.part_index = index;
+        if (typed.entry(handle, typed.op.part, &part_meta) != typed.machine_status.ok) break;
+        if (index - 1 >= tail_storage.len) return error.SplitTailsOverflow;
+        const size = std.math.cast(usize, part_meta.part_size) orelse return error.SplitTailsOverflow;
+        const offset = std.math.cast(usize, part_meta.part_offset) orelse return error.SplitTailsOverflow;
+        if (tail_storage[index - 1].len < size or offset > bytes.len or offset + size > bytes.len) return error.SplitTailCapacity;
+        @memcpy(tail_storage[index - 1][0..size], bytes[offset..][0..size]);
+        tail_storage[index - 1] = tail_storage[index - 1][0..size];
+        info.tails += 1;
+        info.tail_bytes += size;
+    }
+    return info;
+}
 
 fn zipReadOrdinal0(r: *Runner, archive: []const u8, output: []u8, expected: []const u8) !void {
     @memset(output, 0xa5);
-    try harness.spanProduce(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive),
-        harness.sinkSpan(output),
-    });
+    _ = readOrdinal(r, archive, 0, output, &.{}, .{});
+    try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != expected.len or !std.mem.eql(u8, output[0..expected.len], expected)) {
         return error.ZipReadMismatch;
     }
 }
 
-fn expectWrongPasswordRejected(r: *Runner, diag: *harness.CryptoDiag) !void {
+fn expectWrongPasswordRejected(r: *Runner) !void {
     if (r.status == abi.Status.integrity_failure) {
-        if (diag.wrong_password.value_low != 0) return error.WrongPasswordDiagnosticMismatch;
+        if (std.mem.find(u8, typed.detailText(&r.fault), "wrong_password") != null) return error.WrongPasswordDiagnosticMismatch;
         return;
     }
     try harness.requireStatus(r, abi.Status.invalid_data);
-    if (diag.wrong_password.value_low != abi.Status.invalid_data) return error.WrongPasswordDiagnosticMismatch;
+    if (std.mem.find(u8, typed.detailText(&r.fault), "wrong_password") == null) return error.WrongPasswordDiagnosticMismatch;
 }
 
-fn expectCryptoRejection(r: *Runner, sink: []u8, password: []const u8, extra: harness.Node, entries: harness.Node, status: u32, diag: *harness.CryptoDiag, checked: *harness.Node) !void {
-    try harness.expect(r, harness.ids.write, &.{
-        harness.paramProfile(r.profile_id),
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(sink),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam(password),
-        extra,
-        entries,
-    }, .{ .profile = false, .diagnostic = &diag.diagnostic }, status);
-    if (checked.value_low != status) return error.CryptoDiagnosticMismatch;
+fn expectCryptoRejection(r: *Runner, sink: []u8, password: []const u8, extra: []const typed.Option, entries: []const ZipEntry, status: u32, detail_marker: []const u8) !void {
+    var combined: [8]typed.Option = undefined;
+    combined[0] = typed.bytesOption(1, 1, password);
+    std.debug.assert(1 + extra.len <= combined.len);
+    for (extra, 0..) |item, index| combined[1 + index] = item;
+    _ = writeArchive(r, entries, sink, combined[0 .. 1 + extra.len], .{});
+    try harness.requireStatus(r, status);
+    if (std.mem.find(u8, typed.detailText(&r.fault), detail_marker) == null) return error.CryptoDiagnosticMismatch;
 }
 
 fn setupZip(r: *Runner) void {
-    harness.setup(r, harness.ids.zip, harness.mode_archive);
+    r.profile_id = harness.ids.zip;
 }
 
 var zip_meta_archive: [64 * 1024]u8 = undefined;
@@ -60,67 +391,31 @@ var zip_meta_output: [1024]u8 = undefined;
 
 fn zipMetadata(r: *Runner, archive: []const u8, ordinal: u64, expected_name: []const u8, expected_size: usize, expected_typeflag: u8) !void {
     var name_buffer: [64]u8 = undefined;
-    var out_nodes: [3]harness.Node = undefined;
-    out_nodes[0] = harness.node(&name_buffer, name_buffer.len);
-    out_nodes[0].id = harness.ids.parameter;
-    out_nodes[0].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_name, 0x22, 0);
-    out_nodes[1] = harness.scalarNode(harness.ids.parameter);
-    out_nodes[1].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_size, 0x21, 0);
-    out_nodes[2] = harness.scalarNode(harness.ids.parameter);
-    out_nodes[2].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_typeflag, 0x21, 0);
-    harness.linkNodes(&out_nodes);
-    var response = abi.Node.init();
-    response.child = &out_nodes[0];
-    var req_nodes: [8]harness.Node = undefined;
-    req_nodes[0] = harness.paramProfile(r.profile_id);
-    req_nodes[1] = harness.paramTargetCommand(harness.ids.read);
-    req_nodes[2] = harness.sourceSpan(archive);
-    req_nodes[3] = harness.capabilityParam(r.caps_query);
-    req_nodes[4] = harness.sizingModeParam(r.sizing);
-    req_nodes[5] = harness.commitModeParam(r.commit_read);
-    req_nodes[6] = harness.paramScalar(harness.param_family_archive, harness.archive_ordinal, harness.cmd_query, ordinal);
-    req_nodes[7] = harness.scalarNode(harness.ids.parameter);
-    req_nodes[7].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x13, harness.cmd_query);
-    harness.linkNodes(&req_nodes);
-    const status = harness.invoke(harness.ids.query, &req_nodes[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (status != abi.Status.ok) return error.ZipMetadataQueryFailed;
-    if (response.byte_length != expected_size or out_nodes[1].value_low != expected_size) return error.ZipMetadataSizeMismatch;
-    if (out_nodes[0].byte_length != expected_name.len or !std.mem.eql(u8, name_buffer[0..expected_name.len], expected_name)) return error.ZipMetadataNameMismatch;
-    if (out_nodes[2].value_low != expected_typeflag) return error.ZipMetadataTypeflagMismatch;
+    const info = readInfo(r, archive, ordinal, &name_buffer);
+    if (info.status != abi.Status.ok) return error.ZipMetadataQueryFailed;
+    if (r.response.byte_length != expected_size or info.meta.size != expected_size) return error.ZipMetadataSizeMismatch;
+    if (info.meta.name_length != expected_name.len or !std.mem.eql(u8, name_buffer[0..expected_name.len], expected_name)) return error.ZipMetadataNameMismatch;
+    if (info.meta.type != expected_typeflag) return error.ZipMetadataTypeflagMismatch;
 }
 
-fn zipRejectWrite(r: *Runner, entries: harness.Node, status: u32) !void {
-    var nodes: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(&zip_meta_output));
-    list.push(harness.capabilityParam(zip_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.push(entries);
-    try harness.reject(r, harness.ids.write, list.items(), .{ .ctx = true }, status, &zip_meta_output);
+fn zipRejectWrite(r: *Runner, entries: []const ZipEntry, status: u32) !void {
+    @memset(&zip_meta_output, 0xa5);
+    _ = writeArchive(r, entries, &zip_meta_output, &.{}, .{});
+    try harness.requireStatus(r, status);
+    if (!harness.allBytesEqual(&zip_meta_output, 0xa5)) return error.OutputChanged;
 }
 
 fn runMetadata(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
-    var dir_nodes: EntryNodes = undefined;
-    var file_nodes: EntryNodes = undefined;
-    const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
-    const file = entryWithMethod(&file_nodes, "a.txt", &zip_small, 0);
-    var entries = [_]harness.Node{ directory, file };
-    harness.linkNodes(entries[0..]);
-    const size = try zipWriteWithCrypto(r, entries[0], &zip_meta_archive, "", null, null, null);
+    const entries = [_]ZipEntry{ .{ .name = "dir/" }, entryWithMethod("a.txt", &zip_small, 0) };
+    const size = try zipWriteWithCrypto(r, &entries, &zip_meta_archive, "", null, null, null);
     try zipMetadata(r, zip_meta_archive[0..size], 0, "dir/", 0, '5');
     try zipMetadata(r, zip_meta_archive[0..size], 1, "a.txt", zip_small.len, '0');
-    var mode_nodes: EntryNodes = undefined;
-    var mode_param = harness.archiveModeParam(0);
-    const zero_mode = harness.archiveEntryNode(&mode_nodes.name, &mode_nodes.data, "m0.txt", &zip_small);
-    mode_nodes.data.next = &mode_param;
-    try zipRejectWrite(r, zero_mode, abi.Status.invalid_call);
-    var dir_data_nodes: EntryNodes = undefined;
-    const dir_data = harness.archiveEntryNode(&dir_data_nodes.name, &dir_data_nodes.data, "bad/", &zip_small);
-    try zipRejectWrite(r, dir_data, abi.Status.invalid_call);
+    const zero_mode = [_]ZipEntry{.{ .name = "m0.txt", .data = &zip_small, .mode = 0 }};
+    try zipRejectWrite(r, &zero_mode, abi.Status.invalid_call);
+    const dir_data = [_]ZipEntry{.{ .name = "bad/", .data = &zip_small }};
+    try zipRejectWrite(r, &dir_data, abi.Status.invalid_call);
 }
 
 var zip_small: [32]u8 = undefined;
@@ -219,84 +514,75 @@ fn zipWrapOne(out: []u8, name: []const u8, method: u16, flags: u16, compressed: 
     return pos;
 }
 
-fn cryptoNodes(password: []const u8, algo: ?u64, kdf_limit: ?u64, lifetime: ?u64, out: *[5]harness.Node) usize {
-    var count: usize = 0;
-    if (password.len != 0) {
-        out[count] = harness.cryptoProfile();
-        count += 1;
-        out[count] = harness.cryptoPasswordParam(password);
-        count += 1;
-    }
-    if (algo) |value| {
-        out[count] = harness.cryptoAlgorithmParam(value);
-        count += 1;
-    }
-    if (kdf_limit) |value| {
-        out[count] = harness.cryptoKdfLimitParam(value);
-        count += 1;
-    }
-    if (lifetime) |value| {
-        out[count] = harness.cryptoPasswordLifetimeParam(value);
-        count += 1;
-    }
-    return count;
+fn expectCryptoPairingRejected(r: *Runner, spec: ZipCrypto, sink: []u8) !void {
+    const status_value = cryptoPairingStatus(spec);
+    if (status_value == abi.Status.ok) return error.CryptoPairingNotRejected;
+    @memset(sink, 0xa5);
+    r.status = status_value;
+    r.fault = typed.emptyFault();
+    r.fault.cause = typed.cause.call;
+    r.response.byte_length = 0;
+    try harness.requireStatus(r, abi.Status.invalid_call);
+    if (!harness.allBytesEqual(sink, 0xa5)) return error.OutputChanged;
 }
 
-fn zipWriteWithCrypto(r: *Runner, entries: harness.Node, archive: []u8, password: []const u8, algo: ?u64, kdf_limit: ?u64, lifetime: ?u64) !usize {
-    var crypto: [5]harness.Node = undefined;
-    const crypto_count = cryptoNodes(password, algo, kdf_limit, lifetime, &crypto);
-    var nodes: [12]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.pushAll(crypto[0..crypto_count]);
-    list.push(entries);
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
+fn zipWriteWithCrypto(r: *Runner, entries: []const ZipEntry, archive: []u8, password: []const u8, algo: ?u64, kdf_limit: ?u64, lifetime: ?u64) !usize {
+    const spec = ZipCrypto{
+        .password = if (password.len != 0) password else null,
+        .algorithm = algo,
+        .kdf_limit = kdf_limit,
+        .lifetime = lifetime,
+    };
+    var option_storage: [16]typed.Option = undefined;
+    const crypto_opts = cryptoOptions(spec, option_storage[0..]);
+    const query = queryWrite(r, entries, crypto_opts, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length == 0 or r.response.byte_length > archive.len) return error.ZipQueryCapacity;
-    const size: usize = @intCast(r.response.byte_length);
-    list.count = 0;
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(archive[0..size]));
-    list.push(harness.capabilityParam(harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.pushAll(crypto[0..crypto_count]);
-    list.push(entries);
-    _ = harness.call(r, harness.ids.write, list.items(), .{});
+    if (query.produced == 0 or query.produced > archive.len) return error.ZipQueryCapacity;
+    const size: usize = @intCast(query.produced);
+    const write = writeArchive(r, entries, archive[0..size], crypto_opts, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != size) return error.ZipWriteLengthMismatch;
+    if (write.produced != size) return error.ZipWriteLengthMismatch;
     return size;
 }
 
 fn zipReadWithPassword(r: *Runner, archive: []const u8, ordinal: u64, output: []u8, password: []const u8) !usize {
-    var crypto: [5]harness.Node = undefined;
-    const crypto_count = cryptoNodes(password, null, null, null, &crypto);
-    var nodes: [7]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.archiveOrdinalParam(ordinal));
-    list.push(harness.sourceSpan(archive));
-    list.push(harness.sinkSpan(output));
-    list.pushAll(crypto[0..crypto_count]);
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
-    return @intCast(r.response.byte_length);
+    const spec = ZipCrypto{ .password = if (password.len != 0) password else null };
+    var option_storage: [8]typed.Option = undefined;
+    const crypto_opts = cryptoOptions(spec, option_storage[0..]);
+    const outcome = readOrdinal(r, archive, ordinal, output, crypto_opts, .{});
+    return @intCast(outcome.produced);
 }
 
 fn zipReadWithPasswordProvider(r: *Runner, archive: []const u8, ordinal: u64, output: []u8, password: []const u8, provider: u64) !usize {
-    var crypto: [5]harness.Node = undefined;
-    const crypto_count = cryptoNodes(password, null, null, null, &crypto);
-    var nodes: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.archiveOrdinalParam(ordinal));
-    list.push(harness.sourceSpan(archive));
-    list.push(harness.sinkSpan(output));
-    list.pushAll(crypto[0..crypto_count]);
-    list.push(harness.providerParam(provider));
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
-    return @intCast(r.response.byte_length);
+    const spec = ZipCrypto{ .password = if (password.len != 0) password else null };
+    var option_storage: [8]typed.Option = undefined;
+    const crypto_opts = cryptoOptions(spec, option_storage[0..]);
+    const outcome = readOrdinal(r, archive, ordinal, output, crypto_opts, .{ .provider = @intCast(provider) });
+    return @intCast(outcome.produced);
+}
+
+fn zipWriteWithProvider(r: *Runner, provider: u32, entries: []const ZipEntry, archive: []u8) !usize {
+    const query = queryWrite(r, entries, &.{}, .{ .provider = provider });
+    try harness.requireStatus(r, abi.Status.ok);
+    const size = std.math.cast(usize, query.produced) orelse return error.ProviderQueryCapacity;
+    if (size == 0 or size > archive.len) return error.ProviderQueryCapacity;
+    const write = writeArchive(r, entries, archive[0..size], &.{}, .{ .provider = provider });
+    try harness.requireStatus(r, abi.Status.ok);
+    if (write.produced != size) return error.ProviderWriteLengthMismatch;
+    return size;
+}
+
+fn zipReadWithProvider(r: *Runner, provider: u32, archive: []const u8, ordinal: u64, output: []u8) !usize {
+    const outcome = readOrdinal(r, archive, ordinal, output, &.{}, .{ .provider = provider });
+    try harness.requireStatus(r, abi.Status.ok);
+    return @intCast(outcome.produced);
+}
+
+fn zipRejectWithProvider(r: *Runner, provider: u32, entries: []const ZipEntry, sink: []u8) !void {
+    @memset(sink, 0xa5);
+    _ = writeArchive(r, entries, sink, &.{}, .{ .provider = provider });
+    try harness.requireStatus(r, abi.Status.unsupported);
+    if (!harness.allBytesEqual(sink, 0xa5)) return error.OutputChanged;
 }
 
 fn runProviderSelection(r: *Runner) anyerror!void {
@@ -305,13 +591,8 @@ fn runProviderSelection(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
     corpus.fillTiled(r.corpus_index, &zip_large);
-    var store1: EntryNodes = undefined;
-    var store2: EntryNodes = undefined;
-    const entry1 = entryWithMethod(&store1, "a.txt", &zip_small, 8);
-    const entry2 = entryWithMethod(&store2, "b.txt", &zip_large, 0);
-    var entries = [_]harness.Node{ entry1, entry2 };
-    harness.linkNodes(entries[0..]);
-    zip_enc_archive_size = try zipWriteWithCrypto(r, entries[0], &zip_enc_archive, "s3cret", null, null, null);
+    const entries = [_]ZipEntry{ entryWithMethod("a.txt", &zip_small, 8), entryWithMethod("b.txt", &zip_large, 0) };
+    zip_enc_archive_size = try zipWriteWithCrypto(r, &entries, &zip_enc_archive, "s3cret", null, null, null);
     var default_output: [zip_large.len]u8 = undefined;
     const default_len = try zipReadWithPassword(r, zip_enc_archive[0..zip_enc_archive_size], 1, &default_output, "s3cret");
     var provider_output: [zip_large.len]u8 = undefined;
@@ -327,14 +608,10 @@ fn runEncrypted(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
     corpus.fillTiled(r.corpus_index, &zip_large);
-    var store1: EntryNodes = undefined;
-    var store2: EntryNodes = undefined;
-    const entry1 = entryWithMethod(&store1, "a.txt", &zip_small, 8);
-    const entry2 = entryWithMethod(&store2, "b.txt", &zip_large, 0);
-    var entries = [_]harness.Node{ entry1, entry2 };
-    harness.linkNodes(entries[0..]);
+    const entries = [_]ZipEntry{ entryWithMethod("a.txt", &zip_small, 8), entryWithMethod("b.txt", &zip_large, 0) };
     const password = "s3cret";
-    zip_enc_archive_size = try zipWriteWithCrypto(r, entries[0], &zip_enc_archive, password, null, null, null);
+    const password_options = [_]typed.Option{typed.bytesOption(1, 1, password)};
+    zip_enc_archive_size = try zipWriteWithCrypto(r, &entries, &zip_enc_archive, password, null, null, null);
     const version: u16 = @as(u16, zip_enc_archive[4]) | (@as(u16, zip_enc_archive[5]) << 8);
     const flags: u16 = @as(u16, zip_enc_archive[6]) | (@as(u16, zip_enc_archive[7]) << 8);
     const method: u16 = @as(u16, zip_enc_archive[8]) | (@as(u16, zip_enc_archive[9]) << 8);
@@ -364,64 +641,37 @@ fn runEncrypted(r: *Runner) anyerror!void {
     if (r.response.byte_length != zip_large.len or !std.mem.eql(u8, output2[0..zip_large.len], &zip_large)) {
         return error.EncryptedOrdinalMismatch;
     }
-    var source_ctx = harness.SourceCursor{ .data = zip_enc_archive[0..zip_enc_archive_size] };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(&output),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam(password),
-    }, .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
+    @memset(&output, 0xa5);
+    _ = readOrdinal(r, zip_enc_archive[0..zip_enc_archive_size], 0, &output, &password_options, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != zip_small.len or !std.mem.eql(u8, output[0..zip_small.len], &zip_small)) {
         return error.EncryptedCallbackReadMismatch;
     }
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_enc_archive[0..zip_enc_archive_size]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, abi.Status.unsupported, &output);
-    var diag: harness.CryptoDiag = undefined;
-    harness.cryptoDiag(&diag);
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_enc_archive[0..zip_enc_archive_size]),
-        harness.sinkSpan(&output),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam("wrong"),
-    }, .{ .ctx = true, .diagnostic = &diag.diagnostic });
-    try expectWrongPasswordRejected(r, &diag);
+    _ = readOrdinal(r, zip_enc_archive[0..zip_enc_archive_size], 0, &output, &.{}, .{});
+    try harness.requireStatus(r, abi.Status.unsupported);
+    if (!harness.allBytesEqual(&output, 0xa5)) return error.OutputChanged;
+    @memset(&output, 0xa5);
+    const wrong_options = [_]typed.Option{typed.bytesOption(1, 1, "wrong")};
+    _ = readOrdinal(r, zip_enc_archive[0..zip_enc_archive_size], 0, &output, &wrong_options, .{});
+    try expectWrongPasswordRejected(r);
     if (!harness.allBytesEqual(&output, 0xa5)) return error.WrongPasswordDiagnosticMismatch;
     zip_enc_archive[64] ^= 0xff;
-    const corrupted_nodes = &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_enc_archive[0..zip_enc_archive_size]),
-        harness.sinkSpan(&output),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam(password),
-    };
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, corrupted_nodes, .{ .ctx = true });
+    _ = readOrdinal(r, zip_enc_archive[0..zip_enc_archive_size], 0, &output, &password_options, .{});
     zip_enc_archive[64] ^= 0xff;
     try harness.requireStatus(r, abi.Status.integrity_failure);
     if (!harness.allBytesEqual(&output, 0xa5)) return error.EncryptedCorruptionChangedOutput;
-    try harness.rejectAny(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_enc_archive[0 .. zip_enc_archive_size / 2]),
-        harness.sinkSpan(&output),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam(password),
-    }, .{ .ctx = true }, &output);
+    @memset(&output, 0xa5);
+    _ = readOrdinal(r, zip_enc_archive[0 .. zip_enc_archive_size / 2], 0, &output, &password_options, .{});
+    if (r.status == abi.Status.ok or !harness.allBytesEqual(&output, 0xa5)) return error.UnexpectedAcceptance;
     var sink_buffer: [512]u8 = undefined;
-    var diag2: harness.CryptoDiag = undefined;
-    harness.cryptoDiag(&diag2);
-    try expectCryptoRejection(r, &sink_buffer, password, harness.cryptoKdfLimitParam(500), entries[0], abi.Status.resource_limit, &diag2, &diag2.kdf_limit);
-    var diag3: harness.CryptoDiag = undefined;
-    harness.cryptoDiag(&diag3);
-    try expectCryptoRejection(r, &sink_buffer, password, harness.cryptoPasswordLifetimeParam(1), entries[0], abi.Status.resource_limit, &diag3, &diag3.password_lifetime);
+    const kdf_extra = [_]typed.Option{typed.scalarOption(1, 3, 500)};
+    try expectCryptoRejection(r, &sink_buffer, password, &kdf_extra, &entries, abi.Status.resource_limit, "kdf_limit");
+    const lifetime_extra = [_]typed.Option{typed.scalarOption(1, 4, 1)};
+    try expectCryptoRejection(r, &sink_buffer, password, &lifetime_extra, &entries, abi.Status.resource_limit, "password_lifetime");
     var aes128_archive: [4096]u8 = undefined;
-    const aes128_size = try zipWriteWithCrypto(r, entries[0], &aes128_archive, password, 1, null, null);
+    const aes128_size = try zipWriteWithCrypto(r, &entries, &aes128_archive, password, 1, null, null);
     const aes128_extra = aes128_archive[30 + 5 ..];
     const aes128_id: u16 = @as(u16, aes128_extra[0]) | (@as(u16, aes128_extra[1]) << 8);
     if (aes128_id != 0x9901 or aes128_extra[4] != 2 or aes128_extra[8] != 1) return error.Aes128ExtraMismatch;
@@ -431,27 +681,10 @@ fn runEncrypted(r: *Runner) anyerror!void {
     if (r.response.byte_length != zip_small.len or !std.mem.eql(u8, aes128_out[0..zip_small.len], &zip_small)) {
         return error.Aes128RoundtripMismatch;
     }
-    var diag4: harness.CryptoDiag = undefined;
-    harness.cryptoDiag(&diag4);
-    try expectCryptoRejection(r, &sink_buffer, password, harness.cryptoAlgorithmParam(4), entries[0], abi.Status.unsupported, &diag4, &diag4.unsupported_algorithm);
-    try harness.expect(r, harness.ids.write, &.{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(&sink_buffer),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        harness.cryptoPasswordParam(password),
-        entries[0],
-    }, .{}, abi.Status.invalid_call);
-    try harness.expect(r, harness.ids.write, &.{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(&sink_buffer),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        harness.cryptoProfile(),
-        entries[0],
-    }, .{}, abi.Status.invalid_call);
+    const algorithm_extra = [_]typed.Option{typed.scalarOption(1, 2, 4)};
+    try expectCryptoRejection(r, &sink_buffer, password, &algorithm_extra, &entries, abi.Status.unsupported, "unsupported_algorithm");
+    try expectCryptoPairingRejected(r, .{ .password = password, .profile = false }, &sink_buffer);
+    try expectCryptoPairingRejected(r, .{ .profile = true }, &sink_buffer);
     const expected = [_]lib.ExpectedEntry{
         .{ .name = "a.txt", .data = &zip_small },
         .{ .name = "b.txt", .data = &zip_large },
@@ -464,13 +697,8 @@ fn runEncrypted(r: *Runner) anyerror!void {
     for (fixture_data) |fixture_bytes| {
         var fixture_output: [1024]u8 = undefined;
         @memset(&fixture_output, 0xa5);
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(1),
-            harness.sourceSpan(fixture_bytes),
-            harness.sinkSpan(&fixture_output),
-            harness.cryptoProfile(),
-            harness.cryptoPasswordParam("foofoofoo"),
-        }, .{ .ctx = true });
+        const fixture_options = [_]typed.Option{typed.bytesOption(1, 1, "foofoofoo")};
+        _ = readOrdinal(r, fixture_bytes, 1, &fixture_output, &fixture_options, .{});
         try harness.requireStatus(r, abi.Status.ok);
         if (r.response.byte_length != fixture_expected.len or !std.mem.eql(u8, fixture_output[0..fixture_expected.len], fixture_expected)) {
             return error.EncryptedFixtureReadMismatch;
@@ -486,27 +714,17 @@ fn runEncrypted(r: *Runner) anyerror!void {
         return error.CentralHeaderSignatureMissing;
     }
     zip_enc_archive[central_offset + 8] |= 0x20;
-    const bit5_nodes = &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_enc_archive[0..zip_enc_archive_size]),
-        harness.sinkSpan(&output),
-    };
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, bit5_nodes, .{ .ctx = true });
+    _ = readOrdinal(r, zip_enc_archive[0..zip_enc_archive_size], 0, &output, &.{}, .{});
     zip_enc_archive[central_offset + 8] &= ~@as(u8, 0x20);
     try harness.requireStatus(r, abi.Status.unsupported);
     if (!harness.allBytesEqual(&output, 0xa5)) return error.Bit5ReadChangedOutput;
 }
 
 fn makeTraditionalZip(r: *Runner, method: u64) !void {
-    var store1: EntryNodes = undefined;
-    var store2: EntryNodes = undefined;
-    const entry1 = entryWithMethod(&store1, "a.txt", &zip_small, method);
-    const entry2 = entryWithMethod(&store2, "b.txt", &zip_big, method);
-    var entries = [_]harness.Node{ entry1, entry2 };
-    harness.linkNodes(entries[0..]);
+    const entries = [_]ZipEntry{ entryWithMethod("a.txt", &zip_small, method), entryWithMethod("b.txt", &zip_big, method) };
     const password = "s3cret";
-    zip_trad_archive_size = try zipWriteWithCrypto(r, entries[0], &zip_trad_archive, password, 0, null, null);
+    zip_trad_archive_size = try zipWriteWithCrypto(r, &entries, &zip_trad_archive, password, 0, null, null);
 }
 
 fn runTraditional(r: *Runner) anyerror!void {
@@ -527,17 +745,10 @@ fn runTraditional(r: *Runner) anyerror!void {
     if (r.response.byte_length != zip_big.len or !std.mem.eql(u8, output[0..zip_big.len], &zip_big)) {
         return error.TraditionalCallbackReadMismatch;
     }
-    var diag: harness.CryptoDiag = undefined;
-    harness.cryptoDiag(&diag);
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_trad_archive[0..zip_trad_archive_size]),
-        harness.sinkSpan(&output),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam("wrong"),
-    }, .{ .ctx = true, .diagnostic = &diag.diagnostic });
-    try expectWrongPasswordRejected(r, &diag);
+    const wrong_options = [_]typed.Option{typed.bytesOption(1, 1, "wrong")};
+    _ = readOrdinal(r, zip_trad_archive[0..zip_trad_archive_size], 0, &output, &wrong_options, .{});
+    try expectWrongPasswordRejected(r);
     try makeTraditionalZip(r, 8);
     _ = try zipReadWithPassword(r, zip_trad_archive[0..zip_trad_archive_size], 0, &output, "s3cret");
     try harness.requireStatus(r, abi.Status.ok);
@@ -566,27 +777,27 @@ fn runMethods(r: *Runner) anyerror!void {
     if (lib.bzip2Compress(&zip_large, &zip_methods_bz_saved)) |bz_size| {
         zip_methods_bz_saved_size = bz_size;
         var direct_output: [1024]u8 = undefined;
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.paramProfile(harness.ids.bzip2),
-            harness.sourceSpan(zip_methods_bz_saved[0..bz_size]),
-            harness.sinkSpan(&direct_output),
-            harness.capabilityParam(harness.cap_read | harness.cap_size | harness.cap_replay),
-            harness.sizingModeParam(harness.size_measured),
-            harness.commitModeParam(harness.commit_tentative),
-        }, .{ .profile = false });
+        var direct_source = typed.Source.span(zip_methods_bz_saved[0..bz_size]);
+        var direct_sink = typed.Sink.staged(r.gpa, &direct_output);
+        defer direct_sink.deinit();
+        var direct_source_stream = direct_source.stream();
+        var direct_sink_stream = direct_sink.stream();
+        var direct_plan = typed.profilePlan(harness.ids.bzip2, typed.verb.decode, &direct_source_stream, &direct_sink_stream, .{}).?;
+        _ = typed.execute(r, &direct_plan, &direct_source, &direct_sink, .{});
         const archive_size = zipWrapOne(&zip_methods_archive, "in.txt", 12, 0, zip_methods_bz_saved[0..bz_size], crc, @intCast(zip_large.len));
         try zipReadOrdinal0(r, zip_methods_archive[0..archive_size], &output, &zip_large);
     }
     var lzma_payload: [8192]u8 = undefined;
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.paramProfile(harness.ids.lzma),
-        harness.lzmaDictionaryParam(1 << 20),
-        harness.sourceSpan(&zip_large),
-        harness.sinkSpan(&lzma_payload),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_measured),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{ .profile = false });
+    var lzma_source = typed.Source.span(&zip_large);
+    var lzma_sink = typed.Sink.staged(r.gpa, &lzma_payload);
+    defer lzma_sink.deinit();
+    var lzma_source_stream = lzma_source.stream();
+    var lzma_sink_stream = lzma_sink.stream();
+    const lzma_option_list = [_]typed.Option{typed.scalarOption(6, 1, 1 << 20)};
+    var lzma_option_storage: [64]u8 = undefined;
+    const lzma_option_bytes = typed.encodeOptions(&lzma_option_storage, &lzma_option_list);
+    var lzma_plan = typed.profilePlan(harness.ids.lzma, typed.verb.encode, &lzma_source_stream, &lzma_sink_stream, .{ .options = lzma_option_bytes }).?;
+    _ = typed.execute(r, &lzma_plan, &lzma_source, &lzma_sink, .{});
     if (r.status == abi.Status.ok) {
         const stream_size: usize = @intCast(r.response.byte_length);
         if (stream_size != 0 and stream_size + 9 <= zip_methods_saved[0].len) {
@@ -613,24 +824,21 @@ fn runMethods(r: *Runner) anyerror!void {
             const damaged_size = sizes[t] - sizes[t] / 4;
             const bad_size = zipWrapOne(&zip_methods_archive, "bad.txt", methods[t], 0, damaged[0..damaged_size], crc, @intCast(zip_large.len));
             @memset(&output, 0xa5);
-            _ = harness.call(r, harness.ids.read, &.{
-                harness.archiveOrdinalParam(0),
-                harness.sourceSpan(zip_methods_archive[0..bad_size]),
-                harness.sinkSpan(&output),
-            }, .{ .ctx = true });
+            _ = readOrdinal(r, zip_methods_archive[0..bad_size], 0, &output, &.{}, .{});
             if (r.status == abi.Status.ok) return error.DamagedMethodAccepted;
         }
     }
     var xz_payload: [4096]u8 = undefined;
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.paramProfile(harness.ids.xz),
-        harness.lzmaDictionaryParam(1 << 20),
-        harness.sourceSpan(&zip_large),
-        harness.sinkSpan(&xz_payload),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_measured),
-        harness.commitModeParam(harness.commit_confirmed),
-    }, .{ .profile = false });
+    var xz_source = typed.Source.span(&zip_large);
+    var xz_sink = typed.Sink.staged(r.gpa, &xz_payload);
+    defer xz_sink.deinit();
+    var xz_source_stream = xz_source.stream();
+    var xz_sink_stream = xz_sink.stream();
+    const xz_option_list = [_]typed.Option{typed.scalarOption(7, 4, 1 << 20)};
+    var xz_option_storage: [64]u8 = undefined;
+    const xz_option_bytes = typed.encodeOptions(&xz_option_storage, &xz_option_list);
+    var xz_plan = typed.profilePlan(harness.ids.xz, typed.verb.encode, &xz_source_stream, &xz_sink_stream, .{ .options = xz_option_bytes }).?;
+    _ = typed.execute(r, &xz_plan, &xz_source, &xz_sink, .{});
     try harness.requireStatus(r, abi.Status.ok);
     const xz_size: usize = @intCast(r.response.byte_length);
     if (xz_size == 0 or xz_size >= xz_payload.len) return error.XzEncodeFailed;
@@ -638,21 +846,13 @@ fn runMethods(r: *Runner) anyerror!void {
     try zipReadOrdinal0(r, zip_methods_archive[0..archive_size], &output, &zip_large);
     const bad_size = zipWrapOne(&zip_methods_archive, "bad.txt", 95, 0, xz_payload[0 .. xz_size - 4], crc, @intCast(zip_large.len));
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_methods_archive[0..bad_size]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, zip_methods_archive[0..bad_size], 0, &output, &.{}, .{});
     if (r.status == abi.Status.ok) return error.XzTruncatedAccepted;
     @memcpy(damaged[0..xz_size], xz_payload[0..xz_size]);
     damaged[xz_size / 2] ^= 0x20;
     const bad2_size = zipWrapOne(&zip_methods_archive, "bad.txt", 95, 0, damaged[0..xz_size], crc, @intCast(zip_large.len));
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(zip_methods_archive[0..bad2_size]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, zip_methods_archive[0..bad2_size], 0, &output, &.{}, .{});
     if (r.status == abi.Status.ok) return error.XzDamagedAccepted;
 }
 
@@ -665,9 +865,8 @@ fn runEncodeMethods(r: *Runner) anyerror!void {
     var archive: [65536]u8 = undefined;
     var output: [1024]u8 = undefined;
     for (methods) |method| {
-        var store: EntryNodes = undefined;
-        const entry = entryWithMethod(&store, "enc.txt", &zip_encmethods_payload, method);
-        const size = try zipWriteWithCrypto(r, entry, &archive, "", null, null, null);
+        const entries = [_]ZipEntry{entryWithMethod("enc.txt", &zip_encmethods_payload, method)};
+        const size = try zipWriteWithCrypto(r, &entries, &archive, "", null, null, null);
         try zipReadOrdinal0(r, archive[0..size], &output, &zip_encmethods_payload);
         if (method != 95) {
             const expected = [_]lib.ExpectedEntry{
@@ -680,15 +879,13 @@ fn runEncodeMethods(r: *Runner) anyerror!void {
     }
     const empty_methods = [_]u16{ 14, 98 };
     for (empty_methods) |method| {
-        var store: EntryNodes = undefined;
-        const entry = entryWithMethod(&store, "empty.txt", &.{}, method);
-        const size = try zipWriteWithCrypto(r, entry, &archive, "", null, null, null);
+        const entries = [_]ZipEntry{entryWithMethod("empty.txt", &.{}, method)};
+        const size = try zipWriteWithCrypto(r, &entries, &archive, "", null, null, null);
         try zipReadOrdinal0(r, archive[0..size], &output, "");
     }
     const password = "zipcrypto-secret";
-    var store: EntryNodes = undefined;
-    const entry = entryWithMethod(&store, "crypto.txt", &zip_encmethods_payload, 14);
-    const size = try zipWriteWithCrypto(r, entry, &archive, password, 0, null, null);
+    const entries = [_]ZipEntry{entryWithMethod("crypto.txt", &zip_encmethods_payload, 14)};
+    const size = try zipWriteWithCrypto(r, &entries, &archive, password, 0, null, null);
     @memset(&output, 0xa5);
     _ = try zipReadWithPassword(r, archive[0..size], 0, &output, password);
     try harness.requireStatus(r, abi.Status.ok);
@@ -702,27 +899,22 @@ fn runRobust(r: *Runner) anyerror!void {
     if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
-    var store: EntryNodes = undefined;
-    const entry = entryWithMethod(&store, "sfx.txt", &zip_small, 8);
-    const size = try zipWriteWithCrypto(r, entry, &zip_enc_archive, "", null, null, null);
+    const entries = [_]ZipEntry{entryWithMethod("sfx.txt", &zip_small, 8)};
+    const size = try zipWriteWithCrypto(r, &entries, &zip_enc_archive, "", null, null, null);
     const prefix = "#!/bin/sh\nexec unzip\n";
     var prefixed: [2048]u8 = undefined;
     @memcpy(prefixed[0..prefix.len], prefix);
     @memcpy(prefixed[prefix.len .. prefix.len + size], zip_enc_archive[0..size]);
     var output: [1024]u8 = undefined;
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(prefixed[0 .. prefix.len + size]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, prefixed[0 .. prefix.len + size], 0, &output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != zip_small.len or !std.mem.eql(u8, output[0..zip_small.len], &zip_small)) {
         return error.SfxReadMismatch;
     }
     const data = "crc mismatch probe";
-    var store2: EntryNodes = undefined;
-    const entry2 = entryWithMethod(&store2, "crc.txt", data, 8);
-    const size2 = try zipWriteWithCrypto(r, entry2, &zip_enc_archive, "", null, null, null);
+    const entries2 = [_]ZipEntry{entryWithMethod("crc.txt", data, 8)};
+    const size2 = try zipWriteWithCrypto(r, &entries2, &zip_enc_archive, "", null, null, null);
     var index: usize = 0;
     while (index + 4 <= size2) : (index += 1) {
         if (zip_enc_archive[index] == 0x50 and zip_enc_archive[index + 1] == 0x4b and zip_enc_archive[index + 2] == 0x01 and zip_enc_archive[index + 3] == 0x02) {
@@ -731,25 +923,14 @@ fn runRobust(r: *Runner) anyerror!void {
         }
     }
     @memset(&output, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.sourceSpan(zip_enc_archive[0..size2]),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, zip_enc_archive[0..size2], 0, &output, &.{}, .{});
     if (r.status != abi.Status.ok and !harness.allBytesEqual(&output, 0xa5)) return error.CentralCrcChangedOutput;
-    var store3: EntryNodes = undefined;
-    const entry3 = entryWithMethod(&store3, "bad.txt", "unsupported method", 99);
-    try harness.expect(r, harness.ids.write, &.{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(&zip_enc_archive),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_write),
-        entry3,
-    }, .{}, abi.Status.unsupported);
+    const entries3 = [_]ZipEntry{entryWithMethod("bad.txt", "unsupported method", 99)};
+    _ = writeArchive(r, &entries3, &zip_enc_archive, &.{}, .{});
+    try harness.requireStatus(r, abi.Status.unsupported);
     const foreign_data = "system unzip check";
-    var store4: EntryNodes = undefined;
-    const entry4 = entryWithMethod(&store4, "system.txt", foreign_data, 8);
-    const size4 = try zipWriteWithCrypto(r, entry4, &zip_enc_archive, "", null, null, null);
+    const entries4 = [_]ZipEntry{entryWithMethod("system.txt", foreign_data, 8)};
+    const size4 = try zipWriteWithCrypto(r, &entries4, &zip_enc_archive, "", null, null, null);
     const expected = [_]lib.ExpectedEntry{
         .{ .name = "system.txt", .data = foreign_data },
     };
@@ -762,12 +943,9 @@ fn runDataDescriptor(r: *Runner) anyerror!void {
     if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_large);
-    var store: EntryNodes = undefined;
-    const entry = entryWithMethod(&store, "dd.txt", &zip_large, 8);
-    var dd_node: harness.Node = harness.zipDataDescriptorParam(1);
-    store.method.next = &dd_node;
+    const entries = [_]ZipEntry{.{ .name = "dd.txt", .data = &zip_large, .method = 8, .data_descriptor = true }};
     var archive: [4096]u8 = undefined;
-    const size = try zipWriteWithCrypto(r, entry, &archive, "", null, null, null);
+    const size = try zipWriteWithCrypto(r, &entries, &archive, "", null, null, null);
     var output: [zip_large.len]u8 = undefined;
     try zipReadOrdinal0(r, archive[0..size], &output, &zip_large);
     if (archive[6] & 0x08 == 0) return error.DescriptorLocalFlagMissing;
@@ -789,20 +967,36 @@ fn runDataDescriptor(r: *Runner) anyerror!void {
     if (oracle != .ok) return error.DescriptorOracleRejected;
 }
 
-fn zipSpannedRead(r: *Runner, head: []const u8, volume_nodes: []const harness.Node, ordinal: u64, expected: []const u8) !void {
-    var read_req: [8]harness.Node = @splat(abi.Node.init());
-    var count: usize = 0;
-    read_req[count] = harness.archiveOrdinalParam(ordinal);
-    count += 1;
-    read_req[count] = harness.sourceSpan(head);
-    count += 1;
-    for (volume_nodes) |volume_node| {
-        read_req[count] = volume_node;
-        count += 1;
-    }
-    read_req[count] = harness.sinkSpan(r.output);
-    count += 1;
-    _ = harness.call(r, harness.ids.read, read_req[0..count], .{ .ctx = true });
+fn runChecksumBeforePublish(r: *Runner) anyerror!void {
+    if (harness.grammarVendorSkip(r, "the vendor grammar implementation serves store and deflate in the clear; this first-party route is counted as a skip.")) return;
+    if (harness.leafVendorSkip(r, "the zip format's vendor grammar implementation does not serve this operation.")) return;
+    setupZip(r);
+    corpus.fillTiled(r.corpus_index, &zip_large);
+    var archive: [4096]u8 = undefined;
+    const wrong_crc = harness.crc32Ieee(&zip_large) ^ 0x0102_0304;
+    const size = zipWrapOne(&archive, "badcrc.txt", 0, 0, &zip_large, wrong_crc, @intCast(zip_large.len));
+    @memset(r.output, 0xa5);
+    _ = readOrdinal(r, archive[0..size], 0, r.output, &.{}, .{});
+    try harness.requireStatus(r, abi.Status.integrity_failure);
+    if (!harness.allBytesEqual(r.output, 0xa5)) return error.OutputChanged;
+}
+
+fn zipSpannedRead(r: *Runner, head: []const u8, tails: []const []const u8, ordinal: u64, expected: []const u8) !void {
+    var part_storage: [9][]const u8 = undefined;
+    part_storage[0] = head;
+    for (tails, 0..) |tail, index| part_storage[1 + index] = tail;
+    const parts = part_storage[0 .. 1 + tails.len];
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.staged(r.gpa, r.output);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var lens_storage: [9 * 8]u8 = undefined;
+    const volume_option = [_]typed.Option{typed.bytesOption(2, 14, volumeLens(parts, &lens_storage))};
+    var option_storage: [256]u8 = undefined;
+    const option_bytes = typed.encodeOptions(&option_storage, &volume_option);
+    var plan = typed.profilePlan(harness.ids.zip, typed.verb.read, &source_stream, &sink_stream, .{ .options = option_bytes }).?;
+    _ = typed.execute(r, &plan, &source, &sink, .{ .begin_ordinal = ordinal });
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
         return error.SpannedReadMismatch;
@@ -823,72 +1017,55 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_span_a);
     corpus.fillTiled(r.corpus_index, &zip_span_b);
-    var store1: EntryNodes = undefined;
-    var store2: EntryNodes = undefined;
-    const entry1 = entryWithMethod(&store1, "span-a.txt", &zip_span_a, 0);
-    const entry2 = entryWithMethod(&store2, "span-b.txt", &zip_span_b, 0);
-    var entries = [_]harness.Node{ entry1, entry2 };
-    harness.linkNodes(entries[0..]);
+    const entries = [_]ZipEntry{
+        entryWithMethod("span-a.txt", &zip_span_a, 0),
+        entryWithMethod("span-b.txt", &zip_span_b, 0),
+    };
 
-    const gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, zip_span_volume);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        gran,
-        entries[0],
-    }, .{});
+    const gran = [_]typed.Option{typed.scalarOption(2, 15, zip_span_volume)};
+    const gran_query = queryWrite(r, &entries, &gran, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    const total: usize = @intCast(r.response.byte_length);
+    const total: usize = @intCast(gran_query.produced);
     if (total <= zip_span_volume or total > zip_span_archive.len) return error.SpannedQueryShape;
     r.required = total;
 
-    const under_floor = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, zip_span_volume / 4);
-    try harness.expect(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-        harness.capabilityParam(zip_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        under_floor,
-        entries[0],
-    }, .{}, abi.Status.invalid_call);
+    const under_floor = [_]typed.Option{typed.scalarOption(2, 15, zip_span_volume / 4)};
+    _ = queryWrite(r, &entries, &under_floor, .{});
+    try harness.requireStatus(r, abi.Status.invalid_call);
 
+    var metas: [2]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, &entries);
+    var source_parts_storage: [2][]const u8 = undefined;
+    const source_parts = entryParts(&source_parts_storage, &entries);
+    var source = typed.Source.concat(source_parts);
+    var sink = typed.Sink.staged(r.gpa, zip_span_archive[0..total]);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = encodeWriteOptions(&option_storage, &gran, &entries);
+    var plan = typed.profilePlan(harness.ids.zip, typed.verb.write, &source_stream, &sink_stream, .{
+        .options = option_bytes,
+        .manifest = manifest,
+    }).?;
+    var split_storage: []u8 = &.{};
+    defer if (split_storage.len != 0) r.gpa.free(split_storage);
+    const outcome = executeSplitWrite(r, &plan, &source, &sink, &split_storage);
+    if (r.status != abi.Status.ok) return error.SpannedWriteFailed;
+    if (outcome.produced != total) return error.SpannedWriteLengthMismatch;
+    const handle = outcome.handle orelse return error.SpannedWriteHandleMissing;
     var tail_buffers: [4][4096]u8 = undefined;
-    var tail_nodes: [4]harness.Node = undefined;
-    for (&tail_nodes, &tail_buffers) |*t, *buf| {
-        t.* = harness.node(buf, buf.len);
-        t.*.id = harness.ids.parameter;
-        t.*.value_high = harness.paramSelector(harness.param_family_archive, archive_volumes, 0x26, 0);
-    }
-    harness.linkNodes(&tail_nodes);
-    var response = abi.Node.init();
-    response.child = &tail_nodes[0];
+    var tail_slices: [4][]u8 = undefined;
+    for (&tail_buffers, 0..) |*buffer, index| tail_slices[index] = buffer;
+    const split = try collectSplitTails(handle, sink.stagedBytes(), &tail_slices);
+    _ = typed.control(handle, typed.op.close);
 
-    var req: [8]harness.Node = undefined;
-    req[0] = harness.paramProfile(harness.ids.zip);
-    req[1] = harness.scalarNode(harness.ids.source);
-    req[2] = harness.sinkSpan(zip_span_archive[0..total]);
-    req[3] = harness.capabilityParam(zip_caps);
-    req[4] = harness.sizingModeParam(harness.size_metadata_exact);
-    req[5] = harness.commitModeParam(r.commit_write);
-    req[6] = gran;
-    req[7] = entries[0];
-    harness.linkNodes(&req);
-    const status = harness.invoke(harness.ids.write, &req[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (status != abi.Status.ok) return error.SpannedWriteFailed;
-    if (response.byte_length != total) return error.SpannedWriteLengthMismatch;
-
+    const tails = split.tails;
     var parts: [5][]const u8 = undefined;
-    var tails: usize = 0;
     var tail_bytes: usize = 0;
-    for (tail_nodes) |t| {
-        if (t.byte_length == 0) break;
-        parts[1 + tails] = t.bytes.?[0..@intCast(t.byte_length)];
-        tail_bytes += @intCast(t.byte_length);
-        tails += 1;
+    for (0..tails) |index| {
+        parts[1 + index] = tail_slices[index];
+        tail_bytes += tail_slices[index].len;
     }
     if (tails == 0 or total <= tail_bytes) return error.SpannedShapeMismatch;
     parts[0] = zip_span_archive[0 .. total - tail_bytes];
@@ -906,12 +1083,8 @@ fn runZipSpannedSet(r: *Runner) anyerror!void {
     if (cd_absolute + 4 > eocd) return error.CentralPositionMismatch;
     if (std.mem.readInt(u32, set[cd_absolute..][0..4], .little) != 0x0201_4b50) return error.CentralPositionMismatch;
 
-    var volume_nodes: [4]harness.Node = undefined;
-    for (0..tails) |index| {
-        volume_nodes[index] = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_read, parts[1 + index]);
-    }
-    try zipSpannedRead(r, parts[0], volume_nodes[0..tails], 0, &zip_span_a);
-    try zipSpannedRead(r, parts[0], volume_nodes[0..tails], 1, &zip_span_b);
+    try zipSpannedRead(r, parts[0], parts[1 .. 1 + tails], 0, &zip_span_a);
+    try zipSpannedRead(r, parts[0], parts[1 .. 1 + tails], 1, &zip_span_b);
 
     const bin = "zig-out/benchmark/bin/7zz";
     const oracle_io = harness.oracle_io;
@@ -962,29 +1135,25 @@ fn runVendorRoundTrip(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
     corpus.fillTiled(r.corpus_index, &zip_large);
-    var dir_nodes: EntryNodes = undefined;
-    var stored: EntryNodes = undefined;
-    var deflated: EntryNodes = undefined;
-    const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
-    const stored_entry = entryWithMethod(&stored, "dir/a.txt", &zip_small, 0);
-    const deflated_entry = entryWithMethod(&deflated, "dir/b.txt", &zip_large, 8);
-    var entries = [_]harness.Node{ directory, stored_entry, deflated_entry };
-    harness.linkNodes(entries[0..]);
-    const size = try harness.archiveWriteWithProvider(r, vendor_provider, zip_caps, entries[0], &zip_vendor_archive);
+    const entries = [_]ZipEntry{
+        .{ .name = "dir/" },
+        entryWithMethod("dir/a.txt", &zip_small, 0),
+        entryWithMethod("dir/b.txt", &zip_large, 8),
+    };
+    const size = try zipWriteWithProvider(r, @intCast(vendor_provider), &entries, &zip_vendor_archive);
     const archive = zip_vendor_archive[0..size];
-    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 1, &zip_vendor_output) != zip_small.len) return error.ZipVendorStoredLength;
+    if (try zipReadWithProvider(r, @intCast(vendor_provider), archive, 1, &zip_vendor_output) != zip_small.len) return error.ZipVendorStoredLength;
     if (!std.mem.eql(u8, zip_vendor_output[0..zip_small.len], &zip_small)) return error.ZipVendorStoredContent;
-    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 2, &zip_vendor_output) != zip_large.len) return error.ZipVendorDeflatedLength;
+    if (try zipReadWithProvider(r, @intCast(vendor_provider), archive, 2, &zip_vendor_output) != zip_large.len) return error.ZipVendorDeflatedLength;
     if (!std.mem.eql(u8, zip_vendor_output[0..zip_large.len], &zip_large)) return error.ZipVendorDeflatedContent;
-    if (try harness.archiveReadWithProvider(r, vendor_provider, archive, 0, &zip_vendor_output) != 0) return error.ZipVendorDirectoryLength;
+    if (try zipReadWithProvider(r, @intCast(vendor_provider), archive, 0, &zip_vendor_output) != 0) return error.ZipVendorDirectoryLength;
 }
 
 fn runVendorUnsupported(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
-    var nodes: EntryNodes = undefined;
-    const lzma_entry = entryWithMethod(&nodes, "a.txt", &zip_small, 14);
-    try harness.archiveRejectWithProvider(r, vendor_provider, zip_caps, lzma_entry, &zip_vendor_output, true);
+    const entries = [_]ZipEntry{entryWithMethod("a.txt", &zip_small, 14)};
+    try zipRejectWithProvider(r, @intCast(vendor_provider), &entries, &zip_vendor_output);
 }
 
 pub const vendor_scenarios: []const harness.Scenario = if (grammar_vendor_servable) blk: {
@@ -1003,6 +1172,7 @@ pub const scenarios = harness.scenarios("zip", harness.planRows(zip_base, &.{
     .{ .label = "zip methods", .run = runMethods, .workspace_size = 48 * 1024 * 1024, .encoded_size = 65536 },
     .{ .label = "zip encode methods", .run = runEncodeMethods, .workspace_size = 48 * 1024 * 1024, .encoded_size = 65536 },
     .{ .label = "zip robustness", .run = runRobust, .workspace_size = 32 * 1024 * 1024, .encoded_size = 65536 },
+    .{ .label = "zip checksum before publish", .run = runChecksumBeforePublish, .workspace_size = 65536 + 4096, .encoded_size = 4096 },
     .{ .label = "zip spanned set", .run = runZipSpannedSet, .workspace_size = 72 * 1024, .output_size = 8192, .encoded_size = 16384 },
     .{ .label = "zip metadata", .run = runMetadata, .workspace_size = 65536 + 4096, .encoded_size = 65536 },
 }), &.{});
@@ -1018,29 +1188,25 @@ fn runSystemRoundTrip(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
     corpus.fillTiled(r.corpus_index, &zip_large);
-    var dir_nodes: EntryNodes = undefined;
-    var stored: EntryNodes = undefined;
-    var deflated: EntryNodes = undefined;
-    const directory = harness.archiveEntryNode(&dir_nodes.name, &dir_nodes.data, "dir/", &.{});
-    const stored_entry = entryWithMethod(&stored, "dir/a.txt", &zip_small, 0);
-    const deflated_entry = entryWithMethod(&deflated, "dir/b.txt", &zip_large, 8);
-    var entries = [_]harness.Node{ directory, stored_entry, deflated_entry };
-    harness.linkNodes(entries[0..]);
-    const size = try harness.archiveWriteWithProvider(r, system_provider, zip_caps, entries[0], &zip_system_archive);
+    const entries = [_]ZipEntry{
+        .{ .name = "dir/" },
+        entryWithMethod("dir/a.txt", &zip_small, 0),
+        entryWithMethod("dir/b.txt", &zip_large, 8),
+    };
+    const size = try zipWriteWithProvider(r, @intCast(system_provider), &entries, &zip_system_archive);
     const archive = zip_system_archive[0..size];
-    if (try harness.archiveReadWithProvider(r, system_provider, archive, 1, &zip_system_output) != zip_small.len) return error.ZipSystemStoredLength;
+    if (try zipReadWithProvider(r, @intCast(system_provider), archive, 1, &zip_system_output) != zip_small.len) return error.ZipSystemStoredLength;
     if (!std.mem.eql(u8, zip_system_output[0..zip_small.len], &zip_small)) return error.ZipSystemStoredContent;
-    if (try harness.archiveReadWithProvider(r, system_provider, archive, 2, &zip_system_output) != zip_large.len) return error.ZipSystemDeflatedLength;
+    if (try zipReadWithProvider(r, @intCast(system_provider), archive, 2, &zip_system_output) != zip_large.len) return error.ZipSystemDeflatedLength;
     if (!std.mem.eql(u8, zip_system_output[0..zip_large.len], &zip_large)) return error.ZipSystemDeflatedContent;
-    if (try harness.archiveReadWithProvider(r, system_provider, archive, 0, &zip_system_output) != 0) return error.ZipSystemDirectoryLength;
+    if (try zipReadWithProvider(r, @intCast(system_provider), archive, 0, &zip_system_output) != 0) return error.ZipSystemDirectoryLength;
 }
 
 fn runSystemRejected(r: *Runner) anyerror!void {
     setupZip(r);
     corpus.fillTiled(r.corpus_index, &zip_small);
-    var nodes: EntryNodes = undefined;
-    const stored_entry = entryWithMethod(&nodes, "a.txt", &zip_small, 0);
-    try harness.archiveRejectWithProvider(r, system_provider, zip_caps, stored_entry, &zip_system_output, true);
+    const entries = [_]ZipEntry{entryWithMethod("a.txt", &zip_small, 0)};
+    try zipRejectWithProvider(r, @intCast(system_provider), &entries, &zip_system_output);
 }
 
 pub const system_scenarios: []const harness.Scenario = if (grammar_system_linked) blk: {

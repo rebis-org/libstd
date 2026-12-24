@@ -3,7 +3,6 @@ const std = @import("std");
 const manifest = @import("../plan/manifest.zig");
 const plan_options = @import("../plan/options.zig");
 const providers = @import("../providers.zig");
-const units = @import("./steps.zig");
 const context = @import("context.zig");
 const graph_demand = @import("demand.zig");
 const generated_module = @import("generated.zig");
@@ -12,6 +11,8 @@ const graph_modules = @import("modules.zig");
 const graph_options = @import("options.zig");
 const probe = @import("probe.zig");
 const product = @import("product.zig");
+const sdk = @import("sdk.zig");
+const units = @import("steps.zig");
 
 const Implementation = plan_options.Implementation;
 const capabilities = plan_options.capabilities;
@@ -34,6 +35,11 @@ fn rejectExternalPortable(comptime subject: []const u8, provider: Implementation
 
 fn systemTriple(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
     return target.result.zigTriple(b.allocator) catch "the unknown target";
+}
+
+fn lazyPath(b: *std.Build, path: []const u8) std.Build.LazyPath {
+    if (std.Io.Dir.path.isAbsolute(path)) return b.graph.cwdRelativePath(path);
+    return b.path(path);
 }
 
 fn resolvePrimitive(b: *std.Build, target: std.Build.ResolvedTarget, comptime capability: []const u8, selected: Implementation, explicit: bool, required: *std.EnumSet(system.Integration)) Implementation {
@@ -304,11 +310,7 @@ fn systemDistRow(b: *std.Build, comptime form: manifest.Distribution) DistPlan {
 
 pub fn build(b: *std.Build, invocation: Invocation) void {
     const version = invocation.version;
-    const dist_sha = b.graph.environ_map.get("STDK_GIT_SHA") orelse blk: {
-        const result = std.process.run(b.allocator, b.graph.io, .{ .argv = &.{ "git", "rev-parse", "--short=8", "HEAD" } }) catch break :blk "nogit";
-        if (result.term == .exited and result.term.exited == 0) break :blk std.mem.trim(u8, result.stdout, "\n");
-        break :blk "nogit";
-    };
+    const dist_sha = b.graph.environ_map.get("STDK_GIT_SHA") orelse "nogit";
     const target = blk: {
         var resolved = b.standardTargetOptions(.{});
         if (resolved.query.isNative() and resolved.result.cpu.arch == .x86_64 and resolved.result.os.tag == .macos) {
@@ -319,6 +321,22 @@ pub fn build(b: *std.Build, invocation: Invocation) void {
         break :blk resolved;
     };
     const optimize = b.standardOptimizeOption(.{});
+    const declared_sdk = b.option([]const u8, "sdk", "Darwin SDK root; supplies the C++ headers, libc++ stubs, and system headers without an SDK probe");
+    if (declared_sdk) |declared| {
+        const declared_path = lazyPath(b, declared);
+        b.dependOnDirectoryMetadata(declared_path);
+        sdk.configure(declared);
+        if (sdk.root(b, b.graph.host)) |resolved| {
+            const resolved_path = lazyPath(b, resolved);
+            b.dependOnDirectoryMetadata(resolved_path);
+            b.dependOnFileContents(resolved_path.path(b, "usr/include/c++/v1/__config"));
+            for ([_][]const u8{ "usr/lib/libc++.1.tbd", "usr/lib/libc++abi.tbd" }) |file| {
+                const stub = resolved_path.path(b, file);
+                b.dependOnFileMetadata(stub);
+                b.dependOnFileContents(stub);
+            }
+        }
+    }
     const portable = b.option(bool, "portable", "Compatible implementation for primitive seam") orelse false;
     const kernel_isa = b.option(plan_options.KernelIsa, "kernel_isa", "Hardware ISA the crc kernels may assume; 'extended' hard-requires sha/avx2/aes on x86_64 and crc/crypto on aarch64 at runtime") orelse .detected;
     const primitives_impl = b.option(Implementation, "primitives_impl", "Default implementation for primitive seam") orelse .onprem;
@@ -482,6 +500,9 @@ pub fn build(b: *std.Build, invocation: Invocation) void {
     });
     product.attachPackageImports(b, package_module, target, optimize, &ctx);
     providers.attach(b, package_module, target, optimize, &ctx);
+    const facade_step = b.step("facade", "Compile the public Zig facade");
+    const facade_object = b.addObject(.{ .name = "stdk_facade", .root_module = package_module });
+    facade_step.dependOn(&facade_object.step);
     units.expand(b, &ctx);
     const providers_step = b.step("providers", "Compile-check the vendor closures and audit their symbol identities");
     providers.expand(b, &ctx, providers_step);
@@ -510,11 +531,17 @@ pub fn build(b: *std.Build, invocation: Invocation) void {
     }
 
     const fuzz_module = graph_modules.createFor(b, graph_modules.fuzz, ctx.target, ctx.optimize, &ctx);
+    const fuzz_components = b.createModule(.{ .root_source_file = b.path("src/representation/registry.zig"), .target = ctx.target, .optimize = ctx.optimize });
+    fuzz_components.addImport("substrate", graph_modules.createShared(b, graph_modules.substrate, ctx.target, ctx.optimize, &ctx));
+    fuzz_module.addImport("components", fuzz_components);
     const fuzz_tests = b.addTest(.{ .root_module = fuzz_module });
     const fuzz_step = b.step("fuzz", "Build the decode-surface fuzz harness and run its non-campaign pass");
     fuzz_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
 
     const campaign_module = graph_modules.createFor(b, graph_modules.fuzz_campaign, ctx.target, ctx.optimize, &ctx);
+    const campaign_components = b.createModule(.{ .root_source_file = b.path("src/representation/registry.zig"), .target = ctx.target, .optimize = ctx.optimize });
+    campaign_components.addImport("substrate", graph_modules.createShared(b, graph_modules.substrate, ctx.target, ctx.optimize, &ctx));
+    campaign_module.addImport("components", campaign_components);
     const campaign_exe = b.addExecutable(.{ .name = "campaign", .root_module = campaign_module });
     const run_campaign = b.addRunArtifact(campaign_exe);
     run_campaign.addPassthruArgs();

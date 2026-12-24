@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const interface = @import("interface");
+const interface = @import("substrate");
 
 const block = interface.block;
 const lease = interface.lease;
@@ -23,6 +23,16 @@ fn scenarioSubspanOverflow() void {
     var storage: [16]u8 = undefined;
     const view = span.mutSpan(&storage, storage.len) catch unreachable;
     _ = view.sub(std.math.maxInt(usize), 1);
+}
+
+fn scenarioSpanEndOverflow() void {
+    _ = span.hasOverlap(std.math.maxInt(usize), 1, 0, 1);
+}
+
+fn scenarioCleanNonOverlap() void {
+    if (span.hasOverlap(0, 4, 8, 4)) std.process.exit(8);
+    if (span.hasOverlap(8, 4, 0, 4)) std.process.exit(9);
+    std.process.exit(0);
 }
 
 fn scenarioOverlap() void {
@@ -154,6 +164,7 @@ const scenarios = [_]struct {
     .{ .name = "write-past-end", .expect = .trap, .run = scenarioWritePastEnd },
     .{ .name = "read-past-end", .expect = .trap, .run = scenarioReadPastEnd },
     .{ .name = "subspan-overflow", .expect = .trap, .run = scenarioSubspanOverflow },
+    .{ .name = "span-end-overflow", .expect = .trap, .run = scenarioSpanEndOverflow },
     .{ .name = "overlap", .expect = .trap, .run = scenarioOverlap },
     .{ .name = "revoked-lease", .expect = .trap, .run = scenarioRevokedLease },
     .{ .name = "unknown-lease", .expect = .trap, .run = scenarioUnknownLease },
@@ -162,6 +173,7 @@ const scenarios = [_]struct {
     .{ .name = "copy-alias", .expect = .trap, .run = scenarioCopyAlias },
     .{ .name = "clean-access", .expect = .{ .exit = 0 }, .run = scenarioCleanAccess },
     .{ .name = "clean-disjoint", .expect = .{ .exit = 0 }, .run = scenarioCleanDisjoint },
+    .{ .name = "clean-non-overlap", .expect = .{ .exit = 0 }, .run = scenarioCleanNonOverlap },
     .{ .name = "clean-lease", .expect = .{ .exit = 0 }, .run = scenarioCleanLease },
     .{ .name = "clean-block", .expect = .{ .exit = 0 }, .run = scenarioCleanBlock },
     .{ .name = "clean-sessions", .expect = .{ .exit = 0 }, .run = scenarioCleanSessions },
@@ -194,13 +206,13 @@ fn trim(output: []const u8) []const u8 {
 
 fn substrateImportsFormatLayers(gpa: std.mem.Allocator, io: std.Io) !bool {
     const roots = [_][]const u8{ "../leaf", "../grammar", "../adapter", "../catalog" };
-    var dir = try std.Io.Dir.cwd().openDir(io, "src/interface", .{ .iterate = true });
+    var dir = try std.Io.Dir.cwd().openDir(io, "src/substrate", .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        const bytes = try entry.dir.readFileAlloc(io, entry.path, gpa, .limited(1 << 22));
+        const bytes = try entry.dir.readFileAlloc(io, entry.basename, gpa, .limited(1 << 22));
         defer gpa.free(bytes);
         for (roots) |root| {
             var one: [32]u8 = undefined;

@@ -1,7 +1,7 @@
-const bypass = @import("compose/bypass.zig");
+const bypass = @import("machine/bypass.zig");
 
 pub const Options = bypass.Options;
-pub const zstdDecodeStream = bypass.zstdDecodeStream;
-pub const zstdEncode = bypass.zstdEncode;
-pub const zstdEncodeBound = bypass.zstdEncodeBound;
-pub const zstdEncodeHistoryLen = bypass.zstdEncodeHistoryLen;
+pub const decodeStream = bypass.decodeStream;
+pub const encode = bypass.encode;
+pub const encodeBound = bypass.encodeBound;
+pub const historyLen = bypass.historyLen;

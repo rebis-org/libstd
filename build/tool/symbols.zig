@@ -6,23 +6,29 @@ pub const Format = enum { macho, elf, coff };
 
 pub const Kind = enum { static, shared };
 
-pub const exports = [_][]const u8{
-    "stdk_call",
-    "stdk_submit",
-    "stdk_group",
-    "stdk_poll",
-    "stdk_cancel",
-    "stdk_session_storage",
-    "stdk_session_create",
-    "stdk_session_bounded",
-    "stdk_session_step",
-    "stdk_session_failure",
-    "stdk_session_catalog",
-    "stdk_session_destroy",
-    "stdk_foreign_version",
-    "stdk_foreign_query",
-    "stdk_foreign_call",
+pub const abi_exports = [_][]const u8{
+    "stdk_version",
+    "stdk_catalog",
+    "stdk_probe",
+    "stdk_open",
+    "stdk_advance",
+    "stdk_control",
+    "stdk_failure",
+    "stdk_entry",
+    "stdk_foreign",
 };
+
+pub const exports = abi_exports;
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    if (abi_exports.len != 9) @compileError("the ABI surface fixes nine exports.");
+    for (abi_exports, 0..) |name, index_value| {
+        for (abi_exports[index_value + 1 ..]) |other| {
+            if (std.mem.eql(u8, name, other)) @compileError("the ABI export list has a duplicate name.");
+        }
+    }
+}
 
 pub fn formatFor(form_id: []const u8) Format {
     if (std.mem.startsWith(u8, form_id, "windows.")) return .coff;

@@ -6,6 +6,7 @@ const graph_context = @import("graph/context.zig");
 const graph_demand = @import("graph/demand.zig");
 const host_tool = @import("graph/host.zig");
 const graph_options = @import("graph/options.zig");
+const sdk = @import("graph/sdk.zig");
 const catalog = @import("plan/library.zig");
 const schema = @import("plan/library.zig");
 const plan = @import("plan/options.zig");
@@ -140,7 +141,18 @@ pub const Provider = struct {
             flags.appendSlice(b.allocator, self.closure.defines) catch @panic("provider flags are out of memory.");
             flags.appendSlice(b.allocator, group.flags) catch @panic("provider flags are out of memory.");
             if (self.sanitize != null) flags.appendSlice(b.allocator, self.closure.sanitize_flags) catch @panic("provider flags are out of memory.");
-            module.addCSourceFiles(.{ .root = self.staged, .files = group.sources, .flags = flags.items });
+            var vendor_sources: std.ArrayList([]const u8) = .empty;
+            for (group.sources) |source| {
+                if (!std.mem.startsWith(u8, std.Io.Dir.path.basename(source), staged_first_party_prefix)) {
+                    vendor_sources.append(b.allocator, source) catch @panic("provider sources are out of memory.");
+                    continue;
+                }
+                var staged_flags: std.ArrayList([]const u8) = .empty;
+                staged_flags.appendSlice(b.allocator, flags.items) catch @panic("provider flags are out of memory.");
+                staged_flags.appendSlice(b.allocator, &staged_first_party_warnings) catch @panic("provider flags are out of memory.");
+                module.addCSourceFile(.{ .file = self.staged.path(b, source), .flags = staged_flags.items });
+            }
+            if (vendor_sources.items.len != 0) module.addCSourceFiles(.{ .root = self.staged, .files = vendor_sources.items, .flags = flags.items });
         }
         if (self.closure.configure) |configure| {
             var flags: std.ArrayList([]const u8) = .empty;
@@ -169,6 +181,13 @@ pub const Provider = struct {
 };
 
 pub const prefix_name = "stdk_vendor_";
+
+const staged_first_party_prefix = "stdk_";
+
+const staged_first_party_warnings = [_][]const u8{
+    "-Werror=uninitialized",
+    "-Werror=sometimes-uninitialized",
+};
 
 fn stagedRoot(b: *std.Build, staged: std.Build.LazyPath, root: []const u8) std.Build.LazyPath {
     return if (root.len == 0) staged else staged.path(b, root);
@@ -284,20 +303,15 @@ fn prebuiltConfigureTarget(b: *std.Build, closure: Closure, target: std.Build.Re
     };
 }
 
-fn llvmToolPath(b: *std.Build, name: []const u8) []const u8 {
-    const prefixes = [_][]const u8{
-        "/opt/homebrew/opt/llvm/bin",
-        "/opt/homebrew/opt/llvm@20/bin",
-        "/usr/local/opt/llvm/bin",
-        "/usr/local/opt/llvm@20/bin",
-        "/usr/bin",
-    };
-    for (prefixes) |prefix| {
-        const path = b.pathJoin(&.{ prefix, name });
-        std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch continue;
-        return path;
-    }
-    return name;
+fn llvmTool(b: *std.Build, comptime name: []const u8) std.Build.LazyPath {
+    return b.findProgramLazy(.{ .names = &.{
+        "/opt/homebrew/opt/llvm/bin/" ++ name,
+        "/opt/homebrew/opt/llvm@20/bin/" ++ name,
+        "/usr/local/opt/llvm/bin/" ++ name,
+        "/usr/local/opt/llvm@20/bin/" ++ name,
+        "/usr/bin/" ++ name,
+        name,
+    } });
 }
 
 var surface_registry: ?std.StringHashMap(std.Build.LazyPath) = null;
@@ -312,8 +326,8 @@ fn opensslSurface(b: *std.Build, closure: Closure, configure_target: []const u8)
     run.addDirectoryArg2(b.path(closure.path), .{ .make_absolute = true });
     run.addArg(closure.revision);
     run.addArg(configure_target);
-    run.addArg(llvmToolPath(b, "llvm-objcopy"));
-    run.addArg(llvmToolPath(b, "llvm-nm"));
+    run.addFileArg(llvmTool(b, "llvm-objcopy"));
+    run.addFileArg(llvmTool(b, "llvm-nm"));
     run.addFileArg2(b.path("build/providers/data/openssl/objects.txt"), .{ .make_absolute = true });
     for (closure.prebuilt.?.headers) |header| run.addArg(header);
     run.setName(b.fmt("openssl prebuilt surface ({s})", .{configure_target}));
@@ -371,19 +385,19 @@ pub fn demandsCxx(demand: Demand) bool {
     return false;
 }
 
-fn addCxxRuntime(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+pub fn addCxxRuntime(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (!target.result.os.tag.isDarwin()) {
         module.link_libcpp = true;
         if (target.result.os.tag == .windows) module.linkSystemLibrary("oleaut32", .{ .use_pkg_config = .no });
         return;
     }
-    const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse {
+    const sdk_path = sdk.root(b, target) orelse {
         module.link_libcpp = true;
         return;
     };
-    module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include", "c++", "v1" }) });
-    module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib", "libc++.1.tbd" }) });
-    module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib", "libc++abi.tbd" }) });
+    module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr", "include", "c++", "v1" }) });
+    module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr", "lib", "libc++.1.tbd" }) });
+    module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr", "lib", "libc++abi.tbd" }) });
 }
 
 pub fn create(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, sanitize: ?std.zig.SanitizeC) Provider {
@@ -474,8 +488,8 @@ fn translateBridge(b: *std.Build, closure: Closure, target: std.Build.ResolvedTa
     for (include_paths) |path| translator.addIncludePath(path);
     if (generated_include) |path| translator.addIncludePath(path);
     if (target.result.os.tag.isDarwin()) {
-        if (std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result)) |sdk| {
-            const include = b.pathJoin(&.{ sdk, "usr", "include" });
+        if (sdk.root(b, target)) |sdk_path| {
+            const include = b.pathJoin(&.{ sdk_path, "usr", "include" });
             translator.addSystemIncludePath(b.graph.cwdRelativePath(include));
         }
     }
@@ -924,6 +938,10 @@ fn stage(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget, opti
         run.addArg("--generated");
         run.addPrefixedFileArg(b.fmt("{s}=", .{generated.destination}), b.path(generated.source));
     }
+    for (closure.exclude) |skip| {
+        run.addArg("--exclude");
+        run.addArg(skip);
+    }
     staged_registry.?.put(registry_key, output) catch @panic("the stage registry is out of memory.");
     return output;
 }
@@ -1111,8 +1129,8 @@ fn addSystemPrimitiveProbe(b: *std.Build, step: *std.Build.Step, host: std.Build
     });
     module.addImport("probe_c_openssl", translated.createModule());
     inline for ([_]struct { name: []const u8, root: []const u8 }{
-        .{ .name = "digest", .root = "src/common/primitive/hash/openssl.zig" },
-        .{ .name = "aes", .root = "src/common/primitive/cipher/aes/openssl.zig" },
+        .{ .name = "digest", .root = "src/substrate/primitive/hash/openssl.zig" },
+        .{ .name = "aes", .root = "src/substrate/primitive/cipher/aes/openssl.zig" },
     }) |entry| {
         module.addImport(entry.name, b.createModule(.{
             .root_source_file = b.path(entry.root),
@@ -1173,6 +1191,10 @@ fn addSystemIdentityFixture(b: *std.Build, step: *std.Build.Step, host: std.Buil
 }
 
 pub fn expand(b: *std.Build, ctx: *const graph_context.Settings, step: *std.Build.Step) void {
+    b.dependOnDirectoryContents(b.path("build/providers/patches"));
+    for (libraries) |library| {
+        for (catalog.of(library).patches) |patch_path| b.dependOnFileContents(b.path(patch_path));
+    }
     const host = b.graph.host;
     system.addChecks(b, step, ctx.target, ctx.demand.system_inputs);
     addBridgeProbe(b, step, .{ .target = host, .optimize = ctx.optimize, .sanitize = ctx.sanitize_c, .suffix = "host" });

@@ -22,22 +22,22 @@ typedef struct {
 } Stdk7zMemStream;
 
 struct Stdk7zArchive {
-	CSzArEx db;
+	CSzArEx decoded;
 	Stdk7zMemStream stream;
 	UInt32 block_index;
 	Byte *out_buffer;
 	size_t out_buffer_size;
 };
 
-static void *stdk_alloc(ISzAllocPtr p, size_t size)
+static void *stdk_alloc(ISzAllocPtr pointer, size_t size)
 {
-	(void)p;
+	(void)pointer;
 	return malloc(size);
 }
 
-static void stdk_free(ISzAllocPtr p, void *address)
+static void stdk_free(ISzAllocPtr pointer, void *address)
 {
-	(void)p;
+	(void)pointer;
 	free(address);
 }
 
@@ -92,7 +92,9 @@ static SRes stdk_read(ILookInStreamPtr pointer, void *buf, size_t *size)
 static SRes stdk_seek(ILookInStreamPtr pointer, Int64 *position, ESzSeek origin)
 {
 	Stdk7zMemStream *stream = (Stdk7zMemStream *)(void *)pointer;
+	// NOLINTNEXTLINE(cppcoreguidelines-init-variables)
 	UInt64 base;
+	// NOLINTNEXTLINE(cppcoreguidelines-init-variables)
 	UInt64 next;
 
 	switch (origin) {
@@ -175,9 +177,7 @@ static const struct stdk_coder_rule stdk_coder_rules[] = {
 
 static const struct stdk_coder_rule *stdk_coder_rule(UInt32 method)
 {
-	size_t index;
-
-	for (index = 0;
+	for (size_t index = 0;
 	     index < sizeof(stdk_coder_rules) / sizeof(stdk_coder_rules[0]);
 	     ++index) {
 		if (stdk_coder_rules[index].method == method) {
@@ -194,12 +194,11 @@ static int stdk_filter_method(UInt32 method)
 	return rule != NULL && rule->filter != 0;
 }
 
-static void stdk_folder_state(const CSzArEx *db, UInt32 index, int *encrypted,
-			      int *supported, UInt32 *method)
+static void stdk_folder_state(const CSzArEx *decoded, UInt32 index,
+			      int *encrypted, int *supported, UInt32 *method)
 {
-	const UInt32 folder = db->FileToFolder[index];
-	CSzFolder parsed;
-	CSzData data;
+	const UInt32 folder = decoded->FileToFolder[index];
+	CSzFolder parsed = { 0 };
 	int primary_found = 0;
 
 	*encrypted = 0;
@@ -208,9 +207,13 @@ static void stdk_folder_state(const CSzArEx *db, UInt32 index, int *encrypted,
 	if (folder == (UInt32)-1) {
 		return;
 	}
-	data.Data = db->db.CodersData + db->db.FoCodersOffsets[folder];
-	data.Size = db->db.FoCodersOffsets[(size_t)folder + 1] -
-		    db->db.FoCodersOffsets[folder];
+	CSzData data = {
+		.Data = decoded->db.CodersData +
+			decoded->db.FoCodersOffsets[folder],
+		.Size = decoded->db.FoCodersOffsets[(size_t)folder + 1] -
+			decoded->db.FoCodersOffsets[folder],
+	};
+
 	if (SzGetNextFolderItem(&parsed, &data) != SZ_OK) {
 		*supported = 0;
 		return;
@@ -247,16 +250,15 @@ static int stdk_utf16_next(struct stdk_utf16_cursor *cursor, UInt32 *code)
 	}
 	*code = cursor->source[cursor->at++];
 	if (*code >= 0xd800 && *code <= 0xdbff) {
-		UInt32 low;
-
 		if (cursor->at >= cursor->count) {
 			return 0;
 		}
-		low = cursor->source[cursor->at++];
+		UInt32 low = cursor->source[cursor->at++];
+
 		if (low < 0xdc00 || low > 0xdfff) {
 			return 0;
 		}
-		*code = 0x10000 + ((*code - 0xd800) << 10) + (low - 0xdc00);
+		*code = 0x10000U + ((*code - 0xd800U) << 10U) + (low - 0xdc00U);
 	} else if (*code >= 0xdc00 && *code <= 0xdfff) {
 		return 0;
 	}
@@ -273,24 +275,24 @@ static size_t stdk_utf8_emit(UInt32 code, char *dest)
 	}
 	if (code < 0x800) {
 		if (dest != NULL) {
-			dest[0] = (char)(0xc0 | (code >> 6));
-			dest[1] = (char)(0x80 | (code & 0x3f));
+			dest[0] = (char)(0xc0U | (code >> 6U));
+			dest[1] = (char)(0x80U | (code & 0x3fU));
 		}
 		return 2;
 	}
 	if (code < 0x10000) {
 		if (dest != NULL) {
-			dest[0] = (char)(0xe0 | (code >> 12));
-			dest[1] = (char)(0x80 | ((code >> 6) & 0x3f));
-			dest[2] = (char)(0x80 | (code & 0x3f));
+			dest[0] = (char)(0xe0U | (code >> 12U));
+			dest[1] = (char)(0x80U | ((code >> 6U) & 0x3fU));
+			dest[2] = (char)(0x80U | (code & 0x3fU));
 		}
 		return 3;
 	}
 	if (dest != NULL) {
-		dest[0] = (char)(0xf0 | (code >> 18));
-		dest[1] = (char)(0x80 | ((code >> 12) & 0x3f));
-		dest[2] = (char)(0x80 | ((code >> 6) & 0x3f));
-		dest[3] = (char)(0x80 | (code & 0x3f));
+		dest[0] = (char)(0xf0U | (code >> 18U));
+		dest[1] = (char)(0x80U | ((code >> 12U) & 0x3fU));
+		dest[2] = (char)(0x80U | ((code >> 6U) & 0x3fU));
+		dest[3] = (char)(0x80U | (code & 0x3fU));
 	}
 	return 4;
 }
@@ -300,7 +302,7 @@ static size_t stdk_utf16_to_utf8(const UInt16 *source, size_t count, char *dest,
 {
 	struct stdk_utf16_cursor cursor = { source, count, 0 };
 	size_t needed = 0;
-	UInt32 code;
+	UInt32 code = 0;
 
 	while (stdk_utf16_next(&cursor, &code)) {
 		needed += stdk_utf8_emit(code, NULL);
@@ -318,10 +320,12 @@ static size_t stdk_utf16_to_utf8(const UInt16 *source, size_t count, char *dest,
 
 Stdk7zArchive *Stdk7zOpen(const void *data, size_t size, int *error_code)
 {
-	Stdk7zArchive *archive;
-	SRes result;
 	*error_code = STDK7Z_FAIL;
-	archive = (Stdk7zArchive *)calloc(1, sizeof(*archive));
+	if (data == NULL && size != 0) {
+		return NULL;
+	}
+	Stdk7zArchive *archive = (Stdk7zArchive *)calloc(1, sizeof(*archive));
+
 	if (archive == NULL) {
 		*error_code = STDK7Z_MEMORY;
 		return NULL;
@@ -333,9 +337,10 @@ Stdk7zArchive *Stdk7zOpen(const void *data, size_t size, int *error_code)
 	archive->stream.vt.Skip = stdk_skip;
 	archive->stream.vt.Read = stdk_read;
 	archive->stream.vt.Seek = stdk_seek;
-	SzArEx_Init(&archive->db);
-	result = SzArEx_Open(&archive->db, &archive->stream.vt, &stdk_allocator,
-			     &stdk_allocator);
+	SzArEx_Init(&archive->decoded);
+	SRes result = SzArEx_Open(&archive->decoded, &archive->stream.vt,
+				  &stdk_allocator, &stdk_allocator);
+
 	if (result != SZ_OK) {
 		free(archive);
 		*error_code = stdk_map_result(result);
@@ -350,49 +355,50 @@ void Stdk7zClose(Stdk7zArchive *archive)
 	if (archive == NULL) {
 		return;
 	}
-	SzArEx_Free(&archive->db, &stdk_allocator);
+	SzArEx_Free(&archive->decoded, &stdk_allocator);
 	stdk_free(&stdk_allocator, archive->out_buffer);
 	free(archive);
 }
 
 unsigned int Stdk7zNumFiles(const Stdk7zArchive *archive)
 {
-	return archive == NULL ? 0 : (unsigned int)archive->db.NumFiles;
+	return archive == NULL ? 0 : (unsigned int)archive->decoded.NumFiles;
 }
 
 int Stdk7zEntry(const Stdk7zArchive *archive, unsigned int index,
 		Stdk7zFileInfo *info, char *name, size_t capacity,
 		size_t *name_length)
 {
-	const CSzArEx *db;
-	size_t count;
-	size_t needed;
-	UInt16 *utf16;
-
 	if (name_length != NULL) {
 		*name_length = 0;
 	}
 	if (archive == NULL || info == NULL) {
 		return STDK7Z_FAIL;
 	}
-	db = &archive->db;
-	if (index >= db->NumFiles) {
+	const CSzArEx *decoded = &archive->decoded;
+
+	if (index >= decoded->NumFiles) {
 		return STDK7Z_DATA;
 	}
 	memset(info, 0, sizeof(*info));
-	info->is_directory = SzArEx_IsDir(db, index) ? 1 : 0;
-	info->size = SzArEx_GetFileSize(db, index);
-	if (SzBitWithVals_Check(&db->CRCs, index)) {
+	// NOLINTNEXTLINE(bugprone-signed-bitwise)
+	info->is_directory = SzArEx_IsDir(decoded, index) ? 1 : 0;
+	info->size = SzArEx_GetFileSize(decoded, index);
+	// NOLINTNEXTLINE(bugprone-signed-bitwise)
+	if (SzBitWithVals_Check(&decoded->CRCs, index)) {
 		info->crc_defined = 1;
-		info->crc = db->CRCs.Vals[index];
+		info->crc = decoded->CRCs.Vals[index];
 	}
-	if (SzBitWithVals_Check(&db->Attribs, index)) {
+	// NOLINTNEXTLINE(bugprone-signed-bitwise)
+	if (SzBitWithVals_Check(&decoded->Attribs, index)) {
 		info->attributes_defined = 1;
-		info->attributes = db->Attribs.Vals[index];
+		info->attributes = decoded->Attribs.Vals[index];
 	}
-	if (SzBitWithVals_Check(&db->MTime, index)) {
-		const CNtfsFileTime stamp = db->MTime.Vals[index];
-		const UInt64 ticks = ((UInt64)stamp.High << 32) | stamp.Low;
+	// NOLINTNEXTLINE(bugprone-signed-bitwise)
+	if (SzBitWithVals_Check(&decoded->MTime, index)) {
+		const CNtfsFileTime stamp = decoded->MTime.Vals[index];
+		const UInt64 ticks = ((UInt64)stamp.High << 32U) |
+				     (UInt64)stamp.Low;
 		const UInt64 seconds = ticks / STDK_7Z_TICKS_PER_SECOND;
 
 		if (seconds >= STDK_7Z_UNIX_EPOCH_SECONDS) {
@@ -400,24 +406,27 @@ int Stdk7zEntry(const Stdk7zArchive *archive, unsigned int index,
 			info->mtime = seconds - STDK_7Z_UNIX_EPOCH_SECONDS;
 		}
 	}
-	stdk_folder_state(db, index, &info->encrypted, &info->supported,
+	stdk_folder_state(decoded, index, &info->encrypted, &info->supported,
 			  &info->method);
 	if (name == NULL && name_length == NULL) {
 		return STDK7Z_OK;
 	}
-	count = SzArEx_GetFileNameUtf16(db, index, NULL);
+	size_t count = SzArEx_GetFileNameUtf16(decoded, index, NULL);
+
 	if (count == 0) {
 		return STDK7Z_OK;
 	}
-	if (count > SIZE_MAX / sizeof(*utf16)) {
+	if (count > SIZE_MAX / sizeof(UInt16)) {
 		return STDK7Z_MEMORY;
 	}
-	utf16 = stdk_alloc(&stdk_allocator, count * sizeof(*utf16));
+	UInt16 *utf16 = stdk_alloc(&stdk_allocator, count * sizeof(UInt16));
+
 	if (utf16 == NULL) {
 		return STDK7Z_MEMORY;
 	}
-	SzArEx_GetFileNameUtf16(db, index, utf16);
-	needed = stdk_utf16_to_utf8(utf16, count - 1, name, capacity);
+	SzArEx_GetFileNameUtf16(decoded, index, utf16);
+	size_t needed = stdk_utf16_to_utf8(utf16, count - 1, name, capacity);
+
 	stdk_free(&stdk_allocator, utf16);
 	if (name_length != NULL) {
 		*name_length = needed;
@@ -428,20 +437,21 @@ int Stdk7zEntry(const Stdk7zArchive *archive, unsigned int index,
 int Stdk7zExtract(Stdk7zArchive *archive, unsigned int index, void *dest,
 		  size_t capacity, size_t *processed)
 {
-	SRes result;
-	size_t offset = 0;
-	size_t produced = 0;
 	if (archive == NULL || dest == NULL || processed == NULL) {
 		return STDK7Z_FAIL;
 	}
 	*processed = 0;
-	if (index >= archive->db.NumFiles) {
+	if (index >= archive->decoded.NumFiles) {
 		return STDK7Z_DATA;
 	}
-	result = SzArEx_Extract(&archive->db, &archive->stream.vt, index,
-				&archive->block_index, &archive->out_buffer,
-				&archive->out_buffer_size, &offset, &produced,
-				&stdk_allocator, &stdk_allocator);
+	size_t offset = 0;
+	size_t produced = 0;
+	SRes result =
+		SzArEx_Extract(&archive->decoded, &archive->stream.vt, index,
+			       &archive->block_index, &archive->out_buffer,
+			       &archive->out_buffer_size, &offset, &produced,
+			       &stdk_allocator, &stdk_allocator);
+
 	if (result != SZ_OK) {
 		return stdk_map_result(result);
 	}

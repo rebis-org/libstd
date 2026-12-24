@@ -1,4 +1,4 @@
-const threaded = @import("compose/threaded.zig");
+const threaded = @import("machine/threaded.zig");
 
 comptime {
     if (threaded.supported) @compileError("the threaded executor must stay gated off on this target.");

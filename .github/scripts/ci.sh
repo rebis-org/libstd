@@ -91,18 +91,24 @@ case "${1:-}" in
     echo "matrix=$matrix" >> "${GITHUB_OUTPUT:?}"
     ;;
   job)
+    if [ -z "${STDK_GIT_SHA:-}" ]; then
+      STDK_GIT_SHA="$(git rev-parse --short=8 HEAD 2>/dev/null || echo nogit)"
+      export STDK_GIT_SHA
+    fi
+    sdk_arg=""
+    if [ "$(uname -s)" = "Darwin" ]; then sdk_arg="-Dsdk=$(xcrun --show-sdk-path)"; fi
     case "${KIND:-}" in
       layers)
-        zig build render -Doptimize=debug
-        zig build render -Doptimize=safe
+        zig build render -Doptimize=debug ${sdk_arg:+"$sdk_arg"}
+        zig build render -Doptimize=safe ${sdk_arg:+"$sdk_arg"}
         ;;
       modes)
-        zig build -Doptimize=fast
-        zig build -Doptimize=small
-        zig build
+        zig build -Doptimize=fast ${sdk_arg:+"$sdk_arg"}
+        zig build -Doptimize=small ${sdk_arg:+"$sdk_arg"}
+        zig build ${sdk_arg:+"$sdk_arg"}
         ;;
       targets)
-        zig build targets -Doptimize=fast
+        zig build targets -Doptimize=fast ${sdk_arg:+"$sdk_arg"}
         ;;
       oracle)
         case "${IMPL:-}" in
@@ -110,6 +116,7 @@ case "${1:-}" in
           *) echo "unknown primitive implementation: '${IMPL:-}'" >&2; exit 1 ;;
         esac
         args=("-Doptimize=safe" "-Dprimitives_impl=$IMPL" "-Dportable=${PORTABLE:-false}")
+        [ -z "$sdk_arg" ] || args+=("$sdk_arg")
         [ -z "${LEAF:-}" ] || args+=("-Dleaf_impl=$LEAF")
         [ -z "${GRAMMAR:-}" ] || args+=("-Dgrammar_impl=$GRAMMAR")
         suites="${SUITES:-}"
@@ -130,6 +137,7 @@ case "${1:-}" in
           *) echo "unknown ubsan shard: '${UBSAN_SHARD:-}'" >&2; exit 1 ;;
         esac
         layers=("-Dprimitives_impl=${IMPL:-onprem}")
+        [ -z "$sdk_arg" ] || layers+=("$sdk_arg")
         [ -z "${LEAF:-}" ] || layers+=("-Dleaf_impl=$LEAF")
         [ -z "${GRAMMAR:-}" ] || layers+=("-Dgrammar_impl=$GRAMMAR")
         suites="${SUITES:-}"
@@ -144,16 +152,16 @@ case "${1:-}" in
       provider)
         zig fmt --check --ast-check build.zig build src main.zig
         if [ -z "${LEAF:-}" ]; then
-          zig build fuzz
+          zig build fuzz ${sdk_arg:+"$sdk_arg"}
         fi
         impl="${IMPL:-onprem}"
         layers=()
         [ -z "${LEAF:-}" ] || layers+=("-Dleaf_impl=$LEAF")
         [ -z "${GRAMMAR:-}" ] || layers+=("-Dgrammar_impl=$GRAMMAR")
         if [ "${#layers[@]}" -eq 0 ]; then
-          zig build render -Doptimize=safe "-Dprimitives_impl=$impl"
+          zig build render -Doptimize=safe "-Dprimitives_impl=$impl" ${sdk_arg:+"$sdk_arg"}
         else
-          zig build render -Doptimize=safe "-Dprimitives_impl=$impl" "${layers[@]}"
+          zig build render -Doptimize=safe "-Dprimitives_impl=$impl" "${layers[@]}" ${sdk_arg:+"$sdk_arg"}
         fi
         ;;
       dist)
@@ -161,11 +169,11 @@ case "${1:-}" in
           onprem|offprem|vendor|system|mergeable) ;;
           *) echo "unknown distribution provider: '${DIST_PROVIDER:-}'" >&2; exit 1 ;;
         esac
-        zig build dist -Doptimize=safe -Ddist_provider="$DIST_PROVIDER"
+        zig build dist -Doptimize=safe -Ddist_provider="$DIST_PROVIDER" ${sdk_arg:+"$sdk_arg"}
         ;;
       system)
-        zig build providers -Doptimize=safe
-        zig build dist -Doptimize=safe -Ddist_provider=system
+        zig build providers -Doptimize=safe ${sdk_arg:+"$sdk_arg"}
+        zig build dist -Doptimize=safe -Ddist_provider=system ${sdk_arg:+"$sdk_arg"}
         ;;
       *)
         echo "unknown job kind: '${KIND:-}'" >&2

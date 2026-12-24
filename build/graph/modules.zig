@@ -23,35 +23,30 @@ pub const Module = struct {
     schema: bool = false,
 };
 
-pub const seam = Module{ .name = "seam", .root = "src/common/primitive/seam.zig" };
-pub const checksum = Module{ .name = "checksum", .root = "src/common/primitive/checksum.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .crc_kernel = true, .provider_imports = true };
-pub const crypto = Module{ .name = "crypto", .root = "src/common/primitive/crypto.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .provider_imports = true };
+pub const seam = Module{ .name = "seam", .root = "src/substrate/primitive/seam.zig" };
+pub const checksum = Module{ .name = "checksum", .root = "src/substrate/primitive/checksum.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .crc_kernel = true, .provider_imports = true };
+pub const crypto = Module{ .name = "crypto", .root = "src/substrate/primitive/crypto.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .provider_imports = true };
 pub const library = Module{ .name = "library", .root = "src/root.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .crc_kernel = true, .providers = true, .schema = true };
 pub const package_entry = Module{ .name = "libstd", .root = "main.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .crc_kernel = true, .providers = true };
 pub const manifest = Module{ .name = "manifest", .root = "build/plan/manifest.zig" };
 pub const notice = Module{ .name = "notice", .root = "build/graph/notice.zig" };
-pub const warnings = Module{ .name = "warnings", .root = "build/graph/warnings.zig" };
 pub const system = Module{ .name = "system", .root = "build/providers/system.zig" };
 pub const oracles = Module{
     .name = "oracles",
     .root = "build/suite/oracles.zig",
-    .imports = &.{
-        .{ .name = "checksum", .module = "checksum" },
-        .{ .name = "crypto", .module = "crypto" },
-    },
     .providers = true,
 };
-pub const interface = Module{ .name = "interface", .root = "src/interface/root.zig" };
-pub const fuzz = Module{ .name = "fuzz", .root = "src/fuzz.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .crc_kernel = true, .providers = true };
-pub const fuzz_campaign = Module{ .name = "fuzz_campaign", .root = "src/campaign.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .crc_kernel = true, .providers = true };
+pub const substrate = Module{ .name = "substrate", .root = "src/substrate/root.zig", .imports = &.{.{ .name = "seam", .module = "seam" }}, .crc_kernel = true, .provider_imports = true };
+pub const fuzz = Module{ .name = "fuzz", .root = "src/fuzz.zig", .imports = &.{ .{ .name = "seam", .module = "seam" }, .{ .name = "substrate", .module = "substrate" } }, .crc_kernel = true, .providers = true };
+pub const fuzz_campaign = Module{ .name = "fuzz_campaign", .root = "src/campaign.zig", .imports = &.{ .{ .name = "seam", .module = "seam" }, .{ .name = "substrate", .module = "substrate" } }, .crc_kernel = true, .providers = true };
 pub const trap = Module{
     .name = "trap",
     .root = "build/suite/trap.zig",
     .imports = &.{
-        .{ .name = "interface", .module = "interface" },
+        .{ .name = "substrate", .module = "substrate" },
     },
 };
-const importable = [_]Module{ seam, checksum, crypto, library, manifest, notice, warnings, system, oracles, interface, fuzz, trap };
+const importable = [_]Module{ seam, checksum, crypto, library, manifest, notice, system, oracles, substrate, fuzz, trap };
 
 fn moduleForName(name: []const u8) Module {
     for (importable) |module| {
@@ -71,7 +66,11 @@ pub fn componentsWithInterface(
     interface_target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
 ) Components {
-    return component_tool.componentsWithInterface(b, components_target, interface_target, optimize, ctx.sanitize_c);
+    const pair = component_tool.componentsWithInterface(b, components_target, kernelAdjustedTarget(substrate, interface_target, ctx.portable, ctx.kernel_isa), optimize, ctx.sanitize_c);
+    pair.interface.addImport("seam", createShared(b, seam, interface_target, optimize, ctx));
+    pair.interface.addImport("options", ctx.options);
+    providers.attachImports(b, pair.interface, interface_target, optimize, ctx);
+    return pair;
 }
 
 pub fn withKernelFeatures(target: std.Build.ResolvedTarget, kernel_isa: options.KernelIsa) std.Build.ResolvedTarget {

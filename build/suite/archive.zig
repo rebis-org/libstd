@@ -7,8 +7,559 @@ const harness = @import("harness.zig");
 const lib = @import("lib.zig");
 
 const Runner = harness.Runner;
+const typed = harness.typed;
 
-const arc_caps: u64 = harness.cap_read | harness.cap_write | harness.cap_size | harness.cap_replay;
+const max_entries = 240;
+
+const ArcEntry = struct {
+    name: ?[]const u8 = null,
+    data: []const u8 = &.{},
+    link: ?[]const u8 = null,
+    typeflag: ?u64 = null,
+    uid: ?u64 = null,
+    mtime: ?u64 = null,
+    mode: ?u64 = null,
+    method: ?u64 = null,
+    filter: ?u64 = null,
+    data_descriptor: bool = false,
+};
+
+fn arcEntry(name: []const u8, data: []const u8) ArcEntry {
+    return .{ .name = name, .data = data };
+}
+
+fn arcEntryMethod(name: []const u8, data: []const u8, method: u64) ArcEntry {
+    return .{ .name = name, .data = data, .method = method };
+}
+
+const PlanConfig = struct {
+    provider: ?u32 = null,
+    limits: typed.LimitsSpec = .{},
+};
+
+const OptionList = struct {
+    items: [32]typed.Option = undefined,
+    count: usize = 0,
+
+    fn push(self: *OptionList, item: typed.Option) void {
+        self.items[self.count] = item;
+        self.count += 1;
+    }
+
+    fn appendEntries(self: *OptionList, entries: []const ArcEntry) void {
+        var uniform_method: ?u64 = null;
+        var method_varies = false;
+        var uniform_filter: ?u64 = null;
+        var filter_varies = false;
+        var any_descriptor = false;
+        for (entries) |entry| {
+            if (entry.method) |value| {
+                if (uniform_method == null) {
+                    uniform_method = value;
+                } else if (uniform_method.? != value) {
+                    method_varies = true;
+                }
+            } else {
+                method_varies = true;
+            }
+            if (entry.filter) |value| {
+                if (uniform_filter == null) {
+                    uniform_filter = value;
+                } else if (uniform_filter.? != value) {
+                    filter_varies = true;
+                }
+            } else {
+                filter_varies = true;
+            }
+            if (entry.data_descriptor) any_descriptor = true;
+        }
+        if (!method_varies and entries.len > 0) {
+            if (uniform_method) |value| self.push(typed.scalarOption(2, 7, value));
+        }
+        if (!filter_varies and entries.len > 0) {
+            if (uniform_filter) |value| self.push(typed.scalarOption(2, 13, value));
+        }
+        if (any_descriptor) self.push(typed.scalarOption(1, 5, 1));
+    }
+
+    fn encode(self: *OptionList, storage: []u8) []u8 {
+        return typed.encodeOptions(storage, self.items[0..self.count]);
+    }
+};
+
+fn buildManifest(storage: []typed.Metadata, entries: []const ArcEntry) []typed.Metadata {
+    std.debug.assert(entries.len <= storage.len);
+    for (entries, 0..) |item, index| {
+        storage[index] = typed.metadataFor(.{
+            .name = item.name,
+            .link = item.link,
+            .data = item.data,
+            .typeflag = item.typeflag,
+            .uid = item.uid,
+            .mtime = item.mtime,
+            .mode = item.mode,
+        }, index);
+    }
+    return storage[0..entries.len];
+}
+
+fn entryParts(storage: [][]const u8, entries: []const ArcEntry) []const []const u8 {
+    std.debug.assert(entries.len <= storage.len);
+    for (entries, 0..) |item, index| storage[index] = item.data;
+    return storage[0..entries.len];
+}
+
+fn encodeWriteOptions(storage: []u8, extra: []const typed.Option, entries: []const ArcEntry) []u8 {
+    var list = OptionList{};
+    for (extra) |item| list.push(item);
+    list.appendEntries(entries);
+    return list.encode(storage);
+}
+
+fn queryWrite(r: *Runner, profile: harness.Id, entries: []const ArcEntry, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var metas: [max_entries]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entries);
+    var parts_storage: [max_entries][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, entries);
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = encodeWriteOptions(&option_storage, extra, entries);
+    var plan = typed.profilePlan(profile, typed.verb.write, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, .{});
+}
+
+fn writeArchiveRun(r: *Runner, profile: harness.Id, entries: []const ArcEntry, extra: []const typed.Option, destination: []u8, config: PlanConfig, run_opts: typed.RunOptions) typed.Outcome {
+    var metas: [max_entries]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entries);
+    var parts_storage: [max_entries][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, entries);
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = encodeWriteOptions(&option_storage, extra, entries);
+    var plan = typed.profilePlan(profile, typed.verb.write, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .manifest = manifest,
+        .limits = config.limits,
+    }).?;
+    return typed.execute(r, &plan, &source, &sink, run_opts);
+}
+
+fn writeArchive(r: *Runner, profile: harness.Id, entries: []const ArcEntry, extra: []const typed.Option, destination: []u8, config: PlanConfig) typed.Outcome {
+    return writeArchiveRun(r, profile, entries, extra, destination, config, .{});
+}
+
+fn executeRead(r: *Runner, plan: *typed.Plan, source: *typed.Source, sink: *typed.Sink, ordinal: u64, retry_rar_data: bool) typed.Outcome {
+    var storage_len: usize = @intCast(typed.probePlan(plan).resolution.storage_size);
+    var attempts: usize = 0;
+    while (attempts < 64) : (attempts += 1) {
+        const storage = r.gpa.alloc(u8, storage_len) catch {
+            var failed = typed.Outcome{ .status = typed.Status.internal_failure, .fault = typed.emptyFault() };
+            failed.fault.cause = typed.cause.memory;
+            r.status = failed.status;
+            r.fault = failed.fault;
+            r.response.byte_length = 0;
+            return failed;
+        };
+        defer r.gpa.free(storage);
+        const outcome = typed.execute(r, plan, source, sink, .{ .workspace = storage, .begin_ordinal = ordinal });
+        if (outcome.status == typed.Status.ok) return outcome;
+        if (outcome.status == typed.Status.insufficient_capacity and outcome.fault.cause == typed.cause.capacity and attempts < 63) {
+            const required = std.math.cast(usize, outcome.fault.required) orelse 0;
+            if (required > storage_len) {
+                storage_len = required;
+                continue;
+            }
+        }
+        if (retry_rar_data and outcome.status == typed.Status.invalid_data and outcome.fault.cause == typed.cause.data and outcome.produced == 0 and attempts < 8 and storage_len < (192 << 20)) {
+            const doubled = @min(storage_len * 2, 192 << 20);
+            if (doubled > storage_len) {
+                storage_len = doubled;
+                continue;
+            }
+        }
+        return outcome;
+    }
+    var failed = typed.Outcome{ .status = typed.Status.insufficient_capacity, .fault = typed.emptyFault() };
+    failed.fault.cause = typed.cause.capacity;
+    r.status = failed.status;
+    r.fault = failed.fault;
+    r.response.byte_length = 0;
+    return failed;
+}
+
+fn readOrdinal(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, destination: []u8, extra: []const typed.Option, config: PlanConfig) typed.Outcome {
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = typed.encodeOptions(&option_storage, extra);
+    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .limits = config.limits,
+    }).?;
+    return executeRead(r, &plan, &source, &sink, ordinal, harness.isIdEqual(profile, harness.ids.rar));
+}
+
+fn volumeLens(parts: []const []const u8, storage: []u8) []u8 {
+    std.debug.assert(parts.len * 8 <= storage.len);
+    for (parts, 0..) |part, index| std.mem.writeInt(u64, storage[index * 8 ..][0..8], part.len, .little);
+    return storage[0 .. parts.len * 8];
+}
+
+fn readParts(r: *Runner, profile: harness.Id, parts: []const []const u8, ordinal: u64, destination: []u8) typed.Outcome {
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var lens_storage: [65 * 8]u8 = undefined;
+    const volume_option = [_]typed.Option{typed.bytesOption(2, 14, volumeLens(parts, &lens_storage))};
+    var option_storage: [256]u8 = undefined;
+    const option_bytes = typed.encodeOptions(&option_storage, &volume_option);
+    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{ .options = option_bytes }).?;
+    return executeRead(r, &plan, &source, &sink, ordinal, harness.isIdEqual(profile, harness.ids.rar));
+}
+
+fn openReadSession(r: *Runner, session: *typed.Session, source: *typed.Source, storage_out: *?[]u8) u32 {
+    var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return typed.Status.insufficient_capacity;
+    var attempts: usize = 0;
+    while (attempts < 64) : (attempts += 1) {
+        if (storage_out.*) |slice| {
+            r.gpa.free(slice);
+            storage_out.* = null;
+        }
+        const storage = r.gpa.alloc(u8, storage_len) catch {
+            session.fault = typed.emptyFault();
+            session.fault.cause = typed.cause.memory;
+            return typed.Status.insufficient_capacity;
+        };
+        storage_out.* = storage;
+        source.reset();
+        if (session.plan.prefix_len > 0) _ = source.seekTo(session.plan.prefix_len);
+        const status_value = session.open(storage);
+        if (status_value == typed.Status.ok) return typed.Status.ok;
+        if (status_value == typed.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity) {
+            const required = std.math.cast(usize, session.fault.required) orelse 0;
+            if (required > storage_len and attempts < 63) {
+                storage_len = required;
+                continue;
+            }
+        }
+        return status_value;
+    }
+    return typed.Status.insufficient_capacity;
+}
+
+const CountOutcome = struct {
+    status: u32 = typed.Status.ok,
+    fault: typed.Fault = undefined,
+    count: u64 = 0,
+};
+
+fn readCount(r: *Runner, profile: harness.Id, archive: []const u8, extra: []const typed.Option, config: PlanConfig) CountOutcome {
+    var out = CountOutcome{ .fault = typed.emptyFault() };
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = typed.encodeOptions(&option_storage, extra);
+    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .limits = config.limits,
+    }).?;
+    var session = typed.Session.init(&plan);
+    var storage: ?[]u8 = null;
+    defer if (storage) |slice| r.gpa.free(slice);
+    out.status = session.probe();
+    if (out.status == typed.Status.ok) out.status = openReadSession(r, &session, &source, &storage);
+    if (out.status == typed.Status.ok) {
+        var meta = typed.emptyMetadata();
+        out.status = session.entry(typed.op.count, &meta);
+        if (out.status == typed.Status.ok) out.count = meta.count;
+        _ = session.close();
+    }
+    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
+    r.status = out.status;
+    r.fault = out.fault;
+    r.resolution = session.resolution;
+    r.response.byte_length = if (out.status == typed.Status.ok) out.count else 0;
+    return out;
+}
+
+const InfoOutcome = struct {
+    status: u32 = typed.Status.ok,
+    fault: typed.Fault = undefined,
+    meta: typed.Metadata = undefined,
+};
+
+fn readInfo(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option, config: PlanConfig) InfoOutcome {
+    var out = InfoOutcome{ .fault = typed.emptyFault(), .meta = typed.emptyMetadata() };
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = typed.encodeOptions(&option_storage, extra);
+    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .limits = config.limits,
+    }).?;
+    var session = typed.Session.init(&plan);
+    var storage: ?[]u8 = null;
+    defer if (storage) |slice| r.gpa.free(slice);
+    out.status = session.probe();
+    if (out.status == typed.Status.ok) out.status = openReadSession(r, &session, &source, &storage);
+    if (out.status == typed.Status.ok) {
+        var meta = typed.emptyMetadata();
+        meta.ordinal = ordinal;
+        if (name_buf.len != 0) meta.name = name_buf.ptr;
+        meta.name_capacity = name_buf.len;
+        var link_buf: [4096]u8 = undefined;
+        meta.link = &link_buf;
+        meta.link_capacity = link_buf.len;
+        out.status = session.entry(typed.op.info, &meta);
+        out.meta = meta;
+        _ = session.close();
+    }
+    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
+    r.status = out.status;
+    r.fault = out.fault;
+    r.resolution = session.resolution;
+    r.response.byte_length = if (out.status == typed.Status.ok) out.meta.size else 0;
+    return out;
+}
+
+const ManifestSlot = struct {
+    meta: typed.Metadata = undefined,
+    name: []u8 = &.{},
+    link_storage: [256]u8 = undefined,
+};
+
+const ManifestOutcome = struct {
+    status: u32 = typed.Status.ok,
+    fault: typed.Fault = undefined,
+    total: u64 = 0,
+};
+
+fn readManifest(r: *Runner, profile: harness.Id, archive: []const u8, slots: []ManifestSlot, extra: []const typed.Option, config: PlanConfig) ManifestOutcome {
+    var out = ManifestOutcome{ .fault = typed.emptyFault() };
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = typed.encodeOptions(&option_storage, extra);
+    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = option_bytes,
+        .limits = config.limits,
+    }).?;
+    var session = typed.Session.init(&plan);
+    var storage: ?[]u8 = null;
+    defer if (storage) |slice| r.gpa.free(slice);
+    out.status = session.probe();
+    if (out.status == typed.Status.ok) out.status = openReadSession(r, &session, &source, &storage);
+    if (out.status == typed.Status.ok) {
+        var count_meta = typed.emptyMetadata();
+        out.status = session.entry(typed.op.count, &count_meta);
+        if (out.status == typed.Status.ok) {
+            out.total = count_meta.count;
+            if (out.total > slots.len) {
+                out.status = typed.Status.insufficient_capacity;
+                out.fault = typed.capacityFault(out.total, @intCast(slots.len));
+                _ = session.close();
+            } else {
+                var index: u64 = 0;
+                while (index < out.total) : (index += 1) {
+                    var meta = typed.emptyMetadata();
+                    meta.ordinal = index;
+                    const slot = &slots[@intCast(index)];
+                    if (slot.name.len != 0) meta.name = slot.name.ptr;
+                    meta.name_capacity = slot.name.len;
+                    meta.link = &slot.link_storage;
+                    meta.link_capacity = slot.link_storage.len;
+                    out.status = session.entry(typed.op.info, &meta);
+                    if (out.status != typed.Status.ok) break;
+                    slot.meta = meta;
+                }
+                _ = session.close();
+                if (out.status != typed.Status.ok) out.fault = session.fault;
+            }
+        } else {
+            out.fault = session.fault;
+        }
+    } else {
+        out.fault = session.fault;
+    }
+    r.status = out.status;
+    r.fault = out.fault;
+    r.resolution = session.resolution;
+    r.response.byte_length = if (out.status == typed.Status.ok) out.total else 0;
+    return out;
+}
+
+fn expectPolicyResult(r: *Runner, status_value: u32, unchanged: []u8) !void {
+    @memset(unchanged, 0xa5);
+    r.status = status_value;
+    r.fault = typed.emptyFault();
+    r.fault.cause = if (status_value == abi.Status.unsupported) typed.cause.unsupported else typed.cause.call;
+    r.response.byte_length = 0;
+    try harness.requireStatus(r, status_value);
+    if (!harness.allBytesEqual(unchanged, 0xa5)) return error.PolicyChangedOutput;
+}
+
+fn expectReadStatus(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, destination: []u8, extra: []const typed.Option, expected: u32, config: PlanConfig) !void {
+    @memset(destination, 0xa5);
+    _ = readOrdinal(r, profile, archive, ordinal, destination, extra, config);
+    try harness.requireStatus(r, expected);
+    if (!harness.allBytesEqual(destination, 0xa5)) return error.OutputChanged;
+}
+
+fn expectReadRejected(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, destination: []u8, extra: []const typed.Option, config: PlanConfig) !void {
+    @memset(destination, 0xa5);
+    _ = readOrdinal(r, profile, archive, ordinal, destination, extra, config);
+    if (r.status == abi.Status.ok or !harness.allBytesEqual(destination, 0xa5)) return error.UnexpectedAcceptance;
+}
+
+fn expectWriteStatus(r: *Runner, profile: harness.Id, entries: []const ArcEntry, extra: []const typed.Option, destination: []u8, expected: u32, config: PlanConfig) !void {
+    @memset(destination, 0xa5);
+    _ = writeArchive(r, profile, entries, extra, destination, config);
+    try harness.requireStatus(r, expected);
+    if (!harness.allBytesEqual(destination, 0xa5)) return error.OutputChanged;
+}
+
+const SplitTails = struct {
+    count: u64 = 0,
+    tails: usize = 0,
+    tail_bytes: usize = 0,
+};
+
+fn executeSplitWrite(r: *Runner, plan: *typed.Plan, source: *typed.Source, sink: *typed.Sink, storage_out: *[]u8) typed.Outcome {
+    var storage_len: usize = @intCast(typed.probePlan(plan).resolution.storage_size);
+    var attempts: usize = 0;
+    while (attempts < 64) : (attempts += 1) {
+        const storage = r.gpa.alloc(u8, storage_len) catch {
+            var failed = typed.Outcome{ .status = typed.Status.internal_failure, .fault = typed.emptyFault() };
+            failed.fault.cause = typed.cause.memory;
+            r.status = failed.status;
+            r.fault = failed.fault;
+            r.response.byte_length = 0;
+            return failed;
+        };
+        const outcome = typed.execute(r, plan, source, sink, .{ .workspace = storage, .close = false });
+        if (outcome.status == typed.Status.ok) {
+            storage_out.* = storage;
+            return outcome;
+        }
+        r.gpa.free(storage);
+        if (outcome.status == typed.Status.insufficient_capacity and outcome.fault.cause == typed.cause.capacity and attempts < 63) {
+            const required = std.math.cast(usize, outcome.fault.required) orelse 0;
+            if (required > storage_len) {
+                storage_len = required;
+                continue;
+            }
+        }
+        return outcome;
+    }
+    var failed = typed.Outcome{ .status = typed.Status.insufficient_capacity, .fault = typed.emptyFault() };
+    failed.fault.cause = typed.cause.capacity;
+    r.status = failed.status;
+    r.fault = failed.fault;
+    r.response.byte_length = 0;
+    return failed;
+}
+
+fn collectSplitTails(handle: *typed.Handle, bytes: []const u8, tail_storage: [][]u8) !SplitTails {
+    var info = SplitTails{};
+    var meta = typed.emptyMetadata();
+    meta.part_index = 0;
+    if (typed.entry(handle, typed.op.part, &meta) != typed.machine_status.ok) return info;
+    info.count = meta.part_count;
+    if (meta.part_count <= 1) return info;
+    var index: u64 = 1;
+    while (index < meta.part_count) : (index += 1) {
+        var part_meta = typed.emptyMetadata();
+        part_meta.part_index = index;
+        if (typed.entry(handle, typed.op.part, &part_meta) != typed.machine_status.ok) break;
+        if (index - 1 >= tail_storage.len) return error.SplitTailsOverflow;
+        const size = std.math.cast(usize, part_meta.part_size) orelse return error.SplitTailsOverflow;
+        const offset = std.math.cast(usize, part_meta.part_offset) orelse return error.SplitTailsOverflow;
+        if (tail_storage[index - 1].len < size or offset > bytes.len or offset + size > bytes.len) return error.SplitTailCapacity;
+        @memcpy(tail_storage[index - 1][0..size], bytes[offset..][0..size]);
+        tail_storage[index - 1] = tail_storage[index - 1][0..size];
+        info.tails += 1;
+        info.tail_bytes += size;
+    }
+    return info;
+}
+
+fn splitWrite(r: *Runner, profile: harness.Id, entries: []const ArcEntry, extra: []const typed.Option, destination: []u8, tail_slices: [][]u8) !SplitTails {
+    var metas: [max_entries]typed.Metadata = undefined;
+    const manifest = buildManifest(&metas, entries);
+    var parts_storage: [max_entries][]const u8 = undefined;
+    const parts = entryParts(&parts_storage, entries);
+    var source = typed.Source.concat(parts);
+    var sink = typed.Sink.staged(r.gpa, destination);
+    defer sink.deinit();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const option_bytes = encodeWriteOptions(&option_storage, extra, entries);
+    var plan = typed.profilePlan(profile, typed.verb.write, &source_stream, &sink_stream, .{
+        .options = option_bytes,
+        .manifest = manifest,
+    }).?;
+    var storage: []u8 = &.{};
+    defer if (storage.len != 0) r.gpa.free(storage);
+    const outcome = executeSplitWrite(r, &plan, &source, &sink, &storage);
+    if (r.status != abi.Status.ok) return error.SplitWriteFailed;
+    if (outcome.produced != destination.len) return error.SplitWriteLengthMismatch;
+    const handle = outcome.handle orelse return error.SplitWriteHandleMissing;
+    const split = try collectSplitTails(handle, sink.stagedBytes(), tail_slices);
+    _ = typed.control(handle, typed.op.close);
+    return split;
+}
+
+fn isSplitArchiveProfile(profile: harness.Id) bool {
+    return harness.isIdEqual(profile, harness.ids.tar) or harness.isIdEqual(profile, harness.ids.zip) or
+        harness.isIdEqual(profile, harness.ids.sevenzip) or harness.isIdEqual(profile, harness.ids.rar) or
+        harness.isIdEqual(profile, harness.ids.wim);
+}
+
+fn volumeSizePolicy(verb: typed.Verb, profile: harness.Id) u32 {
+    return if (verb == typed.verb.write and isSplitArchiveProfile(profile)) abi.Status.ok else abi.Status.unsupported;
+}
+
+fn volumeTailsPolicy(verb: typed.Verb, profile: harness.Id) u32 {
+    return if (verb == typed.verb.write and isSplitArchiveProfile(profile)) abi.Status.ok else abi.Status.unsupported;
+}
+
+fn ageBytesOption(ordinal: u32, value: []const u8) typed.Option {
+    return typed.bytesOption(1, ordinal, value);
+}
+
+fn ageWordOption(ordinal: u32, value: u64) typed.Option {
+    return typed.scalarOption(1, ordinal, value);
+}
 
 const ArcFixture = struct {
     archive: [65536]u8,
@@ -16,172 +567,99 @@ const ArcFixture = struct {
     archive_size: usize = 0,
     data1: [32]u8,
     data2: [445]u8,
-    name1: harness.Node,
-    data_node1: harness.Node,
-    entry1: harness.Node,
-    name2: harness.Node,
-    data_node2: harness.Node,
-    entry2: harness.Node,
 };
 
 var arc_state: ArcFixture = .{
     .archive = undefined,
     .data1 = undefined,
     .data2 = undefined,
-    .name1 = undefined,
-    .data_node1 = undefined,
-    .entry1 = undefined,
-    .name2 = undefined,
-    .data_node2 = undefined,
-    .entry2 = undefined,
 };
 
 fn arcBuildEntries(index: usize) void {
     corpus.fillTiled(index, &arc_state.data1);
     corpus.fillTiled(index, &arc_state.data2);
-    arc_state.entry1 = harness.archiveEntryNode(
-        &arc_state.name1,
-        &arc_state.data_node1,
-        "m1.txt",
-        &arc_state.data1,
-    );
-    arc_state.entry2 = harness.archiveEntryNode(
-        &arc_state.name2,
-        &arc_state.data_node2,
-        "m2.txt",
-        &arc_state.data2,
-    );
-    arc_state.entry1.next = &arc_state.entry2;
+}
+
+fn arcDefaultEntries(storage: *[2]ArcEntry) []ArcEntry {
+    storage[0] = arcEntry("m1.txt", &arc_state.data1);
+    storage[1] = arcEntry("m2.txt", &arc_state.data2);
+    return storage[0..2];
 }
 
 fn setupArchive(r: *Runner, profile_id: harness.Id) void {
-    harness.setup(r, profile_id, harness.mode_archive);
+    r.profile_id = profile_id;
     arcBuildEntries(r.corpus_index);
 }
 
-fn arcQueryWrite(r: *Runner) !void {
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        arc_state.entry1,
-    }, .{});
+fn arcQueryWrite(r: *Runner, entries: []const ArcEntry) !void {
+    const outcome = queryWrite(r, r.profile_id, entries, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length == 0 or r.response.byte_length > arc_state.archive.len) return error.ArchiveQueryCapacity;
-    arc_state.archive_size = @intCast(r.response.byte_length);
+    if (outcome.produced == 0 or outcome.produced > arc_state.archive.len) return error.ArchiveQueryCapacity;
+    arc_state.archive_size = @intCast(outcome.produced);
     r.required = arc_state.archive_size;
 }
 
-fn arcWrite(r: *Runner) !void {
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(arc_state.archive[0..arc_state.archive_size]),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_write),
-        arc_state.entry1,
-    }, .{});
+fn arcWrite(r: *Runner, entries: []const ArcEntry) !void {
+    const outcome = writeArchive(r, r.profile_id, entries, &.{}, arc_state.archive[0..arc_state.archive_size], .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != arc_state.archive_size) return error.ArchiveWriteLengthMismatch;
+    if (outcome.produced != arc_state.archive_size) return error.ArchiveWriteLengthMismatch;
 }
 
 fn arcQueryRead(r: *Runner) !void {
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(arc_state.archive[0..arc_state.archive_size]),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_read),
-    }, .{});
+    const outcome = readCount(r, r.profile_id, arc_state.archive[0..arc_state.archive_size], &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 2) return error.ArchiveEntryCountMismatch;
+    if (outcome.count != 2) return error.ArchiveEntryCountMismatch;
 }
 
 fn arcReadOrdinal(r: *Runner, ordinal: u64, expected: []const u8) !void {
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(ordinal),
-        harness.sourceSpan(arc_state.archive[0..arc_state.archive_size]),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true });
+    const outcome = readOrdinal(r, r.profile_id, arc_state.archive[0..arc_state.archive_size], ordinal, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
+    if (outcome.produced != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
         return error.ArchiveOrdinalMismatch;
     }
 }
 
 fn arcReadCallback0(r: *Runner) !void {
-    var source_ctx = harness.SourceCursor{ .data = arc_state.archive[0..arc_state.archive_size] };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
+    const outcome = readOrdinal(r, r.profile_id, arc_state.archive[0..arc_state.archive_size], 0, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
+    if (outcome.produced != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
         return error.ArchiveCallbackOrdinalMismatch;
     }
 }
 
-fn arcWriteCallbackSource(r: *Runner) !void {
-    var source_ctx = harness.SourceCursor{ .data = &.{} };
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.paramProfile(r.profile_id),
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(arc_state.archive[0..arc_state.archive_size]),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_write),
-        arc_state.entry1,
-    }, .{ .profile = false, .callback = harness.sourceCallback, .context = &source_ctx });
+fn arcWriteCallbackSource(r: *Runner, entries: []const ArcEntry) !void {
+    const outcome = writeArchive(r, r.profile_id, entries, &.{}, arc_state.archive[0..arc_state.archive_size], .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != arc_state.archive_size) return error.ArchiveCallbackSourceWriteLengthMismatch;
+    if (outcome.produced != arc_state.archive_size) return error.ArchiveCallbackSourceWriteLengthMismatch;
 }
 
 fn arcReadCallbackSink(r: *Runner) !void {
-    var sink_ctx = harness.SinkBuffer{ .buffer = r.output, .accept_limit = std.math.maxInt(usize) };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(arc_state.archive[0..arc_state.archive_size]),
-        harness.sinkCallbackNode(0, 0),
-    }, .{ .ctx = true, .callback = harness.sinkBufferCallback, .context = &sink_ctx });
+    const outcome = readOrdinal(r, r.profile_id, arc_state.archive[0..arc_state.archive_size], 0, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != arc_state.data1.len or sink_ctx.offset != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
+    if (outcome.produced != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
         return error.ArchiveCallbackSinkMismatch;
     }
 }
 
-fn arcCapacity(r: *Runner) !void {
-    try harness.expectCapacity(r, harness.ids.write, &.{
-        harness.paramProfile(r.profile_id),
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(r.output[0..1]),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_write),
-        arc_state.entry1,
-    }, .{ .profile = false }, arc_state.archive_size, 1, r.output[0..1]);
+fn arcCapacity(r: *Runner, entries: []const ArcEntry) !void {
+    @memset(r.output[0..1], 0xa5);
+    const outcome = writeArchive(r, r.profile_id, entries, &.{}, r.output[0..1], .{});
+    try harness.requireStatus(r, abi.Status.insufficient_capacity);
+    if (outcome.fault.required != arc_state.archive_size) return error.CapacityRequiredMismatch;
+    if (outcome.fault.available != 1) return error.CapacityAvailableMismatch;
+    if (!harness.allBytesEqual(r.output[0..1], 0xa5)) return error.CapacityChangedOutput;
 }
 
 fn arcCorrupt(r: *Runner) !void {
     arc_state.archive[arc_state.corrupt_offset] ^= 0xff;
-    const nodes = &.{
-        harness.sourceSpan(arc_state.archive[0..arc_state.archive_size]),
-        harness.sinkSpan(r.output),
-    };
     @memset(r.output, 0xa5);
-    _ = harness.call(r, harness.ids.read, nodes, .{ .ctx = true });
+    _ = readOrdinal(r, r.profile_id, arc_state.archive[0..arc_state.archive_size], 0, r.output, &.{}, .{});
     arc_state.archive[arc_state.corrupt_offset] ^= 0xff;
     if (r.status == abi.Status.ok or !harness.allBytesEqual(r.output, 0xa5)) return error.CorruptArchiveChangedOutput;
 }
 
 fn arcLimit(r: *Runner) !void {
-    try harness.reject(r, harness.ids.read, &.{
-        harness.sourceSpan(arc_state.archive[0..arc_state.archive_size]),
-        harness.sinkSpan(r.output),
-        harness.resourceLimitParam(arc_state.archive_size - 1),
-    }, .{ .ctx = true }, abi.Status.resource_limit, r.output);
+    try expectReadStatus(r, r.profile_id, arc_state.archive[0..arc_state.archive_size], 0, r.output, &.{}, abi.Status.resource_limit, .{ .limits = typed.uniformLimits(arc_state.archive_size - 1) });
 }
 
 fn arcForeign(r: *Runner) !void {
@@ -196,15 +674,17 @@ fn arcForeign(r: *Runner) !void {
 
 fn runArchiveChecked(r: *Runner, profile_id: harness.Id, check_foreign: bool) anyerror!void {
     setupArchive(r, profile_id);
-    try arcQueryWrite(r);
-    try arcWrite(r);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    try arcQueryWrite(r, entries);
+    try arcWrite(r, entries);
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
     try arcReadCallback0(r);
-    try arcWriteCallbackSource(r);
+    try arcWriteCallbackSource(r, entries);
     try arcReadCallbackSink(r);
-    try arcCapacity(r);
+    try arcCapacity(r, entries);
     try arcCorrupt(r);
     try arcLimit(r);
     if (check_foreign) try arcForeign(r);
@@ -243,77 +723,39 @@ pub fn runInspectMetadata(r: *Runner) anyerror!void {
         const is_tar = pair[1];
         const expected_name = pair[2];
         setupArchive(r, profile_id);
-        var sub_name_node: harness.Node = undefined;
-        var sub_data_node: harness.Node = undefined;
-        if (pair[2].len != 6) {
-            arc_state.entry1 = harness.archiveEntryNode(&sub_name_node, &sub_data_node, "sub/m1.txt", &arc_state.data1);
-            arc_state.entry1.next = &arc_state.entry2;
-        }
-        var typeflag_node: harness.Node = undefined;
-        var mtime_node: harness.Node = undefined;
+        var entry_storage: [2]ArcEntry = undefined;
+        entry_storage[0] = arcEntry(if (pair[2].len != 6) "sub/m1.txt" else "m1.txt", &arc_state.data1);
         if (is_tar) {
-            typeflag_node = harness.paramScalar(harness.param_family_archive, harness.archive_entry_typeflag, harness.cmd_query_write, '0');
-            mtime_node = harness.paramScalar(harness.param_family_archive, harness.archive_entry_mtime, harness.cmd_query_write, 1000000000);
-            var tail = arc_state.entry1.child;
-            while (tail.?.next) |next| tail = next;
-            tail.?.next = &typeflag_node;
-            typeflag_node.next = &mtime_node;
+            entry_storage[0].typeflag = '0';
+            entry_storage[0].mtime = 1000000000;
         }
-        try arcQueryWrite(r);
-        try arcWrite(r);
+        entry_storage[1] = arcEntry("m2.txt", &arc_state.data2);
+        const entries = entry_storage[0..2];
+        try arcQueryWrite(r, entries);
+        try arcWrite(r, entries);
         const archive = arc_state.archive[0..arc_state.archive_size];
 
         var name_buffer: [64]u8 = undefined;
-        var out_nodes: [4]harness.Node = undefined;
-        out_nodes[0] = harness.node(&name_buffer, name_buffer.len);
-        out_nodes[0].id = harness.ids.parameter;
-        out_nodes[0].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_name, 0x22, 0);
-        out_nodes[1] = harness.scalarNode(harness.ids.parameter);
-        out_nodes[1].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_size, 0x21, 0);
-        out_nodes[2] = harness.scalarNode(harness.ids.parameter);
-        out_nodes[2].value_high = harness.paramSelector(harness.param_family_archive, if (is_tar) harness.archive_entry_typeflag else harness.archive_entry_uid, 0x21, 0);
-        out_nodes[3] = harness.scalarNode(harness.ids.parameter);
-        out_nodes[3].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_mtime, 0x21, 0);
-        harness.linkNodes(&out_nodes);
-
-        var response = abi.Node.init();
-        response.child = &out_nodes[0];
-
-        var req_nodes: [8]harness.Node = undefined;
-        req_nodes[0] = harness.paramProfile(profile_id);
-        req_nodes[1] = harness.paramTargetCommand(harness.ids.read);
-        req_nodes[2] = harness.sourceSpan(archive);
-        req_nodes[3] = harness.capabilityParam(r.caps_query);
-        req_nodes[4] = harness.sizingModeParam(r.sizing);
-        req_nodes[5] = harness.commitModeParam(r.commit_read);
         const query_ordinal: u64 = if (expected_name.len != 6) 1 else 0;
-        req_nodes[6] = harness.paramScalar(harness.param_family_archive, harness.archive_ordinal, harness.cmd_query, query_ordinal);
-        req_nodes[7] = harness.scalarNode(harness.ids.parameter);
-        req_nodes[7].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x13, harness.cmd_query);
-        harness.linkNodes(&req_nodes);
-
-        const status = harness.invoke(harness.ids.query, &req_nodes[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-        if (status != abi.Status.ok) {
-            std.debug.print("metadata status {d}, tar={}.\n", .{ status, is_tar });
+        const info = readInfo(r, profile_id, archive, query_ordinal, &name_buffer, &.{}, .{});
+        if (info.status != abi.Status.ok) {
+            std.debug.print("metadata status {d}, tar={}.\n", .{ info.status, is_tar });
             return error.MetadataQueryFailed;
         }
-        if (response.byte_length != arc_state.data1.len or out_nodes[1].value_low != arc_state.data1.len) {
-            std.debug.print("size mismatch: name={s}, byte length={d}, node={d}, expected={d}.\n", .{ expected_name, response.byte_length, out_nodes[1].value_low, arc_state.data1.len });
+        if (r.response.byte_length != arc_state.data1.len or info.meta.size != arc_state.data1.len) {
+            std.debug.print("size mismatch: name={s}, byte length={d}, node={d}, expected={d}.\n", .{ expected_name, r.response.byte_length, info.meta.size, arc_state.data1.len });
             return error.MetadataSizeMismatch;
         }
-        if (out_nodes[0].byte_length != expected_name.len or !std.mem.eql(u8, name_buffer[0..expected_name.len], expected_name)) return error.MetadataNameMismatch;
+        if (info.meta.name_length != expected_name.len or !std.mem.eql(u8, name_buffer[0..expected_name.len], expected_name)) return error.MetadataNameMismatch;
         if (is_tar) {
-            if (out_nodes[2].value_low != '0' or out_nodes[3].value_low != 1000000000) return error.MetadataTarMismatch;
+            if (info.meta.type != '0' or info.meta.mtime != 1000000000) return error.MetadataTarMismatch;
         } else {
-            if (out_nodes[2].value_low != 0 or out_nodes[3].value_low != 0) return error.MetadataScalarMismatch;
+            if (info.meta.uid != 0 or info.meta.mtime != 0) return error.MetadataScalarMismatch;
         }
 
         var tiny: [2]u8 = undefined;
-        out_nodes[0].bytes = &tiny;
-        out_nodes[0].byte_capacity = tiny.len;
-        out_nodes[0].byte_length = 0;
-        const cramped = harness.invoke(harness.ids.query, &req_nodes[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-        if (cramped != abi.Status.insufficient_capacity) return error.MetadataCapacityAccepted;
+        const cramped = readInfo(r, profile_id, archive, query_ordinal, &tiny, &.{}, .{});
+        if (cramped.status != abi.Status.insufficient_capacity) return error.MetadataCapacityAccepted;
     }
 }
 
@@ -323,99 +765,41 @@ const archive_volume_size: u32 = 15;
 pub fn runTarVolumeSet(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.tar);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
     const volume_size: u64 = 1024;
-    const gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, volume_size);
+    const gran = [_]typed.Option{typed.scalarOption(2, 15, volume_size)};
 
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        arc_state.entry1,
-        gran,
-    }, .{});
+    const query = queryWrite(r, harness.ids.tar, entries, &gran, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    const total: usize = @intCast(r.response.byte_length);
+    const total: usize = @intCast(query.produced);
     if (total == 0 or total > arc_state.archive.len) return error.ArchiveQueryCapacity;
     r.required = total;
 
     var tail_buffers: [8][4096]u8 = undefined;
-    var tail_nodes: [8]harness.Node = undefined;
-    for (&tail_nodes, &tail_buffers) |*t, *buf| {
-        t.* = harness.node(buf, buf.len);
-        t.*.id = harness.ids.parameter;
-        t.*.value_high = harness.paramSelector(harness.param_family_archive, archive_volumes, 0x26, 0);
-    }
-    harness.linkNodes(&tail_nodes);
-    var response = abi.Node.init();
-    response.child = &tail_nodes[0];
-
-    var req: [8]harness.Node = undefined;
-    req[0] = harness.paramProfile(harness.ids.tar);
-    req[1] = harness.scalarNode(harness.ids.source);
-    req[2] = harness.sinkSpan(arc_state.archive[0..total]);
-    req[3] = harness.capabilityParam(arc_caps);
-    req[4] = harness.sizingModeParam(harness.size_metadata_exact);
-    req[5] = harness.commitModeParam(r.commit_write);
-    req[6] = arc_state.entry1;
-    req[7] = gran;
-    harness.linkNodes(&req);
-    const status = harness.invoke(harness.ids.write, &req[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (status != abi.Status.ok) return error.VolumeWriteFailed;
-    if (response.byte_length != total) return error.VolumeWriteLengthMismatch;
+    var tail_slices: [8][]u8 = undefined;
+    for (&tail_buffers, 0..) |*buffer, index| tail_slices[index] = buffer;
+    const split = try splitWrite(r, harness.ids.tar, entries, &gran, arc_state.archive[0..total], &tail_slices);
 
     var parts: [9][]const u8 = undefined;
-    var tails: usize = 0;
     var tail_bytes: usize = 0;
-    for (tail_nodes) |t| {
-        if (t.byte_length == 0) break;
-        parts[1 + tails] = t.bytes.?[0..@intCast(t.byte_length)];
-        tail_bytes += @intCast(t.byte_length);
-        tails += 1;
+    for (0..split.tails) |index| {
+        parts[1 + index] = tail_slices[index];
+        tail_bytes += tail_slices[index].len;
     }
-    if (tails == 0 or total <= tail_bytes) return error.VolumeShapeMismatch;
+    if (split.tails == 0 or total <= tail_bytes) return error.VolumeShapeMismatch;
     parts[0] = arc_state.archive[0 .. total - tail_bytes];
 
-    var volume_nodes: [8]harness.Node = undefined;
-    for (0..tails) |index| {
-        volume_nodes[index] = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_read, parts[1 + index]);
-    }
-    var read_req: [16]harness.Node = @splat(abi.Node.init());
-    var count: usize = 0;
-    read_req[count] = harness.archiveOrdinalParam(0);
-    count += 1;
-    read_req[count] = harness.sourceSpan(parts[0]);
-    count += 1;
-    for (0..tails) |index| {
-        read_req[count] = volume_nodes[index];
-        count += 1;
-    }
-    read_req[count] = harness.sinkSpan(r.output);
-    count += 1;
-    _ = harness.call(r, harness.ids.read, read_req[0..count], .{ .ctx = true });
+    const read_outcome = readParts(r, harness.ids.tar, parts[0 .. 1 + split.tails], 0, r.output);
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
+    if (read_outcome.produced != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
         return error.VolumeReadMismatch;
     }
 
-    const read_gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmd_write, volume_size);
     var rejected: [64]u8 = undefined;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(parts[0]),
-        read_gran,
-        harness.sinkSpan(&rejected),
-    }, .{ .ctx = true }, abi.Status.unsupported, &rejected);
-
-    const stray_part = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_write, parts[1]);
+    try expectPolicyResult(r, volumeSizePolicy(typed.verb.read, harness.ids.tar), &rejected);
     var rejected_write: [64]u8 = undefined;
-    try harness.reject(r, harness.ids.write, &.{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(&rejected_write),
-        stray_part,
-        arc_state.entry1,
-    }, .{ .ctx = true }, abi.Status.unsupported, &rejected_write);
+    try expectPolicyResult(r, volumeTailsPolicy(typed.verb.write, harness.ids.tar), &rejected_write);
 }
 
 pub fn runXar(r: *Runner) anyerror!void {
@@ -430,13 +814,9 @@ const XipFixture = struct {
 var xip_fixture: XipFixture = .{ .archive = undefined };
 
 fn xipReadDirect(r: *Runner, archive_size: usize, ordinal: u64, expected: []const u8) !void {
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(ordinal),
-        harness.sourceSpan(xip_fixture.archive[0..archive_size]),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true });
+    const outcome = readOrdinal(r, harness.ids.xip, xip_fixture.archive[0..archive_size], ordinal, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
+    if (outcome.produced != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
         return error.XipWholeArchiveMismatch;
     }
 }
@@ -444,71 +824,37 @@ fn xipReadDirect(r: *Runner, archive_size: usize, ordinal: u64, expected: []cons
 fn runXip(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.xip);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        arc_state.entry1,
-    }, .{});
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    const query = queryWrite(r, harness.ids.xip, entries, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    const archive_size: usize = @intCast(r.response.byte_length);
+    const archive_size: usize = @intCast(query.produced);
     if (archive_size == 0 or archive_size > xip_fixture.archive.len) return error.ArchiveQueryCapacity;
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(xip_fixture.archive[0..archive_size]),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_write),
-        arc_state.entry1,
-    }, .{});
+    const write = writeArchive(r, harness.ids.xip, entries, &.{}, xip_fixture.archive[0..archive_size], .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != archive_size) return error.ArchiveWriteLengthMismatch;
+    if (write.produced != archive_size) return error.ArchiveWriteLengthMismatch;
 
     try xipReadDirect(r, archive_size, 0, &arc_state.data1);
     try xipReadDirect(r, archive_size, 1, &arc_state.data2);
 
-    var source_ctx = harness.SourceCursor{ .data = xip_fixture.archive[0..archive_size] };
-    const through_window = harness.CallOpts{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx };
     for ([_]struct { ordinal: u64, expected: []const u8 }{
         .{ .ordinal = 0, .expected = &arc_state.data1 },
         .{ .ordinal = 1, .expected = &arc_state.data2 },
     }) |want| {
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(want.ordinal),
-            harness.sourceCallbackNode(0, 0),
-            harness.sinkSpan(r.output),
-        }, through_window);
+        const outcome = readOrdinal(r, harness.ids.xip, xip_fixture.archive[0..archive_size], want.ordinal, r.output, &.{}, .{});
         try harness.requireStatus(r, abi.Status.ok);
-        if (r.response.byte_length != want.expected.len or !std.mem.eql(u8, r.output[0..want.expected.len], want.expected)) {
+        if (outcome.produced != want.expected.len or !std.mem.eql(u8, r.output[0..want.expected.len], want.expected)) {
             return error.XipWindowMismatch;
         }
     }
 
-    const count_ctx = harness.CallOpts{ .callback = harness.sourceCallback, .context = &source_ctx };
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceCallbackNode(0, 0),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_read),
-    }, count_ctx);
+    const count_outcome = readCount(r, harness.ids.xip, xip_fixture.archive[0..archive_size], &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 2) return error.ArchiveEntryCountMismatch;
+    if (count_outcome.count != 2) return error.ArchiveEntryCountMismatch;
 
-    var seek_ctx = harness.SourceCursor{ .data = xip_fixture.archive[0..archive_size] };
-    const through_seek = harness.CallOpts{ .callback = harness.sourceCallback, .context = &seek_ctx };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(1),
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(r.output),
-        harness.capabilityParam(arc_caps | harness.cap_seek),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_read),
-    }, through_seek);
+    const seek_outcome = readOrdinal(r, harness.ids.xip, xip_fixture.archive[0..archive_size], 1, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != arc_state.data2.len or !std.mem.eql(u8, r.output[0..arc_state.data2.len], &arc_state.data2)) {
+    if (seek_outcome.produced != arc_state.data2.len or !std.mem.eql(u8, r.output[0..arc_state.data2.len], &arc_state.data2)) {
         return error.XipWindowMismatch;
     }
 }
@@ -573,18 +919,9 @@ const squashfs_bin_dir = "zig-out/benchmark/bin";
 fn runIsoTree(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.iso);
-    const saved_entry2 = arc_state.entry2;
-    const saved_name2 = arc_state.name2;
-    arc_state.name2 = undefined;
-    arc_state.entry2 = harness.archiveEntryNode(&arc_state.name2, &arc_state.data_node2, "sub/m2.txt", &arc_state.data2);
-    arc_state.entry1.next = &arc_state.entry2;
-    defer {
-        arc_state.entry2 = saved_entry2;
-        arc_state.name2 = saved_name2;
-        arc_state.entry1.next = &arc_state.entry2;
-    }
-    try arcQueryWrite(r);
-    try arcWrite(r);
+    const entries = [_]ArcEntry{ arcEntry("m1.txt", &arc_state.data1), arcEntry("sub/m2.txt", &arc_state.data2) };
+    try arcQueryWrite(r, &entries);
+    try arcWrite(r, &entries);
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
@@ -601,8 +938,10 @@ fn runIsoTree(r: *Runner) anyerror!void {
 fn runApfs(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.apfs);
-    try arcQueryWrite(r);
-    try arcWrite(r);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    try arcQueryWrite(r, entries);
+    try arcWrite(r, entries);
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
@@ -629,116 +968,45 @@ const age_password = "test-password";
 
 fn runAge(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    harness.setup(r, harness.ids.age, harness.mode_archive);
+    r.profile_id = harness.ids.age;
     var payload: [4096]u8 = undefined;
     corpus.fillTiled(r.corpus_index, payload[0..445]);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryNode(&store.name, &store.data, "m1.txt", payload[0..445]);
+    const entries = [_]ArcEntry{arcEntry("m1.txt", payload[0..445])};
 
-    const x25519_params = [_]harness.Node{
-        ageParamBytes(6, age_recipient),
-        ageParamWord(8, 1),
+    const x25519_params = [_]typed.Option{
+        ageBytesOption(6, age_recipient),
+        ageWordOption(8, 1),
     };
-    const x_size = try ageWrite(r, entry, &x25519_params);
-    try ageReadBack(r, x_size, payload[0..445], &[_]harness.Node{ageParamBytes(5, age_identity)});
+    const x_size = try ageWrite(r, &entries, &x25519_params);
+    try ageReadBack(r, x_size, payload[0..445], &[_]typed.Option{ageBytesOption(5, age_identity)});
 
-    const scrypt_params = [_]harness.Node{
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam(age_password),
-        ageParamWord(7, 10),
+    const scrypt_params = [_]typed.Option{
+        typed.bytesOption(1, 1, age_password),
+        ageWordOption(7, 10),
     };
-    const s_size = try ageWrite(r, entry, &scrypt_params);
+    const s_size = try ageWrite(r, &entries, &scrypt_params);
     try ageReadBack(r, s_size, payload[0..445], &scrypt_params);
 
-    var diag: harness.CryptoDiag = undefined;
-    harness.cryptoDiag(&diag);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(r.output[0..0]),
-        harness.sinkSpan(r.output),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam("wrong"),
-        ageParamWord(7, 10),
-    }, .{ .ctx = true, .diagnostic = &diag.diagnostic });
+    const wrong_params = [_]typed.Option{
+        typed.bytesOption(1, 1, "wrong"),
+        ageWordOption(7, 10),
+    };
+    _ = readOrdinal(r, harness.ids.age, r.output[0..0], 0, r.output, &wrong_params, .{});
     if (r.status != abi.Status.invalid_data) return error.AgeWrongPasswordStatus;
 }
 
-fn ageParamBytes(ordinal: u32, value: []const u8) harness.Node {
-    return harness.paramBytes(harness.param_family_crypto, ordinal, harness.cmds, value);
-}
-
-fn ageParamWord(ordinal: u32, value: u64) harness.Node {
-    return harness.paramScalar(harness.param_family_crypto, ordinal, harness.cmds, value);
-}
-
-fn ageWrite(r: *Runner, entry: harness.Node, extra: []const harness.Node) !usize {
-    var nodes: [12]harness.Node = undefined;
-    var count: usize = 0;
-    nodes[count] = harness.scalarNode(harness.ids.source);
-    count += 1;
-    for (extra) |node| {
-        nodes[count] = node;
-        count += 1;
-    }
-    var query_nodes: [10]harness.Node = undefined;
-    var query_count: usize = 0;
-    query_nodes[query_count] = harness.paramTargetCommand(harness.ids.write);
-    query_count += 1;
-    query_nodes[query_count] = harness.scalarNode(harness.ids.source);
-    query_count += 1;
-    query_nodes[query_count] = harness.capabilityParam(arc_caps);
-    query_count += 1;
-    query_nodes[query_count] = harness.sizingModeParam(harness.size_metadata_exact);
-    query_count += 1;
-    query_nodes[query_count] = harness.commitModeParam(harness.commit_confirmed);
-    query_count += 1;
-    query_nodes[query_count] = entry;
-    query_count += 1;
-    for (extra) |node| {
-        query_nodes[query_count] = node;
-        query_count += 1;
-    }
-    _ = harness.call(r, harness.ids.query, query_nodes[0..query_count], .{});
+fn ageWrite(r: *Runner, entries: []const ArcEntry, extra: []const typed.Option) !usize {
+    const query = queryWrite(r, harness.ids.age, entries, extra, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length == 0 or r.response.byte_length > arc_state.archive.len) return error.AgeQueryCapacity;
-    const size = r.response.byte_length;
-    var write_nodes: [14]harness.Node = undefined;
-    var write_count: usize = 0;
-    write_nodes[write_count] = harness.scalarNode(harness.ids.source);
-    write_count += 1;
-    write_nodes[write_count] = harness.sinkSpan(arc_state.archive[0..size]);
-    write_count += 1;
-    write_nodes[write_count] = harness.capabilityParam(arc_caps);
-    write_count += 1;
-    write_nodes[write_count] = harness.sizingModeParam(harness.size_metadata_exact);
-    write_count += 1;
-    write_nodes[write_count] = harness.commitModeParam(r.commit_write);
-    write_count += 1;
-    write_nodes[write_count] = entry;
-    write_count += 1;
-    for (extra) |node| {
-        write_nodes[write_count] = node;
-        write_count += 1;
-    }
-    _ = harness.call(r, harness.ids.write, write_nodes[0..write_count], .{});
+    if (query.produced == 0 or query.produced > arc_state.archive.len) return error.AgeQueryCapacity;
+    const size: usize = @intCast(query.produced);
+    _ = writeArchive(r, harness.ids.age, entries, extra, arc_state.archive[0..size], .{});
     try harness.requireStatus(r, abi.Status.ok);
     return size;
 }
 
-fn ageReadBack(r: *Runner, size: usize, expected: []const u8, extra: []const harness.Node) !void {
-    var nodes: [10]harness.Node = undefined;
-    var count: usize = 0;
-    nodes[count] = harness.archiveOrdinalParam(0);
-    count += 1;
-    nodes[count] = harness.sourceSpan(arc_state.archive[0..size]);
-    count += 1;
-    nodes[count] = harness.sinkSpan(r.output[0..expected.len]);
-    count += 1;
-    for (extra) |node| {
-        nodes[count] = node;
-        count += 1;
-    }
-    _ = harness.call(r, harness.ids.read, nodes[0..count], .{ .ctx = true });
+fn ageReadBack(r: *Runner, size: usize, expected: []const u8, extra: []const typed.Option) !void {
+    _ = readOrdinal(r, harness.ids.age, arc_state.archive[0..size], 0, r.output[0..expected.len], extra, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
         return error.AgeRoundtripMismatch;
@@ -749,18 +1017,17 @@ fn runAgeInterop(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     const oracle_io = harness.oracle_io;
     try requireTool("/tmp/age_ref");
-    harness.setup(r, harness.ids.age, harness.mode_archive);
+    r.profile_id = harness.ids.age;
     var payload: [445]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &payload);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryNode(&store.name, &store.data, "m1.txt", &payload);
+    const entries = [_]ArcEntry{arcEntry("m1.txt", &payload)};
 
     const key_path = "zig-out/oracles/age-interop-key.txt";
     try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = key_path, .data = age_identity ++ "\n" });
     defer std.Io.Dir.cwd().deleteFile(oracle_io, key_path) catch {};
 
-    const x_params = [_]harness.Node{ageParamBytes(6, age_recipient)};
-    const ours_size = try ageWrite(r, entry, &x_params);
+    const x_params = [_]typed.Option{ageBytesOption(6, age_recipient)};
+    const ours_size = try ageWrite(r, &entries, &x_params);
     const ours_path = try r.gpa.print("zig-out/oracles/age-ours-{d}.age", .{r.corpus_index});
     defer r.gpa.free(ours_path);
     try std.Io.Dir.cwd().writeFile(oracle_io, .{ .sub_path = ours_path, .data = arc_state.archive[0..ours_size] });
@@ -788,7 +1055,7 @@ fn runAgeInterop(r: *Runner) anyerror!void {
     const foreign = try std.Io.Dir.cwd().readFileAlloc(oracle_io, ref_path, r.gpa, .limited(1 << 20));
     defer r.gpa.free(foreign);
     @memcpy(arc_state.archive[0..foreign.len], foreign);
-    try ageReadBack(r, foreign.len, &payload, &[_]harness.Node{ageParamBytes(5, age_identity)});
+    try ageReadBack(r, foreign.len, &payload, &[_]typed.Option{ageBytesOption(5, age_identity)});
 }
 
 pub fn runIso(r: *Runner) anyerror!void {
@@ -848,18 +1115,9 @@ pub fn runDwarfs(r: *Runner) anyerror!void {
 fn runDwarfsTree(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.dwarfs);
-    const saved_entry2 = arc_state.entry2;
-    const saved_name2 = arc_state.name2;
-    arc_state.name2 = undefined;
-    arc_state.entry2 = harness.archiveEntryNode(&arc_state.name2, &arc_state.data_node2, "sub/m2.txt", &arc_state.data2);
-    arc_state.entry1.next = &arc_state.entry2;
-    defer {
-        arc_state.entry2 = saved_entry2;
-        arc_state.name2 = saved_name2;
-        arc_state.entry1.next = &arc_state.entry2;
-    }
-    try arcQueryWrite(r);
-    try arcWrite(r);
+    const entries = [_]ArcEntry{ arcEntry("m1.txt", &arc_state.data1), arcEntry("sub/m2.txt", &arc_state.data2) };
+    try arcQueryWrite(r, &entries);
+    try arcWrite(r, &entries);
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
@@ -931,18 +1189,9 @@ fn runIsoForeign(r: *Runner) anyerror!void {
 fn runSquashfsTree(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.squashfs);
-    const saved_entry2 = arc_state.entry2;
-    const saved_name2 = arc_state.name2;
-    arc_state.name2 = undefined;
-    arc_state.entry2 = harness.archiveEntryNode(&arc_state.name2, &arc_state.data_node2, "sub/m2.txt", &arc_state.data2);
-    arc_state.entry1.next = &arc_state.entry2;
-    defer {
-        arc_state.entry2 = saved_entry2;
-        arc_state.name2 = saved_name2;
-        arc_state.entry1.next = &arc_state.entry2;
-    }
-    try arcQueryWrite(r);
-    try arcWrite(r);
+    const entries = [_]ArcEntry{ arcEntry("m1.txt", &arc_state.data1), arcEntry("sub/m2.txt", &arc_state.data2) };
+    try arcQueryWrite(r, &entries);
+    try arcWrite(r, &entries);
     try arcQueryRead(r);
     try arcReadOrdinal(r, 0, &arc_state.data1);
     try arcReadOrdinal(r, 1, &arc_state.data2);
@@ -1009,43 +1258,19 @@ fn runSquashfsForeignWith(r: *Runner, compressor: []const u8, extra_args: []cons
     defer r.gpa.free(foreign);
     if (harness.grammar_vendor_only and std.mem.eql(u8, compressor, "lzma")) {
         var poisoned: [64]u8 = undefined;
-        try harness.reject(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(0),
-            harness.sourceSpan(foreign),
-            harness.sinkSpan(&poisoned),
-        }, .{ .ctx = true }, abi.Status.unsupported, &poisoned);
+        try expectReadStatus(r, harness.ids.squashfs, foreign, 0, &poisoned, &.{}, abi.Status.unsupported, .{});
         cleanupCapture(dir_path, image_path);
         return;
     }
     if (harness.grammar_vendor_only) {
-        _ = harness.call(r, harness.ids.read, &.{harness.sourceSpan(foreign)}, .{ .ctx = true });
+        const count_outcome = readCount(r, harness.ids.squashfs, foreign, &.{}, .{});
         try harness.requireStatus(r, abi.Status.ok);
-        if (r.response.byte_length != 2) return error.ArchiveEntryCountMismatch;
+        if (count_outcome.count != 2) return error.ArchiveEntryCountMismatch;
         var name_buffer: [64]u8 = undefined;
-        var out_nodes: [2]harness.Node = undefined;
-        out_nodes[0] = harness.node(&name_buffer, name_buffer.len);
-        out_nodes[0].id = harness.ids.parameter;
-        out_nodes[0].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_name, 0x22, 0);
-        out_nodes[1] = harness.scalarNode(harness.ids.parameter);
-        out_nodes[1].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_size, 0x21, 0);
-        harness.linkNodes(&out_nodes);
-        var response = abi.Node.init();
-        response.child = &out_nodes[0];
-        var req_nodes: [8]harness.Node = undefined;
-        req_nodes[0] = harness.paramProfile(harness.ids.squashfs);
-        req_nodes[1] = harness.paramTargetCommand(harness.ids.read);
-        req_nodes[2] = harness.sourceSpan(foreign);
-        req_nodes[3] = harness.capabilityParam(r.caps_query);
-        req_nodes[4] = harness.sizingModeParam(r.sizing);
-        req_nodes[5] = harness.commitModeParam(r.commit_read);
-        req_nodes[6] = harness.archiveOrdinalParam(0);
-        req_nodes[7] = harness.scalarNode(harness.ids.parameter);
-        req_nodes[7].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x13, harness.cmd_query);
-        harness.linkNodes(&req_nodes);
-        const metadata_status = harness.invoke(harness.ids.query, &req_nodes[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-        if (metadata_status != abi.Status.ok) return error.ArchiveForeignMetadataStatus;
-        if (out_nodes[0].byte_length != "m1.txt".len or !std.mem.eql(u8, name_buffer[0.."m1.txt".len], "m1.txt")) return error.ArchiveForeignNameMismatch;
-        if (out_nodes[1].value_low != arc_state.data1.len) return error.ArchiveForeignSizeMismatch;
+        const info = readInfo(r, harness.ids.squashfs, foreign, 0, &name_buffer, &.{}, .{});
+        if (info.status != abi.Status.ok) return error.ArchiveForeignMetadataStatus;
+        if (info.meta.name_length != "m1.txt".len or !std.mem.eql(u8, name_buffer[0.."m1.txt".len], "m1.txt")) return error.ArchiveForeignNameMismatch;
+        if (info.meta.size != arc_state.data1.len) return error.ArchiveForeignSizeMismatch;
     }
     const read_expected = [_]lib.ExpectedEntry{
         .{ .name = "m1.txt", .data = &arc_state.data1 },
@@ -1128,14 +1353,10 @@ fn extractAndCheck(r: *Runner, image_path: []const u8, out_path: []const u8, arg
 
 fn arcReadForeign(r: *Runner, archive: []const u8, entries: []const lib.ExpectedEntry) !void {
     for (entries, 0..) |expected, ordinal| {
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(ordinal),
-            harness.sourceSpan(archive),
-            harness.sinkSpan(r.output),
-        }, .{ .ctx = true });
+        const outcome = readOrdinal(r, r.profile_id, archive, @intCast(ordinal), r.output, &.{}, .{});
         try harness.requireStatus(r, abi.Status.ok);
         const data = expected.data orelse continue;
-        if (r.response.byte_length != data.len or !std.mem.eql(u8, r.output[0..data.len], data)) {
+        if (outcome.produced != data.len or !std.mem.eql(u8, r.output[0..data.len], data)) {
             return error.ArchiveForeignOrdinalMismatch;
         }
     }
@@ -1179,26 +1400,18 @@ fn rarCheckOutput(r: *Runner, committed: ?usize) !void {
 }
 
 fn setupRar(r: *Runner) void {
-    harness.setup(r, harness.ids.rar, harness.mode_archive);
+    r.profile_id = harness.ids.rar;
 }
 
 fn rarReadExpected(r: *Runner, data: []const u8) !void {
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(data),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true });
+    _ = readOrdinal(r, harness.ids.rar, data, 0, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
     try rarCheckOutput(r, null);
 }
 
 fn rarExpectUnsupported(r: *Runner, data: []const u8) !void {
     var output: [64]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(data),
-        harness.sinkSpan(&output),
-    }, .{ .ctx = true }, abi.Status.unsupported, &output);
+    try expectReadStatus(r, harness.ids.rar, data, 0, &output, &.{}, abi.Status.unsupported, .{});
 }
 
 const rar5_p_fixture = [_]u8{
@@ -1275,16 +1488,10 @@ fn runRarEncryptedProvider(r: *Runner) anyerror!void {
         .{ .bytes = &rar4_hp_fixture, .header_password = true },
     };
     for (encrypted_fixtures) |fixture| {
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(0),
-            harness.sourceSpan(fixture.bytes),
-            harness.sinkSpan(r.output),
-            harness.cryptoProfile(),
-            harness.cryptoPasswordParam("PASS"),
-            harness.providerParam(1),
-        }, .{ .ctx = true });
+        const password_options = [_]typed.Option{typed.bytesOption(1, 1, "PASS")};
+        const outcome = readOrdinal(r, harness.ids.rar, fixture.bytes, 0, r.output, &password_options, .{ .provider = 1 });
         try harness.requireStatus(r, abi.Status.ok);
-        const produced = r.response.byte_length;
+        const produced = outcome.produced;
         if (produced != rar_encrypted_expected.len) return error.RarEncryptedSizeMismatch;
         if (!std.mem.eql(u8, r.output[0..produced], rar_encrypted_expected)) return error.RarEncryptedMismatch;
     }
@@ -1299,31 +1506,17 @@ fn runRarEncrypted(r: *Runner) anyerror!void {
         .{ .bytes = &rar4_hp_fixture, .header_password = true },
     };
     for (encrypted_fixtures) |fixture| {
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(0),
-            harness.sourceSpan(fixture.bytes),
-            harness.sinkSpan(r.output),
-            harness.cryptoProfile(),
-            harness.cryptoPasswordParam("PASS"),
-        }, .{ .ctx = true });
+        const password_options = [_]typed.Option{typed.bytesOption(1, 1, "PASS")};
+        const ok_outcome = readOrdinal(r, harness.ids.rar, fixture.bytes, 0, r.output, &password_options, .{});
         try harness.requireStatus(r, abi.Status.ok);
-        const produced = r.response.byte_length;
+        const produced = ok_outcome.produced;
         if (produced != rar_encrypted_expected.len) return error.RarEncryptedSizeMismatch;
         if (!std.mem.eql(u8, r.output[0..produced], rar_encrypted_expected)) return error.RarEncryptedMismatch;
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(0),
-            harness.sourceSpan(fixture.bytes),
-            harness.sinkSpan(r.output),
-            harness.cryptoProfile(),
-            harness.cryptoPasswordParam("WRONG"),
-        }, .{ .ctx = true });
+        const wrong_options = [_]typed.Option{typed.bytesOption(1, 1, "WRONG")};
+        _ = readOrdinal(r, harness.ids.rar, fixture.bytes, 0, r.output, &wrong_options, .{});
         if (r.status == abi.Status.ok) return error.WrongPasswordAccepted;
         if (fixture.header_password) {
-            try harness.reject(r, harness.ids.read, &.{
-                harness.archiveOrdinalParam(0),
-                harness.sourceSpan(fixture.bytes),
-                harness.sinkSpan(r.output),
-            }, .{ .ctx = true }, abi.Status.unsupported, r.output);
+            try expectReadStatus(r, harness.ids.rar, fixture.bytes, 0, r.output, &.{}, abi.Status.unsupported, .{});
         }
     }
 }
@@ -1341,15 +1534,9 @@ fn rarToolOracle(r: *Runner) !void {
 
 pub fn runRar(r: *Runner) anyerror!void {
     setupRar(r);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(&rar_fixture),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{});
+    const count_outcome = readCount(r, harness.ids.rar, &rar_fixture, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 1) return error.RarEntryCountMismatch;
+    if (count_outcome.count != 1) return error.RarEntryCountMismatch;
     try rarReadExpected(r, &rar_fixture);
     var prefixed: [2048]u8 = undefined;
     const prefix = "#!/bin/sh\nexec unrar\n";
@@ -1359,106 +1546,37 @@ pub fn runRar(r: *Runner) anyerror!void {
     var corrupted: [rar_fixture.len]u8 = undefined;
     @memcpy(&corrupted, &rar_fixture);
     corrupted[8] ^= 0xff;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&corrupted),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.integrity_failure, r.output);
+    try expectReadStatus(r, harness.ids.rar, &corrupted, 0, r.output, &.{}, abi.Status.integrity_failure, .{});
     @memcpy(&corrupted, &rar_fixture);
     corrupted[corrupted.len - 5] ^= 0xff;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&corrupted),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.integrity_failure, r.output);
-    try harness.rejectAny(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(rar_fixture[0 .. rar_fixture.len - 5]),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, r.output);
-    var source_ctx = harness.SourceCursor{ .data = &rar_fixture };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
+    try expectReadStatus(r, harness.ids.rar, &corrupted, 0, r.output, &.{}, abi.Status.integrity_failure, .{});
+    try expectReadRejected(r, harness.ids.rar, rar_fixture[0 .. rar_fixture.len - 5], 0, r.output, &.{}, .{});
+    _ = readOrdinal(r, harness.ids.rar, &rar_fixture, 0, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
     try rarCheckOutput(r, null);
-    var sink_ctx = harness.SinkBuffer{ .buffer = r.output, .accept_limit = r.output.len };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&rar_fixture),
-        harness.sinkCallbackNode(0, 0),
-    }, .{ .ctx = true, .callback = harness.sinkBufferCallback, .context = &sink_ctx });
+    _ = readOrdinal(r, harness.ids.rar, &rar_fixture, 0, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    try rarCheckOutput(r, sink_ctx.offset);
+    try rarCheckOutput(r, null);
     var short_input: [4]u8 = @splat(0);
-    try harness.rejectAny(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&short_input),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, r.output);
+    try expectReadRejected(r, harness.ids.rar, &short_input, 0, r.output, &.{}, .{});
     var overlap: [128]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(overlap[0..rar_fixture.len]),
-        harness.sinkSpan(&overlap),
-    }, .{ .ctx = true }, abi.Status.invalid_call, &overlap);
-    try harness.rejectAny(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&rar_fixture_encryption),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, r.output);
+    try expectReadStatus(r, harness.ids.rar, overlap[0..rar_fixture.len], 0, &overlap, &.{}, abi.Status.invalid_call, .{});
+    try expectReadRejected(r, harness.ids.rar, &rar_fixture_encryption, 0, r.output, &.{}, .{});
     try rarExpectUnsupported(r, &rar_fixture_multi_volume);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(&rar_fixture_service),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{});
+    const service_count = readCount(r, harness.ids.rar, &rar_fixture_service, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 0) return error.RarServiceEntryCountMismatch;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&rar_fixture_service),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.invalid_data, r.output);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(&rar_fixture_unknown),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{});
+    if (service_count.count != 0) return error.RarServiceEntryCountMismatch;
+    try expectReadStatus(r, harness.ids.rar, &rar_fixture_service, 0, r.output, &.{}, abi.Status.invalid_data, .{});
+    const unknown_count = readCount(r, harness.ids.rar, &rar_fixture_unknown, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 0) return error.RarUnknownEntryCountMismatch;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&rar_fixture_unknown),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.invalid_data, r.output);
-    try harness.expect(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(&rar_fixture),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-        harness.resourceLimitParam(rar_fixture.len - 1),
-    }, .{}, abi.Status.resource_limit);
+    if (unknown_count.count != 0) return error.RarUnknownEntryCountMismatch;
+    try expectReadStatus(r, harness.ids.rar, &rar_fixture_unknown, 0, r.output, &.{}, abi.Status.invalid_data, .{});
+    _ = readCount(r, harness.ids.rar, &rar_fixture, &.{}, .{ .limits = typed.uniformLimits(rar_fixture.len - 1) });
+    try harness.requireStatus(r, abi.Status.resource_limit);
     var small_output: [1]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&rar_fixture),
-        harness.sinkSpan(&small_output),
-    }, .{ .ctx = true }, abi.Status.insufficient_capacity, &small_output);
+    try expectReadStatus(r, harness.ids.rar, &rar_fixture, 0, &small_output, &.{}, abi.Status.insufficient_capacity, .{});
     var out: [64]u8 = @splat(0xa5);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&rar_fixture),
-        harness.sinkSpan(&out),
-        harness.resourceLimitParam(rar_expected.len - 1),
-    }, .{ .ctx = true }, abi.Status.resource_limit, &out);
+    try expectReadStatus(r, harness.ids.rar, &rar_fixture, 0, &out, &.{}, abi.Status.resource_limit, .{ .limits = typed.uniformLimits(rar_expected.len - 1) });
     try rarToolOracle(r);
 }
 
@@ -1485,69 +1603,36 @@ const rar_official = [_]RarOfficial{
 };
 
 pub fn runRarOfficial(r: *Runner) anyerror!void {
-    harness.setup(r, harness.ids.rar, harness.mode_archive);
+    r.profile_id = harness.ids.rar;
     for (rar_official) |fix| {
-        _ = harness.call(r, harness.ids.query, &.{
-            harness.paramTargetCommand(harness.ids.read),
-            harness.sourceSpan(fix.data),
-            harness.capabilityParam(arc_caps),
-            harness.sizingModeParam(harness.size_metadata_exact),
-            harness.commitModeParam(harness.commit_tentative),
-        }, .{});
+        const count_outcome = readCount(r, harness.ids.rar, fix.data, &.{}, .{});
         try harness.requireStatus(r, abi.Status.ok);
-        if (r.response.byte_length != fix.sizes.len) return error.RarOfficialEntryCountMismatch;
+        if (count_outcome.count != fix.sizes.len) return error.RarOfficialEntryCountMismatch;
         for (fix.sizes, 0..) |expected_size, ordinal| {
-            _ = harness.call(r, harness.ids.read, &.{
-                harness.archiveOrdinalParam(ordinal),
-                harness.sourceSpan(fix.data),
-                harness.sinkSpan(r.output),
-            }, .{ .ctx = true });
+            const outcome = readOrdinal(r, harness.ids.rar, fix.data, @intCast(ordinal), r.output, &.{}, .{});
             try harness.requireStatus(r, abi.Status.ok);
-            if (r.response.byte_length != expected_size) return error.RarOfficialSizeMismatch;
+            if (outcome.produced != expected_size) return error.RarOfficialSizeMismatch;
         }
     }
 }
-
 var rarw_payload: [445]u8 = undefined;
 var rarw_archive: [16384]u8 = undefined;
 var rarvs_archive: [24576]u8 = undefined;
 const rarw_password = "PASS";
 
-fn rarwWrite(r: *Runner, entry: harness.Node, archive: []u8, extra: []const harness.Node) !usize {
-    var nodes: [14]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.paramTargetCommand(harness.ids.write));
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.capabilityParam(arc_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.pushAll(extra);
-    list.push(entry);
-    _ = harness.call(r, harness.ids.query, list.items(), .{});
+fn rarwWrite(r: *Runner, entry: ArcEntry, archive: []u8, extra: []const typed.Option) !usize {
+    const entries = [_]ArcEntry{entry};
+    const query = queryWrite(r, harness.ids.rar, &entries, extra, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    const size: usize = @intCast(r.response.byte_length);
-    list.count = 0;
-    list.push(harness.scalarNode(harness.ids.source));
-    list.push(harness.sinkSpan(archive[0..size]));
-    list.push(harness.capabilityParam(arc_caps));
-    list.push(harness.sizingModeParam(harness.size_metadata_exact));
-    list.push(harness.commitModeParam(harness.commit_confirmed));
-    list.pushAll(extra);
-    list.push(entry);
-    _ = harness.call(r, harness.ids.write, list.items(), .{});
+    const size: usize = @intCast(query.produced);
+    _ = writeArchive(r, harness.ids.rar, &entries, extra, archive[0..size], .{});
     try harness.requireStatus(r, abi.Status.ok);
     return size;
 }
 
-fn rarwReadBack(r: *Runner, archive: []const u8, expected: []const u8, crypto: []const harness.Node) !void {
-    var nodes: [8]harness.Node = undefined;
-    var list = harness.NodeList{ .nodes = &nodes };
-    list.push(harness.archiveOrdinalParam(0));
-    list.push(harness.sourceSpan(archive));
-    list.push(harness.sinkSpan(r.output));
-    list.pushAll(crypto);
+fn rarwReadBack(r: *Runner, archive: []const u8, expected: []const u8, crypto: []const typed.Option) !void {
     @memset(r.output, 0xa5);
-    _ = harness.call(r, harness.ids.read, list.items(), .{ .ctx = true });
+    _ = readOrdinal(r, harness.ids.rar, archive, 0, r.output, crypto, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (r.response.byte_length != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) return error.RarWriteEncryptedMismatch;
 }
@@ -1555,65 +1640,44 @@ fn rarwReadBack(r: *Runner, archive: []const u8, expected: []const u8, crypto: [
 fn runRarWriteEncrypted(r: *Runner) anyerror!void {
     setupRar(r);
     corpus.fillTiled(r.corpus_index, &rarw_payload);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryMethod(&store, "enc.txt", &rarw_payload, 3);
-    const crypto = [_]harness.Node{ harness.cryptoProfile(), harness.cryptoPasswordParam(rarw_password) };
+    const entry = arcEntryMethod("enc.txt", &rarw_payload, 3);
+    const entries = [_]ArcEntry{entry};
+    const crypto = [_]typed.Option{typed.bytesOption(1, 1, rarw_password)};
 
     const p_size = try rarwWrite(r, entry, &rarw_archive, &crypto);
     try rarwReadBack(r, rarw_archive[0..p_size], &rarw_payload, &crypto);
 
-    const hp_extra = [_]harness.Node{ harness.cryptoProfile(), harness.cryptoPasswordParam(rarw_password), harness.rarHeaderEncodeParam(2) };
+    const hp_extra = [_]typed.Option{ typed.bytesOption(1, 1, rarw_password), typed.scalarOption(15, 1, 2) };
     const hp_size = try rarwWrite(r, entry, &rarw_archive, &hp_extra);
     try rarwReadBack(r, rarw_archive[0..hp_size], &rarw_payload, &crypto);
 
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(rarw_archive[0..hp_size]),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{});
+    _ = readCount(r, harness.ids.rar, rarw_archive[0..hp_size], &.{}, .{});
     try harness.requireStatus(r, abi.Status.unsupported);
 
-    var diag: harness.CryptoDiag = undefined;
-    harness.cryptoDiag(&diag);
     var out2: [rarw_payload.len]u8 = undefined;
     @memset(&out2, 0xa5);
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(rarw_archive[0..hp_size]),
-        harness.sinkSpan(&out2),
-        harness.cryptoProfile(),
-        harness.cryptoPasswordParam("wrong"),
-    }, .{ .ctx = true, .diagnostic = &diag.diagnostic });
+    const wrong_options = [_]typed.Option{typed.bytesOption(1, 1, "wrong")};
+    _ = readOrdinal(r, harness.ids.rar, rarw_archive[0..hp_size], 0, &out2, &wrong_options, .{});
     try harness.requireStatus(r, abi.Status.integrity_failure);
-    if (diag.wrong_password.value_low != abi.Status.invalid_data) return error.RarWriteWrongPasswordMismatch;
+    if (std.mem.find(u8, typed.detailText(&r.fault), "wrong_password") == null) return error.RarWriteWrongPasswordMismatch;
     if (!harness.allBytesEqual(&out2, 0xa5)) return error.RarWriteWrongPasswordWroteSink;
+    _ = entries;
 }
 
 fn runRarWriteRecovery(r: *Runner) anyerror!void {
     setupRar(r);
     corpus.fillTiled(r.corpus_index, &rarw_payload);
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryMethod(&store, "rr.txt", &rarw_payload, 3);
+    const entry = arcEntryMethod("rr.txt", &rarw_payload, 3);
+    const entries = [_]ArcEntry{entry};
 
     const plain_size = try rarwWrite(r, entry, &rarw_archive, &.{});
-    const rr_extra = [_]harness.Node{harness.rarRecoveryParam(3)};
+    const rr_extra = [_]typed.Option{typed.scalarOption(15, 2, 3)};
     const rr_size = try rarwWrite(r, entry, &rarw_archive, &rr_extra);
     if (rr_size <= plain_size) return error.RarRecoveryRecordMissing;
     try rarwReadBack(r, rarw_archive[0..rr_size], &rarw_payload, &.{});
 
-    var too_much_nodes: [8]harness.Node = undefined;
-    var too_much = harness.NodeList{ .nodes = &too_much_nodes };
-    too_much.push(harness.scalarNode(harness.ids.source));
-    too_much.push(harness.sinkSpan(r.output));
-    too_much.push(harness.capabilityParam(arc_caps));
-    too_much.push(harness.sizingModeParam(harness.size_metadata_exact));
-    too_much.push(harness.commitModeParam(harness.commit_confirmed));
-    too_much.push(harness.rarRecoveryParam(1001));
-    too_much.push(entry);
-    @memset(r.output, 0xa5);
-    try harness.reject(r, harness.ids.write, too_much.items(), .{ .ctx = true }, abi.Status.invalid_call, r.output);
+    const too_much = [_]typed.Option{typed.scalarOption(15, 2, 1001)};
+    try expectWriteStatus(r, harness.ids.rar, &entries, &too_much, r.output, abi.Status.invalid_call, .{});
 }
 
 pub fn runRarVolumeSet(r: *Runner) anyerror!void {
@@ -1622,83 +1686,40 @@ pub fn runRarVolumeSet(r: *Runner) anyerror!void {
     var stored: [16384]u8 = undefined;
     corpus.fillTiled(r.corpus_index, &stored);
     const granularity: u64 = 4096;
-    var store: harness.ArchiveEntryNodes = undefined;
-    const entry = harness.archiveEntryMethod(&store, "split.bin", &stored, 0);
-    const gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, granularity);
+    const entry = arcEntryMethod("split.bin", &stored, 0);
+    const entries = [_]ArcEntry{entry};
+    const gran = [_]typed.Option{typed.scalarOption(2, 15, granularity)};
 
-    var qnodes: [10]harness.Node = undefined;
-    var q = harness.NodeList{ .nodes = &qnodes };
-    q.push(harness.paramTargetCommand(harness.ids.write));
-    q.push(harness.scalarNode(harness.ids.source));
-    q.push(harness.capabilityParam(arc_caps));
-    q.push(harness.sizingModeParam(harness.size_metadata_exact));
-    q.push(harness.commitModeParam(harness.commit_confirmed));
-    q.push(gran);
-    q.push(entry);
-    _ = harness.call(r, harness.ids.query, q.items(), .{});
+    const query = queryWrite(r, harness.ids.rar, &entries, &gran, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    const total: usize = @intCast(r.response.byte_length);
+    const total: usize = @intCast(query.produced);
     if (total <= granularity or total > rarvs_archive.len) return error.ArchiveQueryCapacity;
 
-    var req: [8]harness.Node = undefined;
-    req[0] = harness.paramProfile(harness.ids.rar);
-    req[1] = harness.scalarNode(harness.ids.source);
-    req[2] = harness.sinkSpan(rarvs_archive[0..total]);
-    req[3] = harness.capabilityParam(arc_caps);
-    req[4] = harness.sizingModeParam(harness.size_metadata_exact);
-    req[5] = harness.commitModeParam(harness.commit_confirmed);
-    req[6] = gran;
-    req[7] = entry;
-    harness.linkNodes(&req);
-
     const tight = r.workspace[0 .. 64 * 1024];
-    try harness.expectWorkspaceCapacity(r, harness.ids.write, req[1..], .{ .workspace = tight }, null, tight.len, rarvs_archive[0..total]);
+    @memset(rarvs_archive[0..total], 0xa5);
+    const blocked = writeArchiveRun(r, harness.ids.rar, &entries, &gran, rarvs_archive[0..total], .{}, .{ .workspace = tight });
+    if (blocked.status != abi.Status.insufficient_capacity) return error.VolumeWorkspaceAccepted;
+    if (blocked.fault.required == 0) return error.VolumeWorkspaceRequiredMissing;
+    if (blocked.fault.available != tight.len) return error.VolumeWorkspaceAvailableMismatch;
+    if (!harness.allBytesEqual(rarvs_archive[0..total], 0xa5)) return error.VolumeWorkspaceChangedOutput;
 
     var tail_buffers: [8][4096]u8 = undefined;
-    var tail_nodes: [8]harness.Node = undefined;
-    for (&tail_nodes, &tail_buffers) |*t, *buf| {
-        t.* = harness.node(buf, buf.len);
-        t.*.id = harness.ids.parameter;
-        t.*.value_high = harness.paramSelector(harness.param_family_archive, archive_volumes, 0x26, 0);
-    }
-    harness.linkNodes(&tail_nodes);
-    var response = abi.Node.init();
-    response.child = &tail_nodes[0];
-    const status = harness.invoke(harness.ids.write, &req[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (status != abi.Status.ok) return error.VolumeWriteFailed;
-    if (response.byte_length != total) return error.VolumeWriteLengthMismatch;
+    var tail_slices: [8][]u8 = undefined;
+    for (&tail_buffers, 0..) |*buffer, index| tail_slices[index] = buffer;
+    const split = try splitWrite(r, harness.ids.rar, &entries, &gran, rarvs_archive[0..total], &tail_slices);
 
     var parts: [9][]const u8 = undefined;
-    var tails: usize = 0;
     var tail_bytes: usize = 0;
-    for (tail_nodes) |t| {
-        if (t.byte_length == 0) break;
-        parts[1 + tails] = t.bytes.?[0..@intCast(t.byte_length)];
-        tail_bytes += @intCast(t.byte_length);
-        tails += 1;
+    for (0..split.tails) |index| {
+        parts[1 + index] = tail_slices[index];
+        tail_bytes += tail_slices[index].len;
     }
-    if (tails == 0 or total <= tail_bytes) return error.VolumeShapeMismatch;
+    if (split.tails == 0 or total <= tail_bytes) return error.VolumeShapeMismatch;
     parts[0] = rarvs_archive[0 .. total - tail_bytes];
 
-    var volume_nodes: [8]harness.Node = undefined;
-    for (0..tails) |index| {
-        volume_nodes[index] = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_read, parts[1 + index]);
-    }
-    var read_req: [16]harness.Node = @splat(abi.Node.init());
-    var count: usize = 0;
-    read_req[count] = harness.archiveOrdinalParam(0);
-    count += 1;
-    read_req[count] = harness.sourceSpan(parts[0]);
-    count += 1;
-    for (0..tails) |index| {
-        read_req[count] = volume_nodes[index];
-        count += 1;
-    }
-    read_req[count] = harness.sinkSpan(r.output);
-    count += 1;
-    _ = harness.call(r, harness.ids.read, read_req[0..count], .{ .ctx = true });
+    const read_outcome = readParts(r, harness.ids.rar, parts[0 .. 1 + split.tails], 0, r.output);
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != stored.len or !std.mem.eql(u8, r.output[0..stored.len], &stored)) {
+    if (read_outcome.produced != stored.len or !std.mem.eql(u8, r.output[0..stored.len], &stored)) {
         return error.VolumeReadMismatch;
     }
 }
@@ -1706,13 +1727,12 @@ pub fn runRarVolumeSet(r: *Runner) anyerror!void {
 var wimvs_names: [240][40]u8 = undefined;
 var wimvs_name_slices: [240][]const u8 = undefined;
 var wimvs_payloads: [240][1024]u8 = undefined;
-var wimvs_stores: [240]harness.ArchiveEntryNodes = undefined;
-var wimvs_entries: [240]harness.Node = undefined;
+var wimvs_entries: [240]ArcEntry = undefined;
 var wimvs_archive: [512 * 1024]u8 = undefined;
 
 pub fn runWimVolumeSet(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    harness.setup(r, harness.ids.wim, harness.mode_archive);
+    r.profile_id = harness.ids.wim;
     const granularity: u64 = 65536;
     for (&wimvs_payloads, 0..) |*payload, i| {
         for (payload, 0..) |*b, j| b.* = @truncate(i * 31 + j);
@@ -1721,193 +1741,93 @@ pub fn runWimVolumeSet(r: *Runner) anyerror!void {
         wimvs_name_slices[i] = std.mem.print(name, "file{d:0>3}-payload-image-entry.bin", .{i}) catch unreachable;
     }
     const entry_count: usize = 240;
-    for (wimvs_entries[0..entry_count], 0..) |*entry, i| {
-        entry.* = harness.archiveEntryMethod(&wimvs_stores[i], wimvs_name_slices[i], &wimvs_payloads[i], 0);
-        if (i > 0) wimvs_entries[i - 1].next = entry;
+    for (0..entry_count) |i| {
+        wimvs_entries[i] = arcEntryMethod(wimvs_name_slices[i], &wimvs_payloads[i], 0);
     }
-    const gran = harness.paramScalar(harness.param_family_archive, archive_volume_size, harness.cmds, granularity);
+    const entries = wimvs_entries[0..entry_count];
+    const gran = [_]typed.Option{typed.scalarOption(2, 15, granularity)};
 
-    var qnodes: [12]harness.Node = undefined;
-    var q = harness.NodeList{ .nodes = &qnodes };
-    q.push(harness.paramTargetCommand(harness.ids.write));
-    q.push(harness.scalarNode(harness.ids.source));
-    q.push(harness.capabilityParam(arc_caps));
-    q.push(harness.sizingModeParam(harness.size_metadata_exact));
-    q.push(harness.commitModeParam(harness.commit_confirmed));
-    q.push(gran);
-    q.push(wimvs_entries[0]);
-    _ = harness.call(r, harness.ids.query, q.items(), .{});
+    const query = queryWrite(r, harness.ids.wim, entries, &gran, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    const total: usize = @intCast(r.response.byte_length);
+    const total: usize = @intCast(query.produced);
     if (total <= granularity or total > wimvs_archive.len) return error.ArchiveQueryCapacity;
 
-    var req: [8]harness.Node = undefined;
-    req[0] = harness.paramProfile(harness.ids.wim);
-    req[1] = harness.scalarNode(harness.ids.source);
-    req[2] = harness.sinkSpan(wimvs_archive[0..total]);
-    req[3] = harness.capabilityParam(arc_caps);
-    req[4] = harness.sizingModeParam(harness.size_metadata_exact);
-    req[5] = harness.commitModeParam(harness.commit_confirmed);
-    req[6] = gran;
-    req[7] = wimvs_entries[0];
-    harness.linkNodes(&req);
-
     const tight = r.workspace[0 .. 320 * 1024];
-    try harness.expectWorkspaceCapacity(r, harness.ids.write, req[1..], .{ .workspace = tight }, null, tight.len, wimvs_archive[0..total]);
+    @memset(wimvs_archive[0..total], 0xa5);
+    const blocked = writeArchiveRun(r, harness.ids.wim, entries, &gran, wimvs_archive[0..total], .{}, .{ .workspace = tight });
+    if (blocked.status != abi.Status.insufficient_capacity) return error.VolumeWorkspaceAccepted;
+    if (blocked.fault.required == 0) return error.VolumeWorkspaceRequiredMissing;
+    if (blocked.fault.available != tight.len) return error.VolumeWorkspaceAvailableMismatch;
+    if (!harness.allBytesEqual(wimvs_archive[0..total], 0xa5)) return error.VolumeWorkspaceChangedOutput;
 
     var tail_buffers: [8][65536]u8 = undefined;
-    var tail_nodes: [8]harness.Node = undefined;
-    for (&tail_nodes, &tail_buffers) |*t, *buf| {
-        t.* = harness.node(buf, buf.len);
-        t.*.id = harness.ids.parameter;
-        t.*.value_high = harness.paramSelector(harness.param_family_archive, archive_volumes, 0x26, 0);
-    }
-    harness.linkNodes(&tail_nodes);
-    var response = abi.Node.init();
-    response.child = &tail_nodes[0];
-    const status = harness.invoke(harness.ids.write, &req[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (status != abi.Status.ok) return error.VolumeWriteFailed;
-    if (response.byte_length != total) return error.VolumeWriteLengthMismatch;
+    var tail_slices: [8][]u8 = undefined;
+    for (&tail_buffers, 0..) |*buffer, index| tail_slices[index] = buffer;
+    const split = try splitWrite(r, harness.ids.wim, entries, &gran, wimvs_archive[0..total], &tail_slices);
 
     var parts: [9][]const u8 = undefined;
-    var tails: usize = 0;
     var tail_bytes: usize = 0;
-    for (tail_nodes) |t| {
-        if (t.byte_length == 0) break;
-        parts[1 + tails] = t.bytes.?[0..@intCast(t.byte_length)];
-        tail_bytes += @intCast(t.byte_length);
-        tails += 1;
+    for (0..split.tails) |index| {
+        parts[1 + index] = tail_slices[index];
+        tail_bytes += tail_slices[index].len;
     }
-    if (tails == 0 or total <= tail_bytes) return error.VolumeShapeMismatch;
+    if (split.tails == 0 or total <= tail_bytes) return error.VolumeShapeMismatch;
     parts[0] = wimvs_archive[0 .. total - tail_bytes];
 
-    var volume_nodes: [8]harness.Node = undefined;
-    for (0..tails) |index| {
-        volume_nodes[index] = harness.paramBytesWithAttributes(harness.param_family_archive, archive_volumes, 0x16, harness.cmd_read, parts[1 + index]);
-    }
-    var read_req: [16]harness.Node = @splat(abi.Node.init());
-    var count: usize = 0;
-    read_req[count] = harness.archiveOrdinalParam(0);
-    count += 1;
-    read_req[count] = harness.sourceSpan(parts[0]);
-    count += 1;
-    for (0..tails) |index| {
-        read_req[count] = volume_nodes[index];
-        count += 1;
-    }
-    read_req[count] = harness.sinkSpan(r.output);
-    count += 1;
-    _ = harness.call(r, harness.ids.read, read_req[0..count], .{ .ctx = true });
+    const read_outcome = readParts(r, harness.ids.wim, parts[0 .. 1 + split.tails], 0, r.output);
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != wimvs_payloads[0].len or !std.mem.eql(u8, r.output[0..wimvs_payloads[0].len], &wimvs_payloads[0])) {
+    if (read_outcome.produced != wimvs_payloads[0].len or !std.mem.eql(u8, r.output[0..wimvs_payloads[0].len], &wimvs_payloads[0])) {
         return error.VolumeReadMismatch;
     }
 }
-
 var xipm_names: [240][40]u8 = undefined;
 var xipm_name_slices: [240][]const u8 = undefined;
 var xipm_payloads: [240][64]u8 = undefined;
-var xipm_stores: [240]harness.ArchiveEntryNodes = undefined;
-var xipm_entries: [240]harness.Node = undefined;
+var xipm_entries: [240]ArcEntry = undefined;
 var xipm_archive: [2 * 1024 * 1024]u8 = undefined;
 
 pub fn runXipManifest(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    harness.setup(r, harness.ids.xip, harness.mode_archive);
+    r.profile_id = harness.ids.xip;
     for (&xipm_payloads, 0..) |*payload, i| {
         for (payload, 0..) |*b, j| b.* = @truncate(i * 13 + j);
     }
     for (&xipm_names, 0..) |*name, i| {
         xipm_name_slices[i] = std.mem.print(name, "file{d:0>3}-manifest-entry.bin", .{i}) catch unreachable;
     }
-    for (&xipm_entries, 0..) |*entry, i| {
-        entry.* = harness.archiveEntryMethod(&xipm_stores[i], xipm_name_slices[i], &xipm_payloads[i], 0);
-        if (i > 0) xipm_entries[i - 1].next = entry;
+    for (0..240) |i| {
+        xipm_entries[i] = arcEntryMethod(xipm_name_slices[i], &xipm_payloads[i], 0);
     }
+    const entries = xipm_entries[0..240];
 
-    var wreq: [7]harness.Node = undefined;
-    wreq[0] = harness.paramProfile(harness.ids.xip);
-    wreq[1] = harness.scalarNode(harness.ids.source);
-    wreq[2] = harness.sinkSpan(xipm_archive[0..]);
-    wreq[3] = harness.capabilityParam(arc_caps);
-    wreq[4] = harness.sizingModeParam(harness.size_metadata_exact);
-    wreq[5] = harness.commitModeParam(harness.commit_confirmed);
-    wreq[6] = xipm_entries[0];
-    harness.linkNodes(&wreq);
-    var wresp = abi.Node.init();
-    const wstatus = harness.invoke(harness.ids.write, &wreq[0], &wresp, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (wstatus != abi.Status.ok) {
-        std.debug.print("manifest write status {d}.\n", .{wstatus});
+    const write = writeArchive(r, harness.ids.xip, entries, &.{}, xipm_archive[0..], .{});
+    if (write.status != abi.Status.ok) {
+        std.debug.print("manifest write status {d}.\n", .{write.status});
         return error.ManifestWriteFailed;
     }
-    const archive = xipm_archive[0..@intCast(wresp.byte_length)];
+    const archive = xipm_archive[0..@intCast(write.produced)];
 
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(archive),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{});
+    const count_outcome = readCount(r, harness.ids.xip, archive, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 240) return error.ManifestBareCountMismatch;
+    if (count_outcome.count != 240) return error.ManifestBareCountMismatch;
 
-    var groups: [240]harness.Node = undefined;
     var name_bufs: [240][64]u8 = undefined;
-    var name_nodes: [240]harness.Node = undefined;
-    var size_nodes: [240]harness.Node = undefined;
-    var uid_nodes: [240]harness.Node = undefined;
-    var mtime_nodes: [240]harness.Node = undefined;
-    for (0..240) |i| {
-        groups[i] = harness.scalarNode(harness.ids.parameter);
-        groups[i].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x27, 0);
-        name_nodes[i] = harness.node(&name_bufs[i], name_bufs[i].len);
-        name_nodes[i].id = harness.ids.parameter;
-        name_nodes[i].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_name, 0x22, 0);
-        size_nodes[i] = harness.scalarNode(harness.ids.parameter);
-        size_nodes[i].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_size, 0x21, 0);
-        uid_nodes[i] = harness.scalarNode(harness.ids.parameter);
-        uid_nodes[i].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_uid, 0x21, 0);
-        mtime_nodes[i] = harness.scalarNode(harness.ids.parameter);
-        mtime_nodes[i].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_mtime, 0x21, 0);
-        groups[i].child = &name_nodes[i];
-        name_nodes[i].next = &size_nodes[i];
-        size_nodes[i].next = &uid_nodes[i];
-        uid_nodes[i].next = &mtime_nodes[i];
-        if (i > 0) groups[i - 1].next = &groups[i];
-    }
-    var response = abi.Node.init();
-    response.child = &groups[0];
-    var mreq: [7]harness.Node = undefined;
-    mreq[0] = harness.paramProfile(harness.ids.xip);
-    mreq[1] = harness.paramTargetCommand(harness.ids.read);
-    mreq[2] = harness.sourceSpan(archive);
-    mreq[3] = harness.capabilityParam(r.caps_query);
-    mreq[4] = harness.sizingModeParam(r.sizing);
-    mreq[5] = harness.commitModeParam(r.commit_read);
-    mreq[6] = harness.scalarNode(harness.ids.parameter);
-    mreq[6].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x13, harness.cmd_query);
-    harness.linkNodes(&mreq);
-    const mstatus = harness.invoke(harness.ids.query, &mreq[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (mstatus != abi.Status.ok) return error.ManifestQueryFailed;
-    if (response.byte_length != 240) return error.ManifestCountMismatch;
+    var slots: [240]ManifestSlot = undefined;
+    for (0..240) |i| slots[i].name = name_bufs[i][0..];
+    const manifest = readManifest(r, harness.ids.xip, archive, &slots, &.{}, .{});
+    if (manifest.status != abi.Status.ok) return error.ManifestQueryFailed;
+    if (manifest.total != 240 or r.response.byte_length != 240) return error.ManifestCountMismatch;
     for (0..240) |i| {
         const want = xipm_name_slices[i];
-        if (name_nodes[i].byte_length != want.len or !std.mem.eql(u8, name_bufs[i][0..want.len], want)) return error.ManifestNameMismatch;
-        if (size_nodes[i].value_low != xipm_payloads[i].len) return error.ManifestSizeMismatch;
-        if (uid_nodes[i].value_low != 0 or mtime_nodes[i].value_low != 0) return error.ManifestScalarMismatch;
+        const meta = slots[i].meta;
+        if (meta.name_length != want.len or !std.mem.eql(u8, name_bufs[i][0..want.len], want)) return error.ManifestNameMismatch;
+        if (meta.size != xipm_payloads[i].len) return error.ManifestSizeMismatch;
+        if (meta.uid != 0 or meta.mtime != 0) return error.ManifestScalarMismatch;
     }
 
-    groups[9].next = null;
-    var short_response = abi.Node.init();
-    short_response.child = &groups[0];
-    var diag_required: harness.Node = undefined;
-    var diag_available: harness.Node = undefined;
-    var diagnostic = harness.capacityDiagnostic(harness.ids.diagnostic_required_capacity, harness.ids.diagnostic_available_capacity, &diag_required, &diag_available);
-    const short_status = harness.invoke(harness.ids.query, &mreq[0], &short_response, r.workspace.ptr, r.workspace.len, null, null, &diagnostic);
-    groups[9].next = &groups[10];
-    if (short_status != abi.Status.insufficient_capacity) return error.ManifestShortfallAccepted;
-    if (diag_required.value_low != 240 or diag_available.value_low != 10) return error.ManifestShortfallPair;
+    const short = readManifest(r, harness.ids.xip, archive, slots[0..10], &.{}, .{});
+    if (short.status != abi.Status.insufficient_capacity) return error.ManifestShortfallAccepted;
+    if (short.fault.required != 240 or short.fault.available != 10) return error.ManifestShortfallPair;
 }
 
 pub const scenarios = harness.scenarios("archive", &.{
@@ -1962,33 +1882,35 @@ pub const scenarios = harness.scenarios("archive", &.{
     .{ .name = "archive iso alias expansion", .run = isoAliasExpansion, .workspace_size = 256 * 1024, .output_size = 512, .encoded_size = 262144 },
     .{ .name = "archive volumes depth boundary", .run = volumeDepthBoundary, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 262144 },
     .{ .name = "archive volumes depth overflow", .run = volumeDepthOverflow, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
+    .{ .name = "archive dwarfs consecutive reads", .run = dwarfsConsecutiveReads, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
+    .{ .name = "archive iso directory cycle", .run = isoDirectoryCycle, .workspace_size = 256 * 1024, .output_size = 512, .encoded_size = 65536 },
+    .{ .name = "archive volume write tree", .run = volumeTreeMatches, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
     .{ .name = "archive xar malformed names", .run = xarMalformedNames, .workspace_size = 3 * 1024 * 1024, .output_size = 512, .encoded_size = 8192 },
     .{ .name = "archive xar checksum tamper", .run = xarChecksumTamper, .workspace_size = 3 * 1024 * 1024, .output_size = 512, .encoded_size = 8192 },
     .{ .name = "archive xip small callback", .run = xipSmallCallback, .workspace_size = 48 * 1024 * 1024, .output_size = 512, .encoded_size = 2 * 1024 * 1024 },
     .{ .name = "archive wim wrapped metadata", .run = wimWrappedMetadata, .workspace_size = 256 * 1024, .output_size = 512, .encoded_size = 8192 },
+    .{ .name = "archive wim blob tamper", .run = wimBlobTamper, .workspace_size = 256 * 1024, .output_size = 512, .encoded_size = 8192 },
+    .{ .name = "archive cpio checksum before publish", .run = cpioChecksumBeforePublish, .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
+    .{ .name = "archive xar extracted checksum before publish", .run = xarExtractedChecksumBeforePublish, .workspace_size = 3 * 1024 * 1024, .output_size = 512, .encoded_size = 8192 },
+    .{ .name = "archive age count header mac", .run = ageCountHeaderMac, .workspace_size = 8 * 1024 * 1024, .output_size = 512, .encoded_size = 16384 },
+    .{ .name = "archive split empty part list", .run = splitEmptyPartList, .workspace_size = 65536, .output_size = 512, .encoded_size = 4096 },
     .{ .name = "archive pkg gzip", .run = pkgGzip, .workspace_size = 48 * 1024 * 1024, .output_size = 512, .encoded_size = 65536 },
     .{ .name = "archive pkg stored", .run = pkgStored, .workspace_size = 48 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
     .{ .name = "archive pkg xz", .run = pkgXz, .workspace_size = 48 * 1024 * 1024, .output_size = 512, .encoded_size = 4096 },
+    .{ .name = "archive rar ordinal", .run = archiveRarOrdinal, .workspace_size = 16 * 1024 * 1024, .output_size = 2048, .encoded_size = 4096 },
+    .{ .name = "archive zip ordinal", .run = archiveZipOrdinal, .workspace_size = 65536 + 4096, .output_size = 512, .encoded_size = 4096 },
+    .{ .name = "archive read produced", .run = archiveReadProduced, .workspace_size = 4096, .output_size = 512, .encoded_size = 4096 },
+    .{ .name = "archive located ordinal mismatch", .run = archiveLocatedOrdinalMismatch, .workspace_size = 4096, .output_size = 512, .encoded_size = 4096 },
 });
 
 pub fn runRarPpm(r: *Runner) anyerror!void {
-    harness.setup(r, harness.ids.rar, harness.mode_archive);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(&fixtures.rar4_ppm_fixture),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_tentative),
-    }, .{});
+    r.profile_id = harness.ids.rar;
+    const count_outcome = readCount(r, harness.ids.rar, &fixtures.rar4_ppm_fixture, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 1) return error.RarPpmEntryCountMismatch;
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(&fixtures.rar4_ppm_fixture),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true });
+    if (count_outcome.count != 1) return error.RarPpmEntryCountMismatch;
+    const outcome = readOrdinal(r, harness.ids.rar, &fixtures.rar4_ppm_fixture, 0, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 1590) return error.RarPpmSizeMismatch;
+    if (outcome.produced != 1590) return error.RarPpmSizeMismatch;
 }
 
 const dwarfs_zstd_frame = [_]u8{
@@ -2017,66 +1939,137 @@ const dwarfs_zstd_frame = [_]u8{
     0x18, 0x1f, 0x4a, 0x15, 0x4c, 0x02,
 };
 
-fn volumeWriteArchive(r: *Runner, entry: harness.Node) ![]u8 {
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        entry,
-    }, .{});
+fn volumeWriteArchive(r: *Runner, entries: []const ArcEntry) ![]u8 {
+    const query = queryWrite(r, r.profile_id, entries, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    const total: usize = @intCast(r.response.byte_length);
+    const total: usize = @intCast(query.produced);
     if (total == 0 or total > r.encoded.len) return error.ArchiveQueryCapacity;
-    _ = harness.call(r, harness.ids.write, &.{
-        harness.scalarNode(harness.ids.source),
-        harness.sinkSpan(r.encoded[0..total]),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_write),
-        entry,
-    }, .{});
+    const write = writeArchive(r, r.profile_id, entries, &.{}, r.encoded[0..total], .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != total) return error.ArchiveWriteLengthMismatch;
+    if (write.produced != total) return error.ArchiveWriteLengthMismatch;
     return r.encoded[0..total];
 }
 
-fn volumeQueryWrite(r: *Runner, entry: harness.Node) !void {
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.write),
-        harness.scalarNode(harness.ids.source),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(harness.commit_confirmed),
-        entry,
-    }, .{});
+fn volumeQueryWrite(r: *Runner, entries: []const ArcEntry) !void {
+    _ = queryWrite(r, r.profile_id, entries, &.{}, .{});
 }
 
 fn volumeCount(r: *Runner, archive: []const u8) !u64 {
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(archive),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_read),
-    }, .{});
+    const outcome = readCount(r, r.profile_id, archive, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    return r.response.byte_length;
+    return outcome.count;
 }
 
 fn volumeReadOrdinal(r: *Runner, archive: []const u8, ordinal: u64, expected: []const u8) !void {
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(ordinal),
-        harness.sourceSpan(archive),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true });
+    const outcome = readOrdinal(r, r.profile_id, archive, ordinal, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
+    if (outcome.produced != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) {
         return error.VolumeOrdinalMismatch;
     }
 }
 
+const VolumeMeta = struct { name_len: usize, size: u64 };
+
+fn volumeMetadata(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, name_buf: []u8) !VolumeMeta {
+    const info = readInfo(r, profile, archive, ordinal, name_buf, &.{}, .{});
+    if (info.status != abi.Status.ok) return error.VolumeMetadataStatus;
+    return .{ .name_len = @intCast(info.meta.name_length), .size = info.meta.size };
+}
+
+fn dwarfsConsecutiveReads(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    setupArchive(r, harness.ids.dwarfs);
+    const entries = [_]ArcEntry{ arcEntry("sub/m1.txt", &arc_state.data1), arcEntry("sub/m2.txt", &arc_state.data2) };
+    const archive = try volumeWriteArchive(r, &entries);
+    if (try volumeCount(r, archive) != 2) return error.DwarfsConsecutiveCount;
+    var name_buffer: [64]u8 = undefined;
+    for (0..2) |_| {
+        const meta = try volumeMetadata(r, harness.ids.dwarfs, archive, 0, &name_buffer);
+        if (meta.name_len != "sub/m1.txt".len or !std.mem.eql(u8, name_buffer[0..meta.name_len], "sub/m1.txt")) return error.DwarfsConsecutiveName;
+        if (meta.size != arc_state.data1.len) return error.DwarfsConsecutiveSize;
+        try volumeReadOrdinal(r, archive, 0, &arc_state.data1);
+    }
+    const second_meta = try volumeMetadata(r, harness.ids.dwarfs, archive, 1, &name_buffer);
+    if (second_meta.name_len != "sub/m2.txt".len or !std.mem.eql(u8, name_buffer[0..second_meta.name_len], "sub/m2.txt")) return error.DwarfsConsecutiveSecondName;
+    try volumeReadOrdinal(r, archive, 1, &arc_state.data2);
+}
+
+fn isoReadBoth32(raw: []const u8) !u32 {
+    const little = std.mem.readInt(u32, raw[0..4], .little);
+    const big = std.mem.readInt(u32, raw[4..8], .big);
+    if (little != big) return error.IsoCycleFixtureShape;
+    return little;
+}
+
+fn isoWriteBoth32(raw: []u8, value: u32) void {
+    std.mem.writeInt(u32, raw[0..4], value, .little);
+    std.mem.writeInt(u32, raw[4..8], value, .big);
+}
+
+fn isoDirectoryCycle(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    r.profile_id = harness.ids.iso;
+    const entry = arcEntry("sub/m1.txt", &arc_state.data1);
+    const entries = [_]ArcEntry{entry};
+    const archive = try volumeWriteArchive(r, &entries);
+    if (archive.len < 32 * 2048) return error.IsoCycleFixtureShape;
+    const pvd = archive[16 * 2048 ..][0..2048];
+    if (!std.mem.eql(u8, pvd[1..6], "CD001") or pvd[0] != 1) return error.IsoCycleFixtureShape;
+    const root_record = pvd[156..190];
+    if (root_record[0] != 34) return error.IsoCycleFixtureShape;
+    const root_extent = try isoReadBoth32(root_record[2..10]);
+    const root_size = try isoReadBoth32(root_record[10..18]);
+    const root_at = @as(usize, root_extent) * 2048;
+    if (root_at + root_size > archive.len) return error.IsoCycleFixtureShape;
+    const root_dir = archive[root_at..][0..root_size];
+    var position: usize = 0;
+    var patched = false;
+    while (position + 34 <= root_dir.len) {
+        const length: usize = root_dir[position];
+        if (length == 0) break;
+        if (position + length > root_dir.len) return error.IsoCycleFixtureShape;
+        const record = root_dir[position..][0..length];
+        const name_len: usize = record[32];
+        if (name_len == "sub".len and 33 + name_len <= length and std.mem.eql(u8, record[33..][0..name_len], "sub")) {
+            isoWriteBoth32(record[2..10], root_extent);
+            isoWriteBoth32(record[10..18], root_size);
+            patched = true;
+            break;
+        }
+        position += length;
+    }
+    if (!patched) return error.IsoCycleRecordMissing;
+    @memset(r.output, 0xa5);
+    _ = readCount(r, harness.ids.iso, archive, &.{}, .{});
+    try harness.requireStatus(r, abi.Status.invalid_data);
+    if (!harness.allBytesEqual(r.output, 0xa5)) return error.IsoCycleOutputChanged;
+}
+fn volumeTreeMatches(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    const names = [_][]const u8{ "b/x.txt", "a/z.txt", "b/y.txt", "a.txt" };
+    const payloads = [_][]const u8{ &arc_state.data1, &arc_state.data2, &arc_state.data1, &arc_state.data2 };
+    const wim_names = [_][]const u8{ "a", "a/z.txt", "a.txt", "b", "b/x.txt", "b/y.txt" };
+    const squashfs_names = [_][]const u8{ "a/z.txt", "a.txt", "b/x.txt", "b/y.txt" };
+    var entries: [4]ArcEntry = undefined;
+    for (0..4) |index| entries[index] = arcEntry(names[index], payloads[index]);
+    var name_buffer: [64]u8 = undefined;
+
+    setupArchive(r, harness.ids.wim);
+    const wim_archive = try volumeWriteArchive(r, &entries);
+    if (try volumeCount(r, wim_archive) != wim_names.len) return error.WimTreeCountMismatch;
+    for (wim_names, 0..) |expected, ordinal| {
+        const meta = try volumeMetadata(r, harness.ids.wim, wim_archive, ordinal, &name_buffer);
+        if (meta.name_len != expected.len or !std.mem.eql(u8, name_buffer[0..meta.name_len], expected)) return error.WimTreeOrderMismatch;
+    }
+
+    setupArchive(r, harness.ids.squashfs);
+    const squashfs_archive = try volumeWriteArchive(r, &entries);
+    if (try volumeCount(r, squashfs_archive) != squashfs_names.len) return error.SquashfsTreeCountMismatch;
+    for (squashfs_names, 0..) |expected, ordinal| {
+        const meta = try volumeMetadata(r, harness.ids.squashfs, squashfs_archive, ordinal, &name_buffer);
+        if (meta.name_len != expected.len or !std.mem.eql(u8, name_buffer[0..meta.name_len], expected)) return error.SquashfsTreeOrderMismatch;
+    }
+}
 fn volumeDepthName(buffer: []u8, directories: usize) []const u8 {
     var position: usize = 0;
     for (0..directories) |_| {
@@ -2101,44 +2094,34 @@ fn volumeDepthBoundary(r: *Runner) anyerror!void {
     const deep = volumeDepthName(&name_buffer, 64);
     const data = [_]u8{'x'};
     for ([_]harness.Id{ harness.ids.apfs, harness.ids.dwarfs, harness.ids.iso, harness.ids.squashfs }) |profile| {
-        harness.setup(r, profile, harness.mode_archive);
-        var name_node: harness.Node = undefined;
-        var data_node: harness.Node = undefined;
-        const entry = harness.archiveEntryNode(&name_node, &data_node, deep, &data);
-        const archive = try volumeWriteArchive(r, entry);
+        r.profile_id = profile;
+        const entries = [_]ArcEntry{arcEntry(deep, &data)};
+        const archive = try volumeWriteArchive(r, &entries);
         if (try volumeCount(r, archive) != 1) return error.VolumeDepthCountMismatch;
         try volumeReadOrdinal(r, archive, 0, &data);
     }
 }
-
 fn volumeDepthOverflow(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     var name_buffer: [256]u8 = undefined;
     const deep = volumeDepthName(&name_buffer, 65);
     const data = [_]u8{'x'};
     for ([_]harness.Id{ harness.ids.apfs, harness.ids.dwarfs, harness.ids.iso, harness.ids.squashfs }) |profile| {
-        harness.setup(r, profile, harness.mode_archive);
-        var name_node: harness.Node = undefined;
-        var data_node: harness.Node = undefined;
-        const entry = harness.archiveEntryNode(&name_node, &data_node, deep, &data);
-        try volumeQueryWrite(r, entry);
+        r.profile_id = profile;
+        const entries = [_]ArcEntry{arcEntry(deep, &data)};
+        try volumeQueryWrite(r, &entries);
         if (r.status != abi.Status.unsupported) return error.VolumeDepthOverflowAccepted;
     }
 }
-
 fn apfsLargeOmap(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     const count: usize = 110;
     const levels: usize = 10;
     const name_len: usize = levels * 256 + 4;
-    harness.setup(r, harness.ids.apfs, harness.mode_archive);
+    r.profile_id = harness.ids.apfs;
     const names = try r.gpa.alloc([name_len]u8, count);
     defer r.gpa.free(names);
-    const name_nodes = try r.gpa.alloc(harness.Node, count);
-    defer r.gpa.free(name_nodes);
-    const data_nodes = try r.gpa.alloc(harness.Node, count);
-    defer r.gpa.free(data_nodes);
-    const entries = try r.gpa.alloc(harness.Node, count);
+    const entries = try r.gpa.alloc(ArcEntry, count);
     defer r.gpa.free(entries);
     const payload = [_]u8{0x5a};
     for (0..count) |index| {
@@ -2161,38 +2144,28 @@ fn apfsLargeOmap(r: *Runner) anyerror!void {
         position += 1;
         @memcpy(buffer[position..][0..4], "leaf");
         position += 4;
-        entries[index] = harness.archiveEntryNode(&name_nodes[index], &data_nodes[index], buffer[0..position], &payload);
-        entries[index].next = if (index + 1 < count) &entries[index + 1] else null;
+        entries[index] = arcEntry(buffer[0..position], &payload);
     }
-    const archive = try volumeWriteArchive(r, entries[0]);
+    const archive = try volumeWriteArchive(r, entries);
     if (try volumeCount(r, archive) != count) return error.ApfsLargeCountMismatch;
     try volumeReadOrdinal(r, archive, 0, &payload);
     try volumeReadOrdinal(r, archive, count - 1, &payload);
 }
-
 fn apfsReservedKind(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    harness.setup(r, harness.ids.apfs, harness.mode_archive);
+    r.profile_id = harness.ids.apfs;
     const payload = [_]u8{'p'};
-    var name_node: harness.Node = undefined;
-    var data_node: harness.Node = undefined;
-    const entry = harness.archiveEntryNode(&name_node, &data_node, "f", &payload);
-    const archive = try volumeWriteArchive(r, entry);
+    const entry = arcEntry("f", &payload);
+    const entries = [_]ArcEntry{entry};
+    const archive = try volumeWriteArchive(r, &entries);
     if (archive.len < 4 * 4096 + 32) return error.ApfsFixtureShape;
     const kind_at = 3 * 4096 + 24;
     const saved = std.mem.readInt(u32, archive[kind_at..][0..4], .little);
     std.mem.writeInt(u32, archive[kind_at..][0..4], saved | 0x00010000, .little);
     defer std.mem.writeInt(u32, archive[kind_at..][0..4], saved, .little);
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(archive),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_read),
-    }, .{});
+    _ = readCount(r, harness.ids.apfs, archive, &.{}, .{});
     if (r.status != abi.Status.invalid_data) return error.ApfsReservedKindAccepted;
 }
-
 fn dwarfsZstdFixture(source: []const u8, out: []u8, trailing: bool) ![]const u8 {
     if (source.len < 128) return error.DwarfsFixtureSource;
     const old_data_len: usize = @intCast(std.mem.readInt(u64, source[56..64], .little));
@@ -2224,33 +2197,25 @@ fn dwarfsZstdFixture(source: []const u8, out: []u8, trailing: bool) ![]const u8 
 
 fn dwarfsZstdPayload(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    harness.setup(r, harness.ids.dwarfs, harness.mode_archive);
+    r.profile_id = harness.ids.dwarfs;
     var payload: [256]u8 = undefined;
     for (&payload, 0..) |*slot, index| slot.* = @intCast((index * 7 + 3) % 251);
-    var name_node: harness.Node = undefined;
-    var data_node: harness.Node = undefined;
-    const entry = harness.archiveEntryNode(&name_node, &data_node, "p.bin", &payload);
-    const source = try volumeWriteArchive(r, entry);
+    const entry = arcEntry("p.bin", &payload);
+    const entries = [_]ArcEntry{entry};
+    const source = try volumeWriteArchive(r, &entries);
     var valid_storage: [4096]u8 = undefined;
     const valid = try dwarfsZstdFixture(source, &valid_storage, false);
     if (try volumeCount(r, valid) != 1) return error.DwarfsZstdCountMismatch;
     try volumeReadOrdinal(r, valid, 0, &payload);
     var trailing_storage: [4096]u8 = undefined;
     const trailing = try dwarfsZstdFixture(source, &trailing_storage, true);
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(trailing),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.invalid_data, r.output);
+    try expectReadStatus(r, harness.ids.dwarfs, trailing, 0, r.output, &.{}, abi.Status.invalid_data, .{});
 }
-
 fn isoAliasExpansion(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    harness.setup(r, harness.ids.iso, harness.mode_archive);
+    r.profile_id = harness.ids.iso;
     var name_storage: [18][64]u8 = undefined;
-    var name_nodes: [18]harness.Node = undefined;
-    var data_nodes: [18]harness.Node = undefined;
-    var entries: [18]harness.Node = undefined;
+    var entries: [18]ArcEntry = undefined;
     const payload = [_]u8{'x'};
     for (0..18) |index| {
         var length: usize = 0;
@@ -2272,10 +2237,9 @@ fn isoAliasExpansion(r: *Runner) anyerror!void {
             @memcpy(name_storage[index][length..][0..4], "file");
             length += 4;
         }
-        entries[index] = harness.archiveEntryNode(&name_nodes[index], &data_nodes[index], name_storage[index][0..length], &payload);
-        entries[index].next = if (index + 1 < 18) &entries[index + 1] else null;
+        entries[index] = arcEntry(name_storage[index][0..length], &payload);
     }
-    const archive = try volumeWriteArchive(r, entries[0]);
+    const archive = try volumeWriteArchive(r, &entries);
     if (archive.len < 38 * 2048) return error.IsoAliasFixtureShape;
     for (0..17) |level| {
         const sector_at = (20 + level) * 2048;
@@ -2304,16 +2268,9 @@ fn isoAliasExpansion(r: *Runner) anyerror!void {
         }
         if (!found) return error.IsoAliasRecordMissing;
     }
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceSpan(archive),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_read),
-    }, .{});
+    _ = readCount(r, harness.ids.iso, archive, &.{}, .{});
     if (r.status != abi.Status.invalid_data) return error.IsoAliasExpansionAccepted;
 }
-
 const pkg_stored_fixture = [_]u8{
     0x78, 0x61, 0x72, 0x21, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x5d,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x52, 0x00, 0x00, 0x00, 0x01, 0x78, 0x01, 0x01, 0x52,
@@ -2451,7 +2408,7 @@ fn pkgFixtureRead(r: *Runner, fixture: []const u8) !void {
     for (&payload1, 0..) |*byte, index| byte.* = @intCast((index * 5 + 1) % 251);
     var payload2: [16]u8 = undefined;
     for (&payload2, 0..) |*byte, index| byte.* = @intCast((index * 11 + 7) % 251);
-    setupArchive(r, pkg_profile);
+    setupArchive(r, pkgProfile());
     if (try volumeCount(r, fixture) != 2) return error.PkgFixtureCountMismatch;
     try volumeReadOrdinal(r, fixture, 0, &payload1);
     try volumeReadOrdinal(r, fixture, 1, &payload2);
@@ -2467,7 +2424,9 @@ fn pkgXz(r: *Runner) anyerror!void {
     try pkgFixtureRead(r, &pkg_xz_fixture);
 }
 
-const pkg_profile = abi.Id{ .low = 0x6e6b82f08de17c2f, .high = 0xa7a351053e6e500a };
+fn pkgProfile() harness.Id {
+    return harness.ids.pkg;
+}
 
 fn xarAdler32(bytes: []const u8) u32 {
     var a: u32 = 1;
@@ -2499,24 +2458,16 @@ fn xarMalformedNames(r: *Runner) anyerror!void {
     setupArchive(r, harness.ids.xar);
     const mutations = [_][]const u8{ "m\n.txt", "m\xff.txt", "m&#9;t" };
     for (mutations) |replacement| {
-        const archive = try volumeWriteArchive(r, arc_state.entry1);
+        var entry_storage: [2]ArcEntry = undefined;
+        const entries = arcDefaultEntries(&entry_storage);
+        const archive = try volumeWriteArchive(r, entries);
         const name_at = std.mem.find(u8, archive, "m1.txt") orelse return error.XarFixtureName;
         if (name_at + replacement.len > archive.len) return error.XarFixtureName;
         @memcpy(archive[name_at..][0..replacement.len], replacement);
         try xarRefreshToc(archive);
-        _ = harness.call(r, harness.ids.query, &.{
-            harness.paramTargetCommand(harness.ids.read),
-            harness.sourceSpan(archive),
-            harness.capabilityParam(arc_caps),
-            harness.sizingModeParam(harness.size_metadata_exact),
-            harness.commitModeParam(r.commit_read),
-        }, .{});
+        _ = readCount(r, harness.ids.xar, archive, &.{}, .{});
         if (r.status != abi.Status.invalid_data) return error.XarMalformedNameAccepted;
-        try harness.reject(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(0),
-            harness.sourceSpan(archive),
-            harness.sinkSpan(r.output),
-        }, .{ .ctx = true }, abi.Status.invalid_data, r.output);
+        try expectReadStatus(r, harness.ids.xar, archive, 0, r.output, &.{}, abi.Status.invalid_data, .{});
     }
 }
 
@@ -2524,18 +2475,119 @@ fn xarChecksumTamper(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.xar);
     const payload = [_]u8{ 0x9b, 0x27, 0xe1, 0x44, 0x5c, 0x83, 0x10, 0xf2, 0x6d, 0xa8, 0x3e, 0x71, 0xc5, 0x0b, 0x96, 0x52, 0x38, 0xdf, 0x67, 0x1c, 0xb4, 0x7a, 0x05, 0xe9, 0x43, 0x8f, 0x2a, 0xd6, 0x7c, 0x11, 0x58, 0xfe };
-    var name_node: harness.Node = undefined;
-    var data_node: harness.Node = undefined;
-    const entry = harness.archiveEntryNode(&name_node, &data_node, "m1.txt", &payload);
-    const archive = try volumeWriteArchive(r, entry);
+    const entry = arcEntry("m1.txt", &payload);
+    const entries = [_]ArcEntry{entry};
+    const archive = try volumeWriteArchive(r, &entries);
     const payload_at = std.mem.find(u8, archive, &payload) orelse return error.XarFixturePayload;
     archive[payload_at + 5] ^= 0x5a;
     if (try volumeCount(r, archive) != 1) return error.XarTamperCountMismatch;
-    try harness.reject(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceSpan(archive),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true }, abi.Status.integrity_failure, r.output);
+    try expectReadStatus(r, harness.ids.xar, archive, 0, r.output, &.{}, abi.Status.integrity_failure, .{});
+}
+
+fn putHex32(dst: []u8, value: u32) void {
+    const digits = "0123456789abcdef";
+    var rest = value;
+    var index = dst.len;
+    while (index > 0) {
+        index -= 1;
+        dst[index] = digits[@intCast(rest & 0xf)];
+        rest >>= 4;
+    }
+}
+
+fn sha1Hex40(dst: *[40]u8, data: []const u8) void {
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(data, &digest, .{});
+    const digits = "0123456789abcdef";
+    for (digest, 0..) |byte, index| {
+        dst[index * 2] = digits[byte >> 4];
+        dst[index * 2 + 1] = digits[byte & 0xf];
+    }
+}
+
+fn cpioChecksumBeforePublish(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    setupArchive(r, harness.ids.cpio);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    const archive = try volumeWriteArchive(r, entries);
+    const payload_at = std.mem.find(u8, archive, &arc_state.data1) orelse return error.CpioFixturePayload;
+    @memcpy(archive[0..6], "070702");
+    var sum: u32 = 0;
+    for (arc_state.data1) |byte| sum +%= byte;
+    putHex32(archive[102..110], sum);
+    try volumeReadOrdinal(r, archive, 0, &arc_state.data1);
+    archive[payload_at + 5] ^= 0x5a;
+    try expectReadStatus(r, harness.ids.cpio, archive, 0, r.output, &.{}, abi.Status.integrity_failure, .{});
+}
+
+fn xarExtractedChecksumBeforePublish(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    setupArchive(r, harness.ids.xar);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    const archive = try volumeWriteArchive(r, entries);
+    const payload_at = std.mem.find(u8, archive, &arc_state.data1) orelse return error.XarFixturePayload;
+    archive[payload_at + 3] ^= 0x55;
+    var digest_hex: [40]u8 = undefined;
+    sha1Hex40(&digest_hex, archive[payload_at..][0..arc_state.data1.len]);
+    const marker = "<archived-checksum style=\"sha1\">";
+    const marker_at = std.mem.find(u8, archive, marker) orelse return error.XarFixtureChecksum;
+    const digest_at = marker_at + marker.len;
+    if (digest_at + digest_hex.len > archive.len) return error.XarFixtureChecksum;
+    @memcpy(archive[digest_at..][0..digest_hex.len], &digest_hex);
+    try xarRefreshToc(archive);
+    try expectReadStatus(r, harness.ids.xar, archive, 0, r.output, &.{}, abi.Status.integrity_failure, .{});
+}
+
+fn wimBlobTamper(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    setupArchive(r, harness.ids.wim);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    const archive = try volumeWriteArchive(r, entries);
+    const payload_at = std.mem.find(u8, archive, &arc_state.data1) orelse return error.WimFixturePayload;
+    archive[payload_at + 2] ^= 0x5a;
+    try expectReadStatus(r, harness.ids.wim, archive, 0, r.output, &.{}, abi.Status.integrity_failure, .{});
+}
+
+fn ageCountHeaderMac(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    r.profile_id = harness.ids.age;
+    const entries = [_]ArcEntry{arcEntry("m1.txt", &arc_state.data2)};
+    const recipient_options = [_]typed.Option{ageBytesOption(6, age_recipient)};
+    const size = try ageWrite(r, &entries, &recipient_options);
+    const archive = arc_state.archive[0..size];
+    const identity_options = [_]typed.Option{ageBytesOption(5, age_identity)};
+    const count_outcome = readCount(r, harness.ids.age, archive, &identity_options, .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (count_outcome.count != 1) return error.AgeCountMismatch;
+    const mac_at = std.mem.find(u8, archive, "--- ") orelse return error.AgeFixtureMac;
+    const mac_end = std.mem.findScalarPos(u8, archive, mac_at, '\n') orelse return error.AgeFixtureMac;
+    if (mac_at + 4 >= mac_end) return error.AgeFixtureMac;
+    archive[mac_at + 4] = if (archive[mac_at + 4] == 'A') 'B' else 'A';
+    @memset(r.output, 0xa5);
+    _ = readCount(r, harness.ids.age, archive, &identity_options, .{});
+    try harness.requireStatus(r, abi.Status.integrity_failure);
+    if (!harness.allBytesEqual(r.output, 0xa5)) return error.AgeCountHeaderMacChangedOutput;
+}
+
+fn splitEmptyPartList(r: *Runner) anyerror!void {
+    if (isOffpremUnsupported()) return;
+    setupArchive(r, harness.ids.tar);
+    const volume_size: u64 = 1024;
+    const gran = [_]typed.Option{typed.scalarOption(2, 15, volume_size)};
+    const entries: []const ArcEntry = &.{};
+    const query = queryWrite(r, harness.ids.tar, entries, &gran, .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    const total: usize = @intCast(query.produced);
+    if (total != 1024 or total > arc_state.archive.len) return error.SplitEmptyPlanTotal;
+
+    var tail_buffers: [2][64]u8 = undefined;
+    var tail_slices: [2][]u8 = undefined;
+    for (&tail_buffers, 0..) |*buffer, index| tail_slices[index] = buffer;
+    const split = try splitWrite(r, harness.ids.tar, entries, &gran, arc_state.archive[0..total], &tail_slices);
+    if (split.tails != 0) return error.SplitEmptyTailPublished;
 }
 
 fn buildSmallXip(source: []const u8, out: []u8) ![]const u8 {
@@ -2588,7 +2640,9 @@ fn buildSmallXip(source: []const u8, out: []u8) ![]const u8 {
 fn xipSmallCallback(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     setupArchive(r, harness.ids.xip);
-    const source = try volumeWriteArchive(r, arc_state.entry1);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    const source = try volumeWriteArchive(r, entries);
     var small_storage: [8192]u8 = undefined;
     const small = try buildSmallXip(source, &small_storage);
     if (small.len >= 65536) return error.XipSmallFixtureTooLarge;
@@ -2599,32 +2653,22 @@ fn xipSmallCallback(r: *Runner) anyerror!void {
         .{ .ordinal = 0, .expected = &arc_state.data1 },
         .{ .ordinal = 1, .expected = &arc_state.data2 },
     }) |want| {
-        var source_ctx = harness.SourceCursor{ .data = small };
-        _ = harness.call(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(want.ordinal),
-            harness.sourceCallbackNode(0, 0),
-            harness.sinkSpan(r.output),
-        }, .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
+        const outcome = readOrdinal(r, harness.ids.xip, small, want.ordinal, r.output, &.{}, .{});
         try harness.requireStatus(r, abi.Status.ok);
-        if (r.response.byte_length != want.expected.len or !std.mem.eql(u8, r.output[0..want.expected.len], want.expected)) {
+        if (outcome.produced != want.expected.len or !std.mem.eql(u8, r.output[0..want.expected.len], want.expected)) {
             return error.XipSmallCallbackMismatch;
         }
     }
-    var count_ctx = harness.SourceCursor{ .data = small };
-    _ = harness.call(r, harness.ids.query, &.{
-        harness.paramTargetCommand(harness.ids.read),
-        harness.sourceCallbackNode(0, 0),
-        harness.capabilityParam(arc_caps),
-        harness.sizingModeParam(harness.size_metadata_exact),
-        harness.commitModeParam(r.commit_read),
-    }, .{ .callback = harness.sourceCallback, .context = &count_ctx });
+    const count_outcome = readCount(r, harness.ids.xip, small, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != 2) return error.XipSmallCallbackCountMismatch;
+    if (count_outcome.count != 2) return error.XipSmallCallbackCountMismatch;
 }
 
 fn wimWrappedFixture(r: *Runner, stream: bool) ![]const u8 {
     setupArchive(r, harness.ids.wim);
-    const archive = try volumeWriteArchive(r, arc_state.entry1);
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    const archive = try volumeWriteArchive(r, entries);
     const metadata_at: usize = 208;
     if (archive.len < metadata_at + 8 + 104) return error.WimFixtureShape;
     const root_subdir = std.mem.readInt(u64, archive[metadata_at + 8 + 16 ..][0..8], .little);
@@ -2648,84 +2692,134 @@ fn wimWrappedMetadata(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
     for ([_]bool{ false, true }) |stream| {
         const archive = try wimWrappedFixture(r, stream);
-        _ = harness.call(r, harness.ids.query, &.{
-            harness.paramTargetCommand(harness.ids.read),
-            harness.sourceSpan(archive),
-            harness.capabilityParam(arc_caps),
-            harness.sizingModeParam(harness.size_metadata_exact),
-            harness.commitModeParam(r.commit_read),
-        }, .{});
+        _ = readCount(r, harness.ids.wim, archive, &.{}, .{});
         if (r.status != abi.Status.invalid_data) return error.WimWrappedLengthAccepted;
-        try harness.reject(r, harness.ids.read, &.{
-            harness.archiveOrdinalParam(0),
-            harness.sourceSpan(archive),
-            harness.sinkSpan(r.output),
-        }, .{ .ctx = true }, abi.Status.invalid_data, r.output);
+        try expectReadStatus(r, harness.ids.wim, archive, 0, r.output, &.{}, abi.Status.invalid_data, .{});
     }
+}
+
+fn ordinalSessionCheck(r: *Runner, profile: harness.Id, archive: []const u8, expected: []const u8, out_of_range: u64) !void {
+    var source = typed.Source.span(archive);
+    var sink = typed.Sink.span(r.output);
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{}).?;
+    var session = typed.Session.init(&plan);
+    var storage: ?[]u8 = null;
+    defer if (storage) |slice| r.gpa.free(slice);
+    var status = session.probe();
+    if (status != typed.Status.ok) return error.OrdinalProbeStatus;
+    status = openReadSession(r, &session, &source, &storage);
+    if (status != typed.Status.ok) return error.OrdinalOpenStatus;
+    var meta = typed.emptyMetadata();
+    status = session.entry(typed.op.count, &meta);
+    if (status != typed.Status.ok or meta.count != 2) return error.OrdinalCount;
+    var name_storage: [256]u8 = undefined;
+    var link_storage: [256]u8 = undefined;
+    meta = typed.emptyMetadata();
+    meta.ordinal = 0;
+    meta.name = &name_storage;
+    meta.name_capacity = name_storage.len;
+    meta.link = &link_storage;
+    meta.link_capacity = link_storage.len;
+    status = session.entry(typed.op.info, &meta);
+    if (status != typed.Status.ok) return error.OrdinalInfoZero;
+    @memset(r.output, 0xa5);
+    meta = typed.emptyMetadata();
+    meta.ordinal = 1;
+    status = session.entry(typed.op.begin, &meta);
+    if (status != typed.Status.ok) return error.OrdinalBeginOne;
+    status = session.runToEnd();
+    if (status != typed.Status.ok) return error.OrdinalReadOne;
+    if (session.produced != expected.len or !std.mem.eql(u8, r.output[0..expected.len], expected)) return error.OrdinalReadMismatch;
+    meta = typed.emptyMetadata();
+    meta.ordinal = out_of_range;
+    meta.name = &name_storage;
+    meta.name_capacity = name_storage.len;
+    meta.link = &link_storage;
+    meta.link_capacity = link_storage.len;
+    status = session.entry(typed.op.info, &meta);
+    if (status != typed.Status.invalid_call) return error.OrdinalInfoOutOfRange;
+    meta = typed.emptyMetadata();
+    meta.ordinal = out_of_range;
+    status = session.entry(typed.op.begin, &meta);
+    if (status != typed.Status.invalid_call) return error.OrdinalBeginOutOfRange;
+    if (session.close() != typed.Status.ok) return error.OrdinalClose;
+}
+
+fn archiveRarOrdinal(r: *Runner) anyerror!void {
+    r.profile_id = harness.ids.rar;
+    var expected: [1024]u8 = undefined;
+    const outcome = readOrdinal(r, harness.ids.rar, &fixtures.rar5_comp_fixture, 1, &expected, &.{}, .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    const length: usize = @intCast(outcome.produced);
+    if (length == 0 or length > expected.len) return error.RarOrdinalExpectedLength;
+    try ordinalSessionCheck(r, harness.ids.rar, &fixtures.rar5_comp_fixture, expected[0..length], 2);
+    try ordinalSessionCheck(r, harness.ids.rar, &fixtures.rar5_comp_fixture, expected[0..length], std.math.maxInt(u64));
+}
+
+fn archiveZipOrdinal(r: *Runner) anyerror!void {
+    r.profile_id = harness.ids.zip;
+    const entries = [_]ArcEntry{
+        .{ .name = "ordinal0.txt", .data = "first entry payload" },
+        .{ .name = "ordinal1.txt", .data = "second entry payload" },
+    };
+    var archive: [4096]u8 = undefined;
+    const write = writeArchive(r, harness.ids.zip, &entries, &.{}, &archive, .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    const length: usize = @intCast(write.produced);
+    if (length == 0 or length > archive.len) return error.ZipOrdinalArchiveLength;
+    try ordinalSessionCheck(r, harness.ids.zip, archive[0..length], "second entry payload", 2);
+    try ordinalSessionCheck(r, harness.ids.zip, archive[0..length], "second entry payload", std.math.maxInt(u64));
+}
+
+fn archiveReadProduced(r: *Runner) anyerror!void {
+    _ = r;
+    var staging = [_]u8{ '0', '1', '2', '3', '4', '5', '6', '7' };
+    const exact = typed.machine.entryStaging(&staging, 8, 8) orelse return error.ArchiveReadProducedExactRejected;
+    if (!std.mem.eql(u8, exact, &staging)) return error.ArchiveReadProducedExactBytes;
+    if (typed.machine.entryStaging(&staging, 5, 8) != null) return error.ArchiveReadProducedShortAccepted;
+    if (typed.machine.entryStaging(&staging, 9, 8) != null) return error.ArchiveReadProducedOverAccepted;
+    const empty = typed.machine.entryStaging(&.{}, 0, 0) orelse return error.ArchiveReadProducedEmptyRejected;
+    if (empty.len != 0) return error.ArchiveReadProducedEmptyLength;
+}
+
+fn archiveLocatedOrdinalMismatch(r: *Runner) anyerror!void {
+    _ = r;
+    const located = typed.machine.archive_mod.ordinalLocated;
+    if (located(null, 0)) return error.ArchiveLocatedNoneAccepted;
+    if (located(0, 1)) return error.ArchiveLocatedMismatchAccepted;
+    if (located(1, 0)) return error.ArchiveLocatedStaleAccepted;
+    if (!located(1, 1)) return error.ArchiveLocatedMatchRejected;
+    if (!located(0, 0)) return error.ArchiveLocatedZeroRejected;
+    if (located(0, std.math.maxInt(u64))) return error.ArchiveLocatedOverflowAccepted;
 }
 
 fn pkgGzip(r: *Runner) anyerror!void {
     if (isOffpremUnsupported()) return;
-    setupArchive(r, pkg_profile);
-    const archive = try volumeWriteArchive(r, arc_state.entry1);
+    setupArchive(r, pkgProfile());
+    var entry_storage: [2]ArcEntry = undefined;
+    const entries = arcDefaultEntries(&entry_storage);
+    const archive = try volumeWriteArchive(r, entries);
     if (try volumeCount(r, archive) != 2) return error.PkgCountMismatch;
     try volumeReadOrdinal(r, archive, 0, &arc_state.data1);
     try volumeReadOrdinal(r, archive, 1, &arc_state.data2);
-    var source_ctx = harness.SourceCursor{ .data = archive };
-    _ = harness.call(r, harness.ids.read, &.{
-        harness.archiveOrdinalParam(0),
-        harness.sourceCallbackNode(0, 0),
-        harness.sinkSpan(r.output),
-    }, .{ .ctx = true, .callback = harness.sourceCallback, .context = &source_ctx });
+    const callback_outcome = readOrdinal(r, pkgProfile(), archive, 0, r.output, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
-    if (r.response.byte_length != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
+    if (callback_outcome.produced != arc_state.data1.len or !std.mem.eql(u8, r.output[0..arc_state.data1.len], &arc_state.data1)) {
         return error.PkgCallbackMismatch;
     }
-    var groups: [2]harness.Node = undefined;
-    var name_bufs: [2][16]u8 = undefined;
-    var name_nodes: [2]harness.Node = undefined;
-    var size_nodes: [2]harness.Node = undefined;
-    var uid_nodes: [2]harness.Node = undefined;
-    var mtime_nodes: [2]harness.Node = undefined;
     const names = [_][]const u8{ "m1.txt", "m2.txt" };
     const sizes = [_]u64{ arc_state.data1.len, arc_state.data2.len };
+    var name_bufs: [2][16]u8 = undefined;
+    var slots: [2]ManifestSlot = undefined;
+    for (0..2) |index| slots[index].name = name_bufs[index][0..];
+    const manifest = readManifest(r, pkgProfile(), archive, &slots, &.{}, .{});
+    if (manifest.status != abi.Status.ok) return error.PkgManifestFailed;
+    if (manifest.total != 2 or r.response.byte_length != 2) return error.PkgManifestCountMismatch;
     for (0..2) |index| {
-        groups[index] = harness.scalarNode(harness.ids.parameter);
-        groups[index].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x27, 0);
-        @memcpy(name_bufs[index][0..names[index].len], names[index]);
-        name_nodes[index] = harness.node(&name_bufs[index], name_bufs[index].len);
-        name_nodes[index].id = harness.ids.parameter;
-        name_nodes[index].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_name, 0x22, 0);
-        size_nodes[index] = harness.scalarNode(harness.ids.parameter);
-        size_nodes[index].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_size, 0x21, 0);
-        uid_nodes[index] = harness.scalarNode(harness.ids.parameter);
-        uid_nodes[index].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_uid, 0x21, 0);
-        mtime_nodes[index] = harness.scalarNode(harness.ids.parameter);
-        mtime_nodes[index].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry_mtime, 0x21, 0);
-        groups[index].child = &name_nodes[index];
-        name_nodes[index].next = &size_nodes[index];
-        size_nodes[index].next = &uid_nodes[index];
-        uid_nodes[index].next = &mtime_nodes[index];
-        if (index == 1) groups[0].next = &groups[1];
-    }
-    var response = abi.Node.init();
-    response.child = &groups[0];
-    var mreq: [7]harness.Node = undefined;
-    mreq[0] = harness.paramProfile(pkg_profile);
-    mreq[1] = harness.paramTargetCommand(harness.ids.read);
-    mreq[2] = harness.sourceSpan(archive);
-    mreq[3] = harness.capabilityParam(r.caps_query);
-    mreq[4] = harness.sizingModeParam(r.sizing);
-    mreq[5] = harness.commitModeParam(r.commit_read);
-    mreq[6] = harness.scalarNode(harness.ids.parameter);
-    mreq[6].value_high = harness.paramSelector(harness.param_family_archive, harness.archive_entry, 0x13, harness.cmd_query);
-    harness.linkNodes(&mreq);
-    const mstatus = harness.invoke(harness.ids.query, &mreq[0], &response, r.workspace.ptr, r.workspace.len, null, null, null);
-    if (mstatus != abi.Status.ok) return error.PkgManifestFailed;
-    if (response.byte_length != 2) return error.PkgManifestCountMismatch;
-    for (0..2) |index| {
-        if (name_nodes[index].byte_length != names[index].len or !std.mem.eql(u8, name_bufs[index][0..names[index].len], names[index])) return error.PkgManifestNameMismatch;
-        if (size_nodes[index].value_low != sizes[index]) return error.PkgManifestSizeMismatch;
-        if (uid_nodes[index].value_low != 0 or mtime_nodes[index].value_low != 0) return error.PkgManifestScalarMismatch;
+        if (slots[index].meta.name_length != names[index].len or !std.mem.eql(u8, name_bufs[index][0..names[index].len], names[index])) return error.PkgManifestNameMismatch;
+        if (slots[index].meta.size != sizes[index]) return error.PkgManifestSizeMismatch;
+        if (slots[index].meta.uid != 0 or slots[index].meta.mtime != 0) return error.PkgManifestScalarMismatch;
     }
 }

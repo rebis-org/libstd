@@ -1,11 +1,12 @@
 #include "sevenzip/map.h"
 
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include <new>
+#include <utility>
 
 #include "Common/MyInitGuid.h"
 
@@ -30,22 +31,22 @@ DEFINE_GUID(IID_IUnknown, 0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 namespace
 {
 
-const unsigned kAlgorithmDefault = 0xFFFFFFFFu;
+const unsigned kAlgorithmDefault = 0xFFFFFFFFU;
 
 const size_t kMaxProperties = 6;
 
 struct Entry {
 	UString name;
-	const Byte *data;
-	size_t size;
-	bool is_dir;
+	const Byte *data = nullptr;
+	size_t size = 0;
+	bool is_dir = false;
 };
 
 struct Sink {
 	enum class Failure : unsigned char {
-		none,
-		capacity,
-		memory
+		kNone,
+		kCapacity,
+		kMemory,
 	};
 
 	Byte *data;
@@ -56,13 +57,18 @@ struct Sink {
 
 	static Sink bounded(void *buffer, size_t size)
 	{
-		return Sink{ static_cast<Byte *>(buffer), size, 0, false,
-			     Failure::none };
+		return Sink{
+			static_cast<Byte *>(buffer),
+			size,
+			0,
+			false,
+			Failure::kNone,
+		};
 	}
 
 	static Sink growing(Byte *buffer, size_t size)
 	{
-		return Sink{ buffer, size, 0, true, Failure::none };
+		return Sink{ buffer, size, 0, true, Failure::kNone };
 	}
 
 	bool reserve(UInt64 needed)
@@ -71,24 +77,25 @@ struct Sink {
 			return true;
 		}
 		if (!grow) {
-			failure = Failure::capacity;
+			failure = Failure::kCapacity;
 			return false;
 		}
 		if (needed > static_cast<UInt64>(SIZE_MAX)) {
-			failure = Failure::memory;
+			failure = Failure::kMemory;
 			return false;
 		}
-		size_t grown = capacity == 0 ? 64 * 1024 : capacity;
+		size_t grown = capacity == 0 ? static_cast<size_t>(64) * 1024 :
+					       capacity;
 		while (grown < static_cast<size_t>(needed)) {
 			if (grown > SIZE_MAX / 2) {
-				failure = Failure::memory;
+				failure = Failure::kMemory;
 				return false;
 			}
 			grown *= 2;
 		}
 		Byte *larger = static_cast<Byte *>(realloc(data, grown));
-		if (larger == NULL) {
-			failure = Failure::memory;
+		if (larger == nullptr) {
+			failure = Failure::kMemory;
 			return false;
 		}
 		data = larger;
@@ -122,20 +129,20 @@ const CodecName kFilters[] = {
 };
 
 template <size_t N>
-const wchar_t *codecName(const CodecName (&table)[N], unsigned id)
+const wchar_t *codec_name(const CodecName (&table)[N], unsigned codec_id)
 {
 	for (const CodecName &codec : table) {
-		if (codec.id == id) {
+		if (codec.id == codec_id) {
 			return codec.name;
 		}
 	}
-	return NULL;
+	return nullptr;
 }
 
-template <typename F> HRESULT guardedCom(F &&body) noexcept
+template <typename F> HRESULT guarded_com(F &&body) noexcept
 {
 	try {
-		return body();
+		return std::forward<F>(body)();
 	} catch (const std::bad_alloc &) {
 		return E_OUTOFMEMORY;
 	} catch (...) {
@@ -147,14 +154,14 @@ template <typename F> HRESULT guardedCom(F &&body) noexcept
 
 struct Stdk7zWriter {
 	CObjectVector<Entry> entries;
-	Stdk7zWriterOptions options;
-	const wchar_t *method_name;
-	const wchar_t *filter_name;
-	Byte *measure_data;
-	size_t measure_capacity;
-	size_t measured_length;
-	bool measured;
-	bool abort;
+	Stdk7zWriterOptions options{};
+	const wchar_t *method_name = nullptr;
+	const wchar_t *filter_name = nullptr;
+	Byte *measure_data = nullptr;
+	size_t measure_capacity = 0;
+	size_t measured_length = 0;
+	bool measured = false;
+	bool abort = false;
 };
 
 namespace
@@ -169,65 +176,68 @@ class CWriterStream Z7_final : public IOutStream, public CMyUnknownImp {
 	Z7_COM_QI_END
 	Z7_COM_ADDREF_RELEASE
 	// NOLINTEND
-	Sink *sink_;
-	UInt64 position_;
+	Sink *sink;
+	UInt64 position{ 0 };
 
     public:
-	CWriterStream(Sink *sink)
-		: sink_(sink)
-		, position_(0)
+	explicit CWriterStream(Sink *sink)
+		: sink(sink)
+
 	{
 	}
 
 	Z7_COM7F_IMF(Write(const void *data, UInt32 size,
-			   UInt32 *processedSize))
+			   UInt32 *processed_size))
 	Z7_override
 	{
-		if (processedSize != NULL) {
-			*processedSize = 0;
+		if (processed_size != nullptr) {
+			*processed_size = 0;
 		}
 		if (size == 0) {
 			return S_OK;
 		}
-		if (position_ > UINT64_MAX - size) {
-			sink_->failure = Sink::Failure::memory;
+		if (position > UINT64_MAX - size) {
+			sink->failure = Sink::Failure::kMemory;
 			return E_OUTOFMEMORY;
 		}
-		const UInt64 end = position_ + size;
-		if (!sink_->reserve(end)) {
+		const UInt64 end = position + size;
+		if (!sink->reserve(end)) {
 			return E_OUTOFMEMORY;
 		}
-		if (data != NULL) {
-			memcpy(sink_->data + static_cast<size_t>(position_),
-			       data, size);
+		if (data != nullptr) {
+			memcpy(sink->data + static_cast<size_t>(position), data,
+			       size);
 		}
-		position_ = end;
-		if (position_ > sink_->length) {
-			sink_->length = static_cast<size_t>(position_);
+		position = end;
+		if (position > sink->length) {
+			sink->length = static_cast<size_t>(position);
 		}
-		if (processedSize != NULL) {
-			*processedSize = size;
+		if (processed_size != nullptr) {
+			*processed_size = size;
 		}
 		return S_OK;
 	}
 
-	Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition))
+	Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seek_origin,
+			  UInt64 *new_position))
 	Z7_override
 	{
+		// NOLINTNEXTLINE(cppcoreguidelines-init-variables)
 		UInt64 base;
-		switch (seekOrigin) {
+		switch (seek_origin) {
 		case STREAM_SEEK_SET:
 			base = 0;
 			break;
 		case STREAM_SEEK_CUR:
-			base = position_;
+			base = position;
 			break;
 		case STREAM_SEEK_END:
-			base = sink_->length;
+			base = sink->length;
 			break;
 		default:
 			return E_INVALIDARG;
 		}
+		// NOLINTNEXTLINE(cppcoreguidelines-init-variables)
 		UInt64 target;
 		if (offset < 0) {
 			const UInt64 back =
@@ -237,28 +247,28 @@ class CWriterStream Z7_final : public IOutStream, public CMyUnknownImp {
 			}
 			target = base - back;
 		} else {
-			const UInt64 forward = static_cast<UInt64>(offset);
+			const auto forward = static_cast<UInt64>(offset);
 			if (forward > UINT64_MAX - base) {
 				return E_INVALIDARG;
 			}
 			target = base + forward;
 		}
-		position_ = target;
-		if (newPosition != NULL) {
-			*newPosition = position_;
+		position = target;
+		if (new_position != nullptr) {
+			*new_position = position;
 		}
 		return S_OK;
 	}
 
-	Z7_COM7F_IMF(SetSize(UInt64 newSize)) Z7_override
+	Z7_COM7F_IMF(SetSize(UInt64 new_size)) Z7_override
 	{
-		if (!sink_->grow) {
+		if (!sink->grow) {
 			return E_NOTIMPL;
 		}
-		if (!sink_->reserve(newSize)) {
+		if (!sink->reserve(new_size)) {
 			return E_OUTOFMEMORY;
 		}
-		sink_->length = static_cast<size_t>(newSize);
+		sink->length = static_cast<size_t>(new_size);
 		return S_OK;
 	}
 };
@@ -272,36 +282,36 @@ class CWriterInStream Z7_final : public ISequentialInStream,
 	Z7_COM_QI_END
 	Z7_COM_ADDREF_RELEASE
 	// NOLINTEND
-	const Byte *data_;
-	size_t size_;
-	size_t position_;
+	const Byte *data;
+	size_t size;
+	size_t position{ 0 };
 
     public:
 	CWriterInStream(const Byte *data, size_t size)
-		: data_(data)
-		, size_(size)
-		, position_(0)
+		: data(data)
+		, size(size)
+
 	{
 	}
 
-	Z7_COM7F_IMF(Read(void *data, UInt32 size, UInt32 *processedSize))
+	Z7_COM7F_IMF(Read(void *data, UInt32 size, UInt32 *processed_size))
 	Z7_override
 	{
-		if (processedSize != NULL) {
-			*processedSize = 0;
+		if (processed_size != nullptr) {
+			*processed_size = 0;
 		}
-		if (size == 0 || position_ >= size_) {
+		if (size == 0 || this->position >= this->size) {
 			return S_OK;
 		}
-		const size_t available = size_ - position_;
-		const UInt32 count = static_cast<UInt32>(
+		const size_t available = this->size - this->position;
+		const auto count = static_cast<UInt32>(
 			available < size ? available : size);
 		if (count != 0) {
-			memcpy(data, data_ + position_, count);
+			memcpy(data, this->data + this->position, count);
 		}
-		position_ += count;
-		if (processedSize != NULL) {
-			*processedSize = count;
+		position += count;
+		if (processed_size != nullptr) {
+			*processed_size = count;
 		}
 		return S_OK;
 	}
@@ -317,42 +327,44 @@ class CWriterCallback Z7_final : public IArchiveUpdateCallback,
 	Z7_COM_QI_END
 	Z7_COM_ADDREF_RELEASE
 	// NOLINTEND
-	const Stdk7zWriter *writer_;
-	bool operation_failed_;
+	const Stdk7zWriter *writer;
+	bool failed{ false };
 
     public:
-	CWriterCallback(const Stdk7zWriter *writer)
-		: writer_(writer)
-		, operation_failed_(false)
+	explicit CWriterCallback(const Stdk7zWriter *writer)
+		: writer(writer)
+
 	{
 	}
 
-	bool OperationFailed() const
+	[[nodiscard]] bool operation_failed() const
 	{
-		return operation_failed_;
+		return failed;
 	}
 
-	Z7_COM7F_IMF(GetUpdateItemInfo(UInt32, Int32 *newData, Int32 *newProps,
-				       UInt32 *indexInArchive))
+	Z7_COM7F_IMF(GetUpdateItemInfo(UInt32, Int32 *new_data,
+				       Int32 *new_props,
+				       UInt32 *index_in_archive))
 	Z7_override
 	{
-		*newData = 1;
-		*newProps = 1;
-		*indexInArchive = static_cast<UInt32>(static_cast<Int32>(-1));
+		*new_data = 1;
+		*new_props = 1;
+		*index_in_archive = static_cast<UInt32>(static_cast<Int32>(-1));
 		return S_OK;
 	}
 
-	Z7_COM7F_IMF(GetProperty(UInt32 index, PROPID propID,
+	Z7_COM7F_IMF(GetProperty(UInt32 index, PROPID prop_id,
 				 PROPVARIANT *value))
 	Z7_override
 	{
-		return guardedCom([&]() -> HRESULT {
-			if (value == NULL || index >= writer_->entries.Size()) {
+		return guarded_com([&]() -> HRESULT {
+			if (value == nullptr ||
+			    index >= writer->entries.Size()) {
 				return E_INVALIDARG;
 			}
-			const Entry &entry = writer_->entries[index];
+			const Entry &entry = writer->entries[index];
 			NWindows::NCOM::CPropVariant prop;
-			switch (propID) {
+			switch (prop_id) {
 			case kpidPath:
 				prop = entry.name;
 				break;
@@ -373,54 +385,58 @@ class CWriterCallback Z7_final : public IArchiveUpdateCallback,
 		});
 	}
 
-	Z7_COM7F_IMF(GetStream(UInt32 index, ISequentialInStream **inStream))
+	Z7_COM7F_IMF(GetStream(UInt32 index, ISequentialInStream **in_stream))
 	Z7_override
 	{
-		return guardedCom([&]() -> HRESULT {
-			if (inStream == NULL) {
+		return guarded_com([&]() -> HRESULT {
+			if (in_stream == nullptr) {
 				return E_INVALIDARG;
 			}
-			*inStream = NULL;
-			if (index >= writer_->entries.Size()) {
+			*in_stream = nullptr;
+			if (index >= writer->entries.Size()) {
 				return E_INVALIDARG;
 			}
-			const Entry &entry = writer_->entries[index];
+			const Entry &entry = writer->entries[index];
 			const bool empty = entry.is_dir || entry.size == 0;
-			CWriterInStream *stream =
-				new CWriterInStream(empty ? NULL : entry.data,
-						    empty ? 0 : entry.size);
+			auto *stream = new (std::nothrow)
+				CWriterInStream(empty ? nullptr : entry.data,
+						empty ? 0 : entry.size);
+			if (stream == nullptr) {
+				return E_OUTOFMEMORY;
+			}
 			CMyComPtr<ISequentialInStream> ref(stream);
-			*inStream = ref.Detach();
+			*in_stream = ref.Detach();
 			return S_OK;
 		});
 	}
 
-	Z7_COM7F_IMF(SetOperationResult(Int32 operationResult))
+	Z7_COM7F_IMF(SetOperationResult(Int32 operation_result))
 	Z7_override
 	{
-		if (operationResult !=
+		if (operation_result !=
 		    NArchive::NExtract::NOperationResult::kOK) {
-			operation_failed_ = true;
+			failed = true;
 		}
 		return S_OK;
 	}
 
 	Z7_COM7F_IMF(SetTotal(UInt64)) Z7_override
 	{
-		return writer_->abort ? E_ABORT : S_OK;
+		return writer->abort ? E_ABORT : S_OK;
 	}
 
 	Z7_COM7F_IMF(SetCompleted(const UInt64 *)) Z7_override
 	{
-		return writer_->abort ? E_ABORT : S_OK;
+		return writer->abort ? E_ABORT : S_OK;
 	}
 };
 
-HRESULT setArchiveProperties(IOutArchive *archive, const Stdk7zWriter *writer)
+HRESULT set_archive_properties(IOutArchive *archive, const Stdk7zWriter *writer)
 {
 	CMyComPtr<ISetProperties> set_properties;
-	if (archive->QueryInterface(IID_ISetProperties,
-				    (void **)&set_properties) != S_OK) {
+	if (archive->QueryInterface(
+		    IID_ISetProperties,
+		    reinterpret_cast<void **>(&set_properties)) != S_OK) {
 		return E_FAIL;
 	}
 	NWindows::NCOM::CPropVariant values[kMaxProperties];
@@ -457,32 +473,34 @@ HRESULT setArchiveProperties(IOutArchive *archive, const Stdk7zWriter *writer)
 		static_cast<UInt32>(count));
 }
 
-int runUpdate(Stdk7zWriter *writer, Sink *sink)
+int run_update(Stdk7zWriter const *writer, Sink *sink)
 {
 	sink->length = 0;
-	sink->failure = Sink::Failure::none;
+	sink->failure = Sink::Failure::kNone;
 	try {
-		CMyComPtr<IOutArchive> archive(new NArchive::N7z::CHandler);
+		CMyComPtr<IOutArchive> const archive(
+			new NArchive::N7z::CHandler);
 		if (!archive) {
 			return STDK7Z_WRITER_MEMORY;
 		}
 		const HRESULT properties =
-			setArchiveProperties(archive, writer);
+			set_archive_properties(archive, writer);
 		if (properties != S_OK) {
 			return properties == E_OUTOFMEMORY ?
 				       STDK7Z_WRITER_MEMORY :
 				       STDK7Z_WRITER_UNSUPPORTED;
 		}
-		CWriterStream *stream = new CWriterStream(sink);
-		CMyComPtr<ISequentialOutStream> out_stream(stream);
-		CWriterCallback *callback = new CWriterCallback(writer);
-		CMyComPtr<IArchiveUpdateCallback> update_callback(callback);
+		auto *stream = new CWriterStream(sink);
+		CMyComPtr<ISequentialOutStream> const out_stream(stream);
+		auto *callback = new CWriterCallback(writer);
+		CMyComPtr<IArchiveUpdateCallback> const update_callback(
+			callback);
 		const HRESULT result = archive->UpdateItems(
 			out_stream, writer->entries.Size(), update_callback);
-		if (sink->failure == Sink::Failure::capacity) {
+		if (sink->failure == Sink::Failure::kCapacity) {
 			return STDK7Z_WRITER_CAPACITY;
 		}
-		if (sink->failure == Sink::Failure::memory) {
+		if (sink->failure == Sink::Failure::kMemory) {
 			return STDK7Z_WRITER_MEMORY;
 		}
 		if (result == E_ABORT) {
@@ -492,7 +510,7 @@ int runUpdate(Stdk7zWriter *writer, Sink *sink)
 			return result == E_OUTOFMEMORY ? STDK7Z_WRITER_MEMORY :
 							 STDK7Z_WRITER_FAIL;
 		}
-		if (callback->OperationFailed()) {
+		if (callback->operation_failed()) {
 			return STDK7Z_WRITER_DATA;
 		}
 		return STDK7Z_WRITER_OK;
@@ -501,6 +519,7 @@ int runUpdate(Stdk7zWriter *writer, Sink *sink)
 	} catch (...) {
 		return STDK7Z_WRITER_FAIL;
 	}
+	// NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
 }
 
 }
@@ -508,36 +527,36 @@ int runUpdate(Stdk7zWriter *writer, Sink *sink)
 Stdk7zWriter *Stdk7zWriterCreate(const Stdk7zWriterOptions *options,
 				 int *error_code)
 {
-	if (error_code == NULL) {
-		return NULL;
+	if (error_code == nullptr) {
+		return nullptr;
 	}
 	*error_code = STDK7Z_WRITER_OK;
-	if (options == NULL || options->level > 9 ||
+	if (options == nullptr || options->level > 9 ||
 	    (options->algorithm != kAlgorithmDefault &&
 	     options->algorithm > 1)) {
 		*error_code = STDK7Z_WRITER_UNSUPPORTED;
-		return NULL;
+		return nullptr;
 	}
-	const wchar_t *method = codecName(kMethods, options->method);
-	if (method == NULL) {
+	const wchar_t *method = codec_name(kMethods, options->method);
+	if (method == nullptr) {
 		*error_code = STDK7Z_WRITER_UNSUPPORTED;
-		return NULL;
+		return nullptr;
 	}
-	const wchar_t *filter = NULL;
+	const wchar_t *filter = nullptr;
 	if (options->filter != STDK7Z_WRITER_FILTER_NONE) {
-		filter = codecName(kFilters, options->filter);
-		if (filter == NULL ||
+		filter = codec_name(kFilters, options->filter);
+		if (filter == nullptr ||
 		    options->method == STDK7Z_WRITER_METHOD_COPY) {
 			*error_code = STDK7Z_WRITER_UNSUPPORTED;
-			return NULL;
+			return nullptr;
 		}
 	}
 	try {
-		Stdk7zWriter *writer = new Stdk7zWriter;
+		auto *writer = new Stdk7zWriter;
 		writer->options = *options;
 		writer->method_name = method;
 		writer->filter_name = filter;
-		writer->measure_data = NULL;
+		writer->measure_data = nullptr;
 		writer->measure_capacity = 0;
 		writer->measured_length = 0;
 		writer->measured = false;
@@ -545,16 +564,17 @@ Stdk7zWriter *Stdk7zWriterCreate(const Stdk7zWriterOptions *options,
 		return writer;
 	} catch (const std::bad_alloc &) {
 		*error_code = STDK7Z_WRITER_MEMORY;
-		return NULL;
+		return nullptr;
 	} catch (...) {
 		*error_code = STDK7Z_WRITER_FAIL;
-		return NULL;
+		return nullptr;
 	}
 }
 
+// NOLINTNEXTLINE(misc-const-correctness)
 void Stdk7zWriterDestroy(Stdk7zWriter *writer)
 {
-	if (writer == NULL) {
+	if (writer == nullptr) {
 		return;
 	}
 	free(writer->measure_data);
@@ -563,9 +583,9 @@ void Stdk7zWriterDestroy(Stdk7zWriter *writer)
 
 int Stdk7zWriterAdd(Stdk7zWriter *writer, const Stdk7zWriterEntry *entry)
 {
-	if (writer == NULL || entry == NULL || entry->name == NULL ||
+	if (writer == nullptr || entry == nullptr || entry->name == nullptr ||
 	    entry->name_length == 0 ||
-	    (entry->size != 0 && entry->data == NULL)) {
+	    (entry->size != 0 && entry->data == nullptr)) {
 		return STDK7Z_WRITER_UNSUPPORTED;
 	}
 	writer->measured = false;
@@ -591,18 +611,18 @@ int Stdk7zWriterAdd(Stdk7zWriter *writer, const Stdk7zWriterEntry *entry)
 
 size_t Stdk7zWriterRequiredSize(Stdk7zWriter *writer, int *error_code)
 {
-	if (error_code != NULL) {
+	if (error_code != nullptr) {
 		*error_code = STDK7Z_WRITER_OK;
 	}
-	if (writer == NULL || error_code == NULL) {
-		if (error_code != NULL) {
+	if (writer == nullptr || error_code == nullptr) {
+		if (error_code != nullptr) {
 			*error_code = STDK7Z_WRITER_FAIL;
 		}
 		return 0;
 	}
 	Sink sink =
 		Sink::growing(writer->measure_data, writer->measure_capacity);
-	const int result = runUpdate(writer, &sink);
+	const int result = run_update(writer, &sink);
 	writer->measure_data = sink.data;
 	writer->measure_capacity = sink.capacity;
 	if (result != STDK7Z_WRITER_OK) {
@@ -615,19 +635,20 @@ size_t Stdk7zWriterRequiredSize(Stdk7zWriter *writer, int *error_code)
 	return sink.length;
 }
 
+// NOLINTNEXTLINE(misc-const-correctness)
 size_t Stdk7zWriterEncode(Stdk7zWriter *writer, void *dest, size_t capacity,
 			  int *error_code)
 {
-	if (error_code != NULL) {
+	if (error_code != nullptr) {
 		*error_code = STDK7Z_WRITER_OK;
 	}
-	if (writer == NULL || error_code == NULL) {
-		if (error_code != NULL) {
+	if (writer == nullptr || error_code == nullptr) {
+		if (error_code != nullptr) {
 			*error_code = STDK7Z_WRITER_FAIL;
 		}
 		return 0;
 	}
-	if (capacity != 0 && dest == NULL) {
+	if (capacity != 0 && dest == nullptr) {
 		*error_code = STDK7Z_WRITER_UNSUPPORTED;
 		return 0;
 	}
@@ -636,7 +657,7 @@ size_t Stdk7zWriterEncode(Stdk7zWriter *writer, void *dest, size_t capacity,
 		return 0;
 	}
 	Sink sink = Sink::bounded(dest, capacity);
-	const int result = runUpdate(writer, &sink);
+	const int result = run_update(writer, &sink);
 	if (result != STDK7Z_WRITER_OK) {
 		*error_code = result;
 		return 0;
@@ -650,7 +671,7 @@ size_t Stdk7zWriterEncode(Stdk7zWriter *writer, void *dest, size_t capacity,
 
 void Stdk7zWriterAbort(Stdk7zWriter *writer)
 {
-	if (writer != NULL) {
+	if (writer != nullptr) {
 		writer->abort = true;
 	}
 }

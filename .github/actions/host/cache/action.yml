@@ -161,18 +161,18 @@ runs:
         if [ "${#missing[@]}" -gt 0 ]; then
           brew install "${missing[@]}"
         fi
-        rm -rf /tmp/range-v3
-        git init -q /tmp/range-v3
-        git -C /tmp/range-v3 remote add origin https://github.com/ericniebler/range-v3.git
-        git -C /tmp/range-v3 fetch -q --depth 1 origin 5ba39112d2eafbb3c851a16a537f29b445022998
-        git -C /tmp/range-v3 checkout -q FETCH_HEAD
-        rm -rf /tmp/date-src /tmp/date_include
-        git init -q /tmp/date-src
-        git -C /tmp/date-src remote add origin https://github.com/HowardHinnant/date.git
-        git -C /tmp/date-src fetch -q --depth 1 origin 43d052df84ab7ed0abfde93c6cc0074da042bdc5
-        git -C /tmp/date-src checkout -q FETCH_HEAD
-        mkdir -p /tmp/date_include/date
-        cp /tmp/date-src/include/date/date.h /tmp/date_include/date/date.h
+        rm -rf .cache/range-v3
+        git init -q .cache/range-v3
+        git -C .cache/range-v3 remote add origin https://github.com/ericniebler/range-v3.git
+        git -C .cache/range-v3 fetch -q --depth 1 origin 5ba39112d2eafbb3c851a16a537f29b445022998
+        git -C .cache/range-v3 checkout -q FETCH_HEAD
+        rm -rf .cache/date-src .cache/date_include
+        git init -q .cache/date-src
+        git -C .cache/date-src remote add origin https://github.com/HowardHinnant/date.git
+        git -C .cache/date-src fetch -q --depth 1 origin 43d052df84ab7ed0abfde93c6cc0074da042bdc5
+        git -C .cache/date-src checkout -q FETCH_HEAD
+        mkdir -p .cache/date_include/date
+        cp .cache/date-src/include/date/date.h .cache/date_include/date/date.h
     - id: ubsan
       name: Restore the UBSan cache
       if: inputs.phase == 'restore' && inputs.profile == 'suite' && inputs.sanitizer == 'ubsan'

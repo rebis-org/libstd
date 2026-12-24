@@ -215,6 +215,8 @@ lzma_stream_footer_encode
 lzma_stream_header_decode
 lzma_stream_header_encode
 lzma_strm_init
+lzma_tuklib_cgroup_cpu_max
+lzma_tuklib_cgroup_memory_max
 lzma_tuklib_cpucores
 lzma_tuklib_physmem
 lzma_validate_chain

@@ -10,7 +10,7 @@ fn compile(b: *std.Build) *std.Build.Step.Compile {
         .optimize = .debug,
     });
     const interface = b.createModule(.{
-        .root_source_file = b.path("src/interface/root.zig"),
+        .root_source_file = b.path("src/substrate/root.zig"),
         .target = b.graph.host,
         .optimize = .debug,
     });
@@ -20,11 +20,11 @@ fn compile(b: *std.Build) *std.Build.Step.Compile {
         .optimize = .debug,
     });
     const version = b.createModule(.{
-        .root_source_file = b.path("src/kernel/version.zig"),
+        .root_source_file = b.path("src/abi/version.zig"),
         .target = b.graph.host,
         .optimize = .debug,
     });
-    module.addImport("interface", interface);
+    module.addImport("substrate", interface);
     module.addImport("symbols", symbols);
     module.addImport("version", version);
     compile_cache = b.addExecutable(.{ .name = "stdk_build", .root_module = module });

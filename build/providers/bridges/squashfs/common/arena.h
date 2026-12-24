@@ -24,19 +24,25 @@ struct stdk_sq_arena {
 
 static inline struct stdk_sq_allocation *stdk_sq_header(void *pointer)
 {
-	return (struct stdk_sq_allocation *)pointer - 1;
+	unsigned char *bytes = pointer;
+	unsigned char *header = bytes - sizeof(struct stdk_sq_allocation);
+
+	return (struct stdk_sq_allocation *)header;
 }
 
 static inline const struct stdk_sq_allocation *
 stdk_sq_const_header(const void *pointer)
 {
-	return (const struct stdk_sq_allocation *)pointer - 1;
+	const unsigned char *bytes = pointer;
+	const unsigned char *header = bytes - sizeof(struct stdk_sq_allocation);
+
+	return (const struct stdk_sq_allocation *)header;
 }
 
 static inline void *stdk_sq_alloc(struct stdk_sq_arena *arena, size_t size)
 {
-	struct stdk_sq_allocation *block;
-	size_t total;
+	struct stdk_sq_allocation *block = NULL;
+	size_t total = 0;
 
 	if (size == 0) {
 		size = 1;
@@ -61,14 +67,14 @@ static inline void *stdk_sq_alloc(struct stdk_sq_arena *arena, size_t size)
 	block->magic = STDK_SQ_ALLOCATION_MAGIC;
 	arena->allocations = block;
 	arena->used += total;
-	return block + 1;
+	return (unsigned char *)block + sizeof(*block);
 }
 
 static inline void *stdk_sq_calloc(struct stdk_sq_arena *arena, size_t count,
 				   size_t size)
 {
-	size_t total;
-	void *block;
+	size_t total = 0;
+	void *block = NULL;
 
 	if (count != 0 && size > SIZE_MAX / count) {
 		return NULL;
@@ -91,8 +97,8 @@ static inline int stdk_sq_owns(const void *pointer)
 
 static inline void stdk_sq_free(struct stdk_sq_arena *arena, void *pointer)
 {
-	struct stdk_sq_allocation **link;
-	struct stdk_sq_allocation *block;
+	struct stdk_sq_allocation **link = NULL;
+	struct stdk_sq_allocation *block = NULL;
 
 	if (pointer == NULL) {
 		return;
@@ -117,10 +123,10 @@ static inline void stdk_sq_free(struct stdk_sq_arena *arena, void *pointer)
 static inline void *stdk_sq_realloc(struct stdk_sq_arena *arena, void *pointer,
 				    size_t size)
 {
-	struct stdk_sq_allocation *block;
-	size_t previous;
-	size_t copy;
-	void *next;
+	struct stdk_sq_allocation *block = NULL;
+	size_t previous = 0;
+	size_t copy = 0;
+	void *next = NULL;
 
 	if (pointer == NULL) {
 		return stdk_sq_alloc(arena, size);
@@ -160,7 +166,7 @@ static inline void stdk_sq_release(struct stdk_sq_arena *arena)
 
 static inline size_t stdk_sq_live_count(const struct stdk_sq_arena *arena)
 {
-	const struct stdk_sq_allocation *block;
+	const struct stdk_sq_allocation *block = NULL;
 	size_t count = 0;
 
 	for (block = arena->allocations; block != NULL; block = block->next) {

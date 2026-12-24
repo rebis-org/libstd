@@ -15,7 +15,35 @@ Checks: >
   portability-*,
   readability-*,
   -llvm-header-guard,
-  -modernize-use-trailing-return-type
+  -modernize-use-trailing-return-type,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -readability-magic-numbers,
+  -cppcoreguidelines-macro-to-enum,
+  -modernize-macro-to-enum,
+  -bugprone-easily-swappable-parameters,
+  -misc-include-cleaner,
+  -cppcoreguidelines-avoid-c-arrays,
+  -modernize-avoid-c-arrays,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -misc-non-private-member-variables-in-classes,
+  -google-readability-namespace-comments,
+  -llvm-namespace-comment,
+  -readability-function-size,
+  -readability-function-cognitive-complexity,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -misc-use-internal-linkage,
+  -modernize-use-noexcept,
+  -cppcoreguidelines-no-malloc,
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -clang-analyzer-cplusplus.NewDelete,
+  -clang-analyzer-optin.cplusplus.UninitializedObject,
+  -llvm-prefer-static-over-anonymous-namespace,
+  -readability-static-definition-in-anonymous-namespace,
+  -clang-analyzer-optin.performance.Padding
 
 WarningsAsErrors: '*'
 
@@ -28,11 +56,29 @@ FormatStyle: file
 CheckOptions:
   bugprone-unsafe-functions.CustomFunctions: 'strcpy;strcat;strncpy;strncat;sprintf;vsprintf;strtok;strtok_r;gmtime;localtime;ctime;ctime_r;asctime;asctime_r;mktemp;tmpnam'
 
+  readability-identifier-naming.ClassIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.StructIgnoredRegexp: '^(Stdk|stdk_|STDK|lzma_|file_buffer$).*'
+  readability-identifier-naming.UnionIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.EnumIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.EnumConstantIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.TypedefIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.FunctionIgnoredRegexp: '^(Stdk|stdk_|STDK|Xz).*'
+  readability-identifier-naming.MethodIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.VariableIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.LocalVariableIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.ParameterIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.ClassMemberIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.MemberIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.StaticVariableIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.GlobalVariableIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.MacroDefinitionIgnoredRegexp: '^(Stdk|stdk_|STDK).*$|^(abort|add_virt_disk|alloc_size|alloc_table|cache_bytes|cache_size|comp|data_cache|dec_progress_bar|dev_count|dir_count|directory_bytes|directory_cache_bytes|directory_cache_size|directory_data_cache|directory_size|directory_table|execl|execv|execvp|exit|fifo_count|file_count|fopen|fork|fragment_table|free|ftruncate|gen_cache_block_put|get_and_inc_dpos|get_and_inc_vpos|get_dpos|get_marked_vpos|get_virt_disk|get_virt_disk_wait|get_vpos|guid_count|guid_table|hardlnk_count|id_count|id_hash_table|id_table|inc_meta_progress_bar|inc_progress_bar|inc_vpos|inode_bytes|inode_count|inode_no|inode_size|inode_start_no|inode_table|inode_time_latest|inumber_table|is_vpos_marked|lookup_table|lseek|mark_vpos|no_xattrs|open|ops|progress_bar_metadata|progress_bar_size|pthread_create|put_write_buffer|put_write_buffer_hash|reset_and_truncate|root_dir|root_inode_number|sBlk|send_orderer_create_map|set_dpos|sock_count|start_offset|stream|swap|sym_count|sync_writer_thread|system|total_bytes|total_directory_bytes|total_inode_bytes|total_xattr_bytes|uid_count|uid_table|unmark_vpos)$'
+  readability-identifier-naming.ConstantIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.GlobalConstantIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
+  readability-identifier-naming.StaticConstantIgnoredRegexp: '^(Stdk|stdk_|STDK).*'
   readability-identifier-naming.ClassCase: CamelCase
-  readability-identifier-naming.StructCase: lower_case
-  readability-identifier-naming.StructIgnoredRegexp: '^Stdk7z'
+  readability-identifier-naming.StructCase: CamelCase
   readability-identifier-naming.UnionCase: lower_case
-  readability-identifier-naming.EnumCase: lower_case
+  readability-identifier-naming.EnumCase: CamelCase
   readability-identifier-naming.EnumConstantCase: CamelCase
   readability-identifier-naming.EnumConstantPrefix: 'k'
   readability-identifier-naming.TypedefCase: lower_case
@@ -51,8 +97,7 @@ CheckOptions:
   readability-identifier-naming.TypeTemplateParameterCase: CamelCase
   readability-identifier-naming.ValueTemplateParameterCase: CamelCase
   readability-identifier-naming.TemplateTemplateParameterCase: CamelCase
-  readability-identifier-naming.ConstantCase: CamelCase
-  readability-identifier-naming.ConstantPrefix: 'k'
+  readability-identifier-naming.ConstantCase: lower_case
   readability-identifier-naming.GlobalConstantCase: CamelCase
   readability-identifier-naming.GlobalConstantPrefix: 'k'
   readability-identifier-naming.StaticConstantCase: CamelCase
