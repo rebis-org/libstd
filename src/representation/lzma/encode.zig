@@ -4,6 +4,7 @@ const exception_prim = @import("substrate").primitive.exception;
 const io = @import("substrate").primitive.io;
 const kernels = @import("substrate").kernels;
 const measurement = @import("substrate").primitive.measurement;
+const price_prim = @import("substrate").primitive.price;
 
 const model = @import("model.zig");
 const plan_mod = @import("plan.zig");
@@ -24,8 +25,7 @@ const match_list_max = plan_mod.match_list_max;
 
 const hash_multiplier = 0x9E3779B1;
 
-const price_scale_shift = 10;
-const price_scale = 1 << price_scale_shift;
+const price_scale = price_prim.Scale(10);
 const bit_price = blk: {
     @setEvalBranchQuota(10000);
     var table: [128]u16 = undefined;
@@ -33,7 +33,7 @@ const bit_price = blk: {
         var probability = (i << 4) + 8;
         if (probability > 2047) probability = 2047;
         const cost = @log2(2048.0 / @as(f64, probability));
-        table[i] = @intFromFloat(@round(cost * price_scale));
+        table[i] = @intCast(price_scale.roundedFromBits(cost));
     }
     break :blk table;
 };
@@ -188,7 +188,7 @@ const PriceCounter = struct {
 
     pub inline fn encodeDirectBits(self: *PriceCounter, value: u32, num_bits: u5) Exception!void {
         _ = value;
-        self.price += @as(u64, num_bits) << price_scale_shift;
+        self.price += price_scale.fromBits(num_bits);
     }
 };
 
@@ -563,7 +563,7 @@ pub const Encoder = struct {
         const slot = encodePosSlot(distance);
         const direct_count = (slot >> 1) - 1;
         return self.prices.slot[length_state][slot] +
-            (direct_count - model.num_align_bits) * price_scale +
+            (direct_count - model.num_align_bits) * price_scale.unit +
             self.prices.align_prices[distance & (model.align_size - 1)];
     }
 
@@ -587,7 +587,7 @@ pub const Encoder = struct {
         if (pos_slot < model.end_pos_model_index) {
             return price + bitTreeReversePrice(num_direct_bits, self.probabilities.table("pos_decoders")[base_distance - pos_slot ..], offset);
         }
-        return price + @as(u32, num_direct_bits - model.num_align_bits) * price_scale +
+        return price + @as(u32, num_direct_bits - model.num_align_bits) * price_scale.unit +
             bitTreeReversePrice(model.num_align_bits, self.probabilities.table("align_decoder"), offset & (model.align_size - 1));
     }
 

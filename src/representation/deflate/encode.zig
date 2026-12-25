@@ -2,6 +2,7 @@ const std = @import("std");
 
 const exception_prim = @import("substrate").primitive.exception;
 const kernels = @import("substrate").kernels;
+const price_prim = @import("substrate").primitive.price;
 const weighted = @import("substrate").primitive.huffman;
 
 const bits = @import("bits.zig");
@@ -379,7 +380,7 @@ pub fn CompressOf(comptime variant: spec.Variant) type {
             huffman.completeTree(lit_freq, &lit_lengths);
             huffman.completeTree(dist_freq, &dist_lengths);
             const header_bits = huffman.dynamicHeaderBits(&lit_lengths, &dist_lengths);
-            const overhead: u32 = @intCast((header_bits << spec.optimal_price_shift) / @max(1, stats_tokens));
+            const overhead = price_scale.headerOverhead(header_bits, stats_tokens);
             var lit_price: [256]u32 = undefined;
             for (0..256) |symbol| lit_price[symbol] = priceOf(lit_lengths[symbol], 0);
             return c.optimalParse(span, &lit_price, &lit_lengths, &dist_lengths, overhead);
@@ -709,9 +710,11 @@ pub const Compress64 = CompressOf(.deflate64);
 
 const Match = struct { length: usize, distance: u32 };
 
+const price_scale = price_prim.Scale(spec.optimal_price_shift);
+
 inline fn priceOf(length: u8, extra: u5) u32 {
     const code_bits: u32 = if (length == 0) spec.max_code_bits else length;
-    return (code_bits + extra) << spec.optimal_price_shift;
+    return price_scale.fromBits(code_bits + extra);
 }
 
 fn hash4(bytes: []const u8) u32 {

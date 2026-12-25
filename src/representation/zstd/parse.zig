@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const kernels = @import("substrate").kernels;
+const price_prim = @import("substrate").primitive.price;
 
 const match = @import("match.zig");
 const options_mod = @import("options.zig");
@@ -479,40 +480,9 @@ fn price(parse: *Parse, held: *[3]u32, layout: workspace.PriceLayout) void {
         lit_total += @intCast(span - replay_anchor);
     }
 
-    var lit_price: [256]u32 = undefined;
-    for (0..256) |symbol| lit_price[symbol] = codePrice(lit_freq[symbol], lit_total);
-    var match_price: [256]u32 = undefined;
-    for (0..256) |symbol| match_price[symbol] = codePrice(match_freq[symbol], match_total);
-    var offset_price: [64]u32 = undefined;
-    for (0..64) |symbol| offset_price[symbol] = codePrice(offset_freq[symbol], offset_total);
-
-    layout.costs[span] = 0;
-    var i = span;
-    while (i > 0) {
-        i -= 1;
-        var best_price = lit_price[parse.src[i]] + layout.costs[i + 1];
-        var best_choice: u32 = 0;
-        const count: usize = @intCast(layout.counts[i]);
-        if (count != 0) {
-            const candidates = layout.candidates[i * workspace.dp_stride * 2 ..][0 .. workspace.dp_stride * 2];
-            for (0..count) |index| {
-                const candidate_len: usize = @intCast(candidates[index * 2] & 0x3FFFFFFF);
-                var slot_len: usize = 3;
-                while (slot_len <= candidate_len) {
-                    const code = spec.matchLength(@intCast(slot_len));
-                    const value = sequencePrice(slot_len, candidates[index * 2], candidates[index * 2 + 1], &match_price, &offset_price) + layout.costs[i + slot_len];
-                    if (value < best_price) {
-                        best_price = value;
-                        best_choice = (@as(u32, @intCast(slot_len)) << 4) | @as(u32, @intCast(index + 1));
-                    }
-                    if (code.code + 1 >= spec.maxSymbols(.match)) break;
-                    slot_len = spec.matchBase(code.code + 1);
-                }
-            }
-        }
-        layout.costs[i] = best_price;
-        layout.choices[i] = best_choice;
-    }
+    var prices: Prices = undefined;
+    fillPrices(&lit_freq, lit_total, &match_freq, match_total, &offset_freq, offset_total, &prices);
+    solve(parse.src, span, layout, &prices);
 
     var pos: usize = 0;
     var anchor: usize = 0;
@@ -534,27 +504,89 @@ fn price(parse: *Parse, held: *[3]u32, layout: workspace.PriceLayout) void {
     parse.insert_pos = parse.block_end;
 }
 
-const dp_price_shift = 6;
-const dp_sequence_overhead = 12 << dp_price_shift;
-const dp_no_price = 24 << dp_price_shift;
+const Prices = struct {
+    lit: [256]u32,
+    match: [256]u32,
+    offset: [64]u32,
+    overhead: u32,
+};
 
-fn codePrice(count: u32, total: u32) u32 {
-    if (count == 0 or total == 0) return dp_no_price;
-    var bits: u32 = 0;
-    while ((@as(u64, count) << @intCast(bits)) < total and bits < 24) bits += 1;
-    return bits << dp_price_shift;
+fn fillPrices(lit_freq: *const [256]u32, lit_total: u32, match_freq: *const [256]u32, match_total: u32, offset_freq: *const [64]u32, offset_total: u32, prices: *Prices) void {
+    for (0..256) |symbol| prices.lit[symbol] = dp_price.ceilingBits(lit_freq[symbol], lit_total, 11);
+    for (0..256) |symbol| prices.match[symbol] = dp_price.ceilingBits(match_freq[symbol], match_total, 9);
+    for (0..64) |symbol| prices.offset[symbol] = dp_price.ceilingBits(offset_freq[symbol], offset_total, 8);
+    var lit_distinct: u32 = 0;
+    for (lit_freq) |count| {
+        if (count != 0) lit_distinct += 1;
+    }
+    var match_distinct: u32 = 0;
+    for (match_freq[0..spec.maxSymbols(.match)]) |count| {
+        if (count != 0) match_distinct += 1;
+    }
+    var offset_distinct: u32 = 0;
+    for (offset_freq[0..spec.maxSymbols(.offset)]) |count| {
+        if (count != 0) offset_distinct += 1;
+    }
+    const header_bytes = header_literal_section_bytes + header_literal_tree_base_bytes +
+        lit_distinct / header_literal_tree_symbol_divisor + header_sequence_section_bytes +
+        match_distinct + offset_distinct + header_sequence_litlen_allowance_bytes;
+    const sequence_count = if (match_total > 1) match_total - 1 else 0;
+    const tokens = @max(@as(u64, 1), @as(u64, lit_total) + sequence_count);
+    prices.overhead = dp_price.headerOverhead(@as(u64, header_bytes * 8), tokens);
 }
 
-fn sequencePrice(length: usize, word0: u32, raw_offset: u32, match_price: []const u32, offset_price: []const u32) u32 {
+const header_literal_section_bytes = 4;
+const header_literal_tree_base_bytes = 2;
+const header_literal_tree_symbol_divisor = 2;
+const header_sequence_section_bytes = 3;
+const header_sequence_litlen_allowance_bytes = 16;
+
+fn solve(src: []const u8, span: usize, layout: workspace.PriceLayout, prices: *const Prices) void {
+    layout.costs[span] = 0;
+    var i = span;
+    while (i > 0) {
+        i -= 1;
+        var best_price = prices.lit[src[i]] + prices.overhead + layout.costs[i + 1];
+        var best_choice: u32 = 0;
+        const count: usize = @intCast(layout.counts[i]);
+        if (count != 0) {
+            const candidates = layout.candidates[i * workspace.dp_stride * 2 ..][0 .. workspace.dp_stride * 2];
+            for (0..count) |index| {
+                const candidate_len: usize = @intCast(candidates[index * 2] & 0x3FFFFFFF);
+                var slot_len: usize = 3;
+                while (slot_len <= candidate_len) {
+                    const code = spec.matchLength(@intCast(slot_len));
+                    const sequence_cost = sequencePrice(slot_len, candidates[index * 2], candidates[index * 2 + 1], prices);
+                    const value = sequence_cost + layout.costs[i + slot_len];
+                    if (value < best_price) {
+                        best_price = value;
+                        best_choice = (@as(u32, @intCast(slot_len)) << 4) | @as(u32, @intCast(index + 1));
+                    }
+                    if (code.code + 1 >= spec.maxSymbols(.match)) break;
+                    slot_len = spec.matchBase(code.code + 1);
+                }
+            }
+        }
+        layout.costs[i] = best_price;
+        layout.choices[i] = best_choice;
+    }
+}
+
+const dp_price = price_prim.Scale(6);
+const dp_sequence_overhead = dp_price.fromBits(12);
+
+fn sequencePrice(length: usize, word0: u32, raw_offset: u32, prices: *const Prices) u32 {
     const code = spec.matchLength(@intCast(length));
-    var total = match_price[code.code] + (@as(u32, code.bits) << dp_price_shift) + dp_sequence_overhead;
+    var total = prices.match[code.code] + dp_price.fromBits(code.bits) + dp_sequence_overhead + prices.overhead;
     const rep_index: u32 = word0 >> 30;
     if (rep_index != 0) {
-        total += offset_price[rep_index];
+        const offset_code: u32 = if (rep_index == 1) 0 else 1;
+        total += prices.offset[offset_code];
+        if (rep_index == 3) total += dp_price.fromBits(1);
     } else {
         const value = raw_offset + 3;
         const offset_code = std.math.log2_int(u32, value);
-        total += offset_price[offset_code] + (@as(u32, @intCast(offset_code)) << dp_price_shift);
+        total += prices.offset[offset_code] + dp_price.fromBits(@intCast(offset_code));
     }
     return total;
 }
