@@ -960,6 +960,17 @@ fn generate(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget, s
     const triple = target.result.zigTriple(b.allocator) catch @panic("the generator key cannot allocate the target triple.");
     const registry_key = b.fmt("{s}|{s}|{s}", .{ closure.library.snake(), triple, closure.revision });
     if (generated_registry.?.get(registry_key)) |path| return path;
+    const output = switch (closure.library) {
+        .libzip => generateLibzip(b, closure, target, staged),
+        .libarchive => generateLibarchive(b, closure, target, staged),
+        else => generateHost(b, closure, target, staged),
+    };
+    generated_registry.?.put(registry_key, output) catch @panic("the generator registry is out of memory.");
+    return output;
+}
+
+fn generateHost(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget, staged: std.Build.LazyPath) std.Build.LazyPath {
+    const triple = target.result.zigTriple(b.allocator) catch @panic("the generator key cannot allocate the target triple.");
     const run = genTool(b);
     const output = run.addOutputDirectoryArg2("generated", .{});
     run.addArg("--library");
@@ -975,9 +986,234 @@ fn generate(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget, s
         run.addArg("--input");
         run.addFileArg2(staged.path(b, input), .{ .make_absolute = true });
     }
-    generated_registry.?.put(registry_key, output) catch @panic("the generator registry is out of memory.");
     return output;
 }
+
+fn generateLibzip(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget, staged: std.Build.LazyPath) std.Build.LazyPath {
+    const version = std.SemanticVersion.parse(closure.version) catch @panic("the libzip closure version is not semantic");
+    const config_header = b.addConfigHeader(.{
+        .style = .{ .cmake = staged.path(b, "config.h.in") },
+        .include_path = "config.h",
+    }, .{});
+    config_header.addValue("CMAKE_PROJECT_NAME", []const u8, "libzip");
+    config_header.addValue("CMAKE_PROJECT_VERSION", []const u8, closure.version);
+    config_header.addValue("LZMA_WINDOW_LIMIT", @TypeOf(null), null);
+    for (libzip_common_defines) |name| config_header.addValue(name, bool, true);
+    if (target.result.os.tag == .windows) {
+        for (libzip_windows_defines) |name| config_header.addValue(name, bool, true);
+        config_header.addValue("SIZEOF_OFF_T", i64, 4);
+    } else {
+        for (libzip_posix_defines) |name| config_header.addValue(name, bool, true);
+        if (osClass(target.result.os.tag)[0] == 'a') {
+            config_header.addValue("HAVE_ARC4RANDOM", bool, true);
+        } else {
+            config_header.addValue("HAVE_EXPLICIT_BZERO", bool, true);
+        }
+        config_header.addValue("SIZEOF_OFF_T", i64, 8);
+    }
+    config_header.addValue("SIZEOF_SIZE_T", i64, 8);
+    const zipconf_header = b.addConfigHeader(.{
+        .style = .{ .cmake = staged.path(b, "zipconf.h.in") },
+        .include_path = "zipconf.h",
+    }, .{});
+    zipconf_header.addValue("libzip_VERSION", []const u8, closure.version);
+    zipconf_header.addValue("libzip_VERSION_MAJOR", i64, @intCast(version.major));
+    zipconf_header.addValue("libzip_VERSION_MINOR", i64, @intCast(version.minor));
+    zipconf_header.addValue("libzip_VERSION_PATCH", i64, @intCast(version.patch));
+    zipconf_header.addValue("LIBZIP_TYPES_INCLUDE", []const u8, "#include <stdint.h>");
+    zipconf_header.addIdent("ZIP_INT8_T", "int8_t");
+    zipconf_header.addIdent("ZIP_UINT8_T", "uint8_t");
+    zipconf_header.addIdent("ZIP_INT16_T", "int16_t");
+    zipconf_header.addIdent("ZIP_UINT16_T", "uint16_t");
+    zipconf_header.addIdent("ZIP_INT32_T", "int32_t");
+    zipconf_header.addIdent("ZIP_UINT32_T", "uint32_t");
+    zipconf_header.addIdent("ZIP_INT64_T", "int64_t");
+    zipconf_header.addIdent("ZIP_UINT64_T", "uint64_t");
+    const generated = generateHost(b, closure, target, staged);
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(config_header.getOutputFile(), "libzip/config.h");
+    _ = files.addCopyFile(zipconf_header.getOutputFile(), "libzip/zipconf.h");
+    _ = files.addCopyFile(generated.path(b, "libzip/zip_err_str.c"), "libzip/zip_err_str.c");
+    return files.getDirectory();
+}
+
+fn generateLibarchive(b: *std.Build, closure: Closure, target: std.Build.ResolvedTarget, staged: std.Build.LazyPath) std.Build.LazyPath {
+    if (target.result.os.tag == .windows) @panic("the libarchive closure is unsupported on Windows.");
+    const version = std.SemanticVersion.parse(closure.version) catch @panic("the libarchive closure version is not semantic");
+    const cfg = b.addConfigHeader(.{
+        .style = .{ .cmake = staged.path(b, "build/cmake/config.h.in") },
+        .include_path = "stdk_vendor_libarchive_config.h",
+    }, .{});
+    for (libarchive_common_defines) |name| cfg.addValue(name, bool, true);
+    const os = osClass(target.result.os.tag);
+    if (std.mem.eql(u8, os, "apple")) {
+        for (libarchive_apple_defines) |name| cfg.addValue(name, bool, true);
+    } else if (std.mem.eql(u8, os, "posix")) {
+        for (libarchive_posix_defines) |name| cfg.addValue(name, bool, true);
+    } else if (std.mem.eql(u8, os, "bsd")) {
+        for (libarchive_bsd_defines) |name| cfg.addValue(name, bool, true);
+    }
+    if (std.mem.eql(u8, os, "apple") or std.mem.eql(u8, os, "bsd")) cfg.addValue("HAVE_EFTYPE", bool, true);
+    const triple = target.result.zigTriple(b.allocator) catch @panic("the generator key cannot allocate the target triple.");
+    if (std.mem.find(u8, triple, "-openbsd") == null) cfg.addValue("HAVE_LUTIMES", bool, true);
+    const version_number = version.major * 1_000_000 + version.minor * 10_000 + version.patch * 100;
+    cfg.addValue("LIBARCHIVE_VERSION_NUMBER", []const u8, b.fmt("{d}", .{version_number}));
+    cfg.addValue("LIBARCHIVE_VERSION_STRING", []const u8, closure.version);
+    cfg.addValue("VERSION", []const u8, closure.version);
+    for ([_][]const u8{ "BSDCPIO_VERSION_STRING", "BSDTAR_VERSION_STRING", "BSDCAT_VERSION_STRING", "BSDUNZIP_VERSION_STRING" }) |name| {
+        cfg.addValue(name, []const u8, closure.version);
+    }
+    cfg.addIdent("ICONV_CONST", "");
+    const long_size: i64 = if (std.Target.ptrBitWidth(&target.result) == 64) 8 else 4;
+    cfg.addIdent("SIZEOF_SHORT_CODE", b.fmt("#define SIZEOF_SHORT 2", .{}));
+    cfg.addIdent("SIZEOF_INT_CODE", b.fmt("#define SIZEOF_INT 4", .{}));
+    cfg.addIdent("SIZEOF_LONG_CODE", b.fmt("#define SIZEOF_LONG {d}", .{long_size}));
+    cfg.addIdent("SIZEOF_LONG_LONG_CODE", b.fmt("#define SIZEOF_LONG_LONG 8", .{}));
+    cfg.addIdent("SIZEOF_UNSIGNED_SHORT_CODE", b.fmt("#define SIZEOF_UNSIGNED_SHORT 2", .{}));
+    cfg.addIdent("SIZEOF_UNSIGNED_CODE", b.fmt("#define SIZEOF_UNSIGNED 4", .{}));
+    cfg.addIdent("SIZEOF_UNSIGNED_LONG_CODE", b.fmt("#define SIZEOF_UNSIGNED_LONG {d}", .{long_size}));
+    cfg.addIdent("SIZEOF_UNSIGNED_LONG_LONG_CODE", b.fmt("#define SIZEOF_UNSIGNED_LONG_LONG 8", .{}));
+    cfg.addValue("SIZEOF_WCHAR_T", i64, 4);
+    for ([_][]const u8{
+        "LIBACL_PKGCONFIG_VERSION",
+        "LIBATTR_PKGCONFIG_VERSION",
+        "LIBRICHACL_PKGCONFIG_VERSION",
+        "NTDDI_VERSION",
+        "WINVER",
+        "_FILE_OFFSET_BITS",
+        "_LARGE_FILES",
+        "_WIN32_WINNT",
+        "const",
+        "gid_t",
+        "id_t",
+        "intptr_t",
+        "mode_t",
+        "off_t",
+        "pid_t",
+        "size_t",
+        "ssize_t",
+        "uid_t",
+        "uintptr_t",
+    }) |name| cfg.addValue(name, @TypeOf(null), null);
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(cfg.getOutputFile(), "libarchive/stdk_vendor_libarchive_config.h");
+    return files.getDirectory();
+}
+
+const libzip_common_defines = [_][]const u8{
+    "ENABLE_FDOPEN",
+    "HAVE_STDBOOL_H",
+};
+
+const libzip_posix_defines = [_][]const u8{
+    "HAVE_DIRENT_H",
+    "HAVE_FILENO",
+    "HAVE_FSEEKO",
+    "HAVE_FTELLO",
+    "HAVE_LOCALTIME_R",
+    "HAVE_MKSTEMP",
+    "HAVE_SNPRINTF",
+    "HAVE_STRCASECMP",
+    "HAVE_STRDUP",
+    "HAVE_STRINGS_H",
+    "HAVE_STRTOLL",
+    "HAVE_STRTOULL",
+    "HAVE_UNISTD_H",
+};
+
+const libzip_windows_defines = [_][]const u8{
+    "HAVE__CLOSE",
+    "HAVE__DUP",
+    "HAVE__FDOPEN",
+    "HAVE__FILENO",
+    "HAVE__FSEEKI64",
+    "HAVE__FTELLI64",
+    "HAVE_FSEEKO",
+    "HAVE_FTELLO",
+    "HAVE__SETMODE",
+    "HAVE__SNPRINTF",
+    "HAVE__SNPRINTF_S",
+    "HAVE__SNWPRINTF_S",
+    "HAVE_SNPRINTF",
+    "HAVE__STAT64",
+    "HAVE__STRDUP",
+    "HAVE__STRICMP",
+    "HAVE__STRTOI64",
+    "HAVE__STRTOUI64",
+    "HAVE__UNLINK",
+};
+
+const libarchive_common_defines = [_][]const u8{
+    "HAVE_INT16_T",         "HAVE_INT32_T",                "HAVE_INT64_T",
+    "HAVE_INTMAX_T",        "HAVE_UINT8_T",                "HAVE_UINT16_T",
+    "HAVE_UINT32_T",        "HAVE_UINT64_T",               "HAVE_UINTMAX_T",
+    "HAVE_DECL_INT32_MAX",  "HAVE_DECL_INT32_MIN",         "HAVE_DECL_INT64_MAX",
+    "HAVE_DECL_INT64_MIN",  "HAVE_DECL_INTMAX_MAX",        "HAVE_DECL_INTMAX_MIN",
+    "HAVE_DECL_SIZE_MAX",   "HAVE_DECL_SSIZE_MAX",         "HAVE_DECL_STRERROR_R",
+    "HAVE_DECL_UINT32_MAX", "HAVE_DECL_UINT64_MAX",        "HAVE_DECL_UINTMAX_MAX",
+    "HAVE_INTTYPES_H",      "HAVE_STDINT_H",               "HAVE_STDARG_H",
+    "HAVE_STDIO_H",         "HAVE_STDLIB_H",               "HAVE_STRING_H",
+    "HAVE_STRINGS_H",       "HAVE_ERRNO_H",                "HAVE_LIMITS_H",
+    "HAVE_CTYPE_H",         "HAVE_UNISTD_H",               "HAVE_FCNTL_H",
+    "HAVE_TIME_H",          "HAVE_SIGNAL_H",               "HAVE_DIRENT_H",
+    "HAVE_SYS_TYPES_H",     "HAVE_SYS_STAT_H",             "HAVE_SYS_TIME_H",
+    "HAVE_SYS_PARAM_H",     "HAVE_SYS_WAIT_H",             "HAVE_SYS_SELECT_H",
+    "HAVE_SYS_POLL_H",      "HAVE_POLL_H",                 "HAVE_SYS_IOCTL_H",
+    "HAVE_SYS_MOUNT_H",     "HAVE_SYS_STATVFS_H",          "HAVE_SYS_UTSNAME_H",
+    "HAVE_SYS_CDEFS_H",     "HAVE_PWD_H",                  "HAVE_GRP_H",
+    "HAVE_REGEX_H",         "HAVE_FNMATCH_H",              "HAVE_LOCALE_H",
+    "HAVE_LANGINFO_H",      "HAVE_WCHAR_H",                "HAVE_WCTYPE_H",
+    "HAVE_PATHS_H",         "HAVE_DLFCN_H",                "HAVE_SPAWN_H",
+    "HAVE_PTHREAD_H",       "HAVE_GETTIMEOFDAY",           "HAVE_MEMMOVE",
+    "HAVE_STRCHR",          "HAVE_STRRCHR",                "HAVE_STRDUP",
+    "HAVE_STRERROR",        "HAVE_STRERROR_R",             "HAVE_STRFTIME",
+    "HAVE_STRNLEN",         "HAVE_FSEEKO",                 "HAVE_MKDIR",
+    "HAVE_MKFIFO",          "HAVE_MKNOD",                  "HAVE_FCHDIR",
+    "HAVE_FCHMOD",          "HAVE_FCHOWN",                 "HAVE_FTRUNCATE",
+    "HAVE_LINK",            "HAVE_LSTAT",                  "HAVE_READLINK",
+    "HAVE_SYMLINK",         "HAVE_UNLINKAT",               "HAVE_UTIMES",
+    "HAVE_UTIMENSAT",       "HAVE_FUTIMES",                "HAVE_FUTIMENS",
+    "HAVE_GETEUID",         "HAVE_GETEGID",                "HAVE_GETPID",
+    "HAVE_GETPWNAM_R",      "HAVE_GETPWUID_R",             "HAVE_GETGRGID_R",
+    "HAVE_GETGRNAM_R",      "HAVE_GMTIME_R",               "HAVE_LOCALTIME_R",
+    "HAVE_CTIME_R",         "HAVE_VPRINTF",                "HAVE_FORK",
+    "HAVE_VFORK",           "HAVE_PIPE",                   "HAVE_POLL",
+    "HAVE_SELECT",          "HAVE_SETENV",                 "HAVE_UNSETENV",
+    "HAVE_SIGACTION",       "HAVE_WAITPID",                "HAVE_FSTAT",
+    "HAVE_FSTATAT",         "HAVE_FSTATFS",                "HAVE_STATVFS",
+    "HAVE_SYSCONF",         "HAVE_TIMEGM",                 "HAVE_TZSET",
+    "HAVE_MBRTOWC",         "HAVE_WCRTOMB",                "HAVE_WCTOMB",
+    "HAVE_WCSCMP",          "HAVE_WCSCPY",                 "HAVE_WCSLEN",
+    "HAVE_WMEMCMP",         "HAVE_WMEMCPY",                "HAVE_WMEMMOVE",
+    "HAVE_WCHAR_T",         "HAVE_OPENAT",                 "HAVE_DIRFD",
+    "HAVE_FDOPENDIR",       "HAVE_GETLINE",                "HAVE_EILSEQ",
+    "HAVE_SETLOCALE",       "HAVE_STRUCT_STAT_ST_BLKSIZE", "HAVE_STRUCT_TM_TM_GMTOFF",
+    "HAVE_LIBZ",            "HAVE_ZLIB_H",                 "SAFE_TO_DEFINE_EXTENSIONS",
+};
+
+const libarchive_apple_defines = [_][]const u8{
+    "HAVE_DECL_XATTR_NOFOLLOW",              "HAVE_SYS_XATTR_H",              "HAVE_COPYFILE_H",
+    "HAVE_MEMBERSHIP_H",                     "HAVE_UTIME",                    "HAVE_UTIME_H",
+    "HAVE_ARC4RANDOM_BUF",                   "HAVE_CHFLAGS",                  "HAVE_CHOWN",
+    "HAVE_CHROOT",                           "HAVE_CLOSEFROM",                "HAVE_D_MD_ORDER",
+    "HAVE_FCHFLAGS",                         "HAVE_GETVFSBYNAME",             "HAVE_LCHFLAGS",
+    "HAVE_LCHMOD",                           "HAVE_LCHOWN",                   "HAVE_NL_LANGINFO",
+    "HAVE_STRUCT_STATFS_F_IOSIZE",           "HAVE_STRUCT_STAT_ST_BIRTHTIME", "HAVE_STRUCT_STAT_ST_FLAGS",
+    "HAVE_STRUCT_STAT_ST_MTIMESPEC_TV_NSEC", "HAVE_STRUCT_VFSCONF",           "HAVE_TCGETATTR",
+    "HAVE_TCSETATTR",
+};
+
+const libarchive_posix_defines = [_][]const u8{
+    "HAVE_FCNTL",                   "HAVE_SYS_STATFS_H",
+    "HAVE_SYS_VFS_H",               "HAVE_SYS_SYSMACROS_H",
+    "HAVE_STATFS",                  "HAVE_STRUCT_STATFS",
+    "HAVE_STRUCT_STATFS_F_NAMEMAX", "HAVE_STRUCT_STAT_ST_MTIM_TV_NSEC",
+};
+
+const libarchive_bsd_defines = [_][]const u8{
+    "HAVE_FCNTL",                       "HAVE_SYS_STATVFS_H",
+    "HAVE_STRUCT_STAT_ST_MTIM_TV_NSEC",
+};
 
 pub fn hostFormat(host: std.Build.ResolvedTarget) []const u8 {
     return switch (host.result.os.tag) {

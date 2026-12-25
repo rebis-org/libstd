@@ -119,6 +119,7 @@ pub const Closure = struct {
     library: Library,
     path: []const u8,
     revision: []const u8,
+    version: []const u8 = "",
 
     groups: []const Group,
     include_roots: []const []const u8,
@@ -818,6 +819,7 @@ const libarchive = struct {
         .library = .libarchive,
         .path = "vendor/libarchive",
         .revision = "68acf70c1fb6e490e45bbd0c29590945c29a069d",
+        .version = "3.8.12",
         .groups = &.{.{ .sources = &sources }},
         .include_roots = &.{"libarchive"},
         .dependencies = &.{.zlib},
@@ -985,11 +987,12 @@ const libzip = struct {
         .library = .libzip,
         .path = "vendor/libzip",
         .revision = "8e037534ccd62f444abbe4ce265443ee74bbfeb3",
+        .version = "1.12.1",
         .groups = &.{
             .{ .target = .posix, .sources = &posix_sources, .flags = &.{"-D_GNU_SOURCE"} },
             .{ .target = .windows, .sources = &windows_sources, .flags = &.{"-DWIN32_LEAN_AND_MEAN"} },
         },
-        .defines = &.{"-DZIP_EXTERN="},
+        .defines = &.{ "-DZIP_EXTERN=", "-DHAVE_LIBZ" },
         .include_roots = &.{"lib"},
         .dependencies = &.{.zlib},
         .configure = .{
