@@ -21,6 +21,7 @@ pub const primitive = struct {
     pub const io = @import("primitive/io.zig");
     pub const limits = @import("primitive/limits.zig");
     pub const measurement = @import("primitive/measurement.zig");
+    pub const price = @import("primitive/price.zig");
     pub const spanguard = @import("primitive/spanguard.zig");
     pub const tee = @import("primitive/tee.zig");
 };
