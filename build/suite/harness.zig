@@ -308,15 +308,39 @@ pub fn containsBytes(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-pub fn crc32Ieee(bytes: []const u8) u32 {
-    var crc: u32 = 0xffff_ffff;
-    for (bytes) |byte| {
-        var shifted = crc ^ byte;
-        var bit: u5 = 0;
-        while (bit < 8) : (bit += 1) {
-            crc = if ((shifted & 1) != 0) (shifted >> 1) ^ 0xedb8_8320 else shifted >> 1;
-            shifted = crc;
+fn crcBitwise(comptime T: type, bytes: []const u8, comptime polynomial: T, comptime reflected: bool, comptime initial: T, comptime xor_out: T) T {
+    const shift_one: std.math.Log2Int(T) = 1;
+    const top_shift: std.math.Log2Int(T) = @intCast(@bitSizeOf(T) - 8);
+    const high_shift: std.math.Log2Int(T) = @intCast(@bitSizeOf(T) - 1);
+    var crc: T = initial;
+    if (comptime reflected) {
+        for (bytes) |byte| {
+            crc ^= @as(T, byte);
+            var bit: u5 = 0;
+            while (bit < 8) : (bit += 1) {
+                crc = if ((crc & @as(T, 1)) != 0) (crc >> shift_one) ^ polynomial else crc >> shift_one;
+            }
+        }
+    } else {
+        for (bytes) |byte| {
+            crc ^= @as(T, byte) << top_shift;
+            var bit: u5 = 0;
+            while (bit < 8) : (bit += 1) {
+                crc = if ((crc & (@as(T, 1) << high_shift)) != 0) (crc << shift_one) ^ polynomial else crc << shift_one;
+            }
         }
     }
-    return ~crc;
+    return crc ^ xor_out;
+}
+
+pub fn crc32Ieee(bytes: []const u8) u32 {
+    return crcBitwise(u32, bytes, 0xedb8_8320, true, 0xffff_ffff, 0xffff_ffff);
+}
+
+pub fn crc64xz(bytes: []const u8) u64 {
+    return crcBitwise(u64, bytes, 0xc96c_5795_d787_0f42, true, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff);
+}
+
+pub fn bzip2Crc32(bytes: []const u8) u32 {
+    return crcBitwise(u32, bytes, 0x04c1_1db7, false, 0xffff_ffff, 0xffff_ffff);
 }

@@ -80,10 +80,10 @@ primitives	primitive aes boundary
 primitives	primitive rejection boundary
 primitives	primitive state boundary
 primitives	LEB128 boundary
-checksum	crc32 kernel equivalence corpus_01
-checksum	crc32 kernel equivalence corpus_02
-checksum	crc32 kernel equivalence corpus_03
-checksum	crc32 kernel equivalence corpus_04
+checksum	checksum kernel equivalence corpus_01
+checksum	checksum kernel equivalence corpus_02
+checksum	checksum kernel equivalence corpus_03
+checksum	checksum kernel equivalence corpus_04
 provider	gzip providers agree corpus_01
 provider	gzip providers agree corpus_02
 provider	gzip providers agree corpus_03
