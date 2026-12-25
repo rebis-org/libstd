@@ -161,7 +161,7 @@ jobs:
         with:
           name: dist-${{ matrix.dist_provider }}
           path: |
-            zig-out/*.zip
+            zig-out/*.tar.gz
           if-no-files-found: error
           overwrite: true
           retention-days: 7

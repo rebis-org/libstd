@@ -15,10 +15,10 @@ case "${1:-}" in
         continue
       fi
       count=0
-      for archive in "$dir"/*.zip; do
+      for archive in "$dir"/*.tar.gz; do
         base="$(basename "$archive")"
         case "$base" in
-          *-"$provider"-*.zip) ;;
+          *-"$provider"-*.tar.gz) ;;
           *)
             echo "::error::artifact dist-$provider carries $base, which is not a $provider archive"
             failed=1
@@ -28,7 +28,7 @@ case "${1:-}" in
         count=$((count + 1))
       done
       if [ "$count" -eq 0 ]; then
-        echo "::error::artifact dist-$provider carries no $provider zip archive"
+        echo "::error::artifact dist-$provider carries no $provider tar.gz archive"
         failed=1
       fi
     done
@@ -48,11 +48,11 @@ case "${1:-}" in
     fi
     mkdir -p release
     for provider in "${providers[@]}"; do
-      for archive in "dist/dist-$provider"/*-"$provider"-*.zip; do
+      for archive in "dist/dist-$provider"/*-"$provider"-*.tar.gz; do
         mv "$archive" release/
       done
     done
-    archives=(release/*.zip)
+    archives=(release/*.tar.gz)
     if [ "${#archives[@]}" -eq 0 ]; then
       echo "::error::no archives staged for the release"
       exit 1
@@ -64,7 +64,7 @@ case "${1:-}" in
     version="$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon)"
     [[ -n "$version" ]] || { echo "build.zig.zon carries no .version" >&2; exit 1; }
     tag="$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-    assets=(release/*.zip)
+    assets=(release/*.tar.gz)
     [[ "${#assets[@]}" -gt 0 ]] || { echo "no archives staged for the release" >&2; exit 1; }
 
     retry() {
