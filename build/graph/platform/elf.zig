@@ -34,7 +34,7 @@ pub fn addArchive(
             _ = stage.addCopyFile(library.getEmittedBin(), b.fmt("libstd/lib/{s}/{s}", .{ @tagName(slice.arch), libName(os_tag, linkage) }));
         }
     }
-    return context.addZipArchive(b, distribution, stage, output_name);
+    return context.addTarArchive(b, distribution, stage, output_name);
 }
 
 fn libName(comptime os_tag: std.Target.Os.Tag, comptime linkage: std.lang.LinkMode) []const u8 {

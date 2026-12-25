@@ -4,6 +4,7 @@ const manifest = @import("../../plan/manifest.zig");
 const providers = @import("../../providers.zig");
 const context = @import("../context.zig");
 const foreign = @import("../foreign.zig");
+const host_tool = @import("../host.zig");
 const notice = @import("../notice.zig");
 const product = @import("../product.zig");
 
@@ -30,25 +31,15 @@ pub fn addArchive(
     const framework = xcframework.addOutputDirectoryArg("stdk.xcframework");
     const notices = b.addWriteFiles();
     notice.stageInto(b, notices, ctx.dist_closures, "");
-    const archive = b.addSystemCommand(&.{
-        "sh", "-c",
-        \\set -eu
-        \\rm -rf "$1"
-        \\mkdir -p "$1"
-        \\cp -R "$2" "$1/stdk.xcframework"
-        \\cp "$3" "$1/stdk.xcframework/stdk.catalog.json"
-        \\if [ -n "$(ls -A "$4")" ]; then cp -R "$4"/. "$1/stdk.xcframework/"; fi
-        \\out="$(cd "$(dirname "$5")" && pwd)/$(basename "$5")"
-        \\cd "$1"
-        \\zip -qry "$out" stdk.xcframework
-        ,
-        "sh",
-    });
-    _ = archive.addOutputDirectoryArg("stage");
-    archive.addDirectoryArg(framework);
-    archive.addFileArg2(ctx.generated.catalog, .{});
-    archive.addDirectoryArg(notices.getDirectory());
-    return archive.addOutputFileArg(output_name);
+    const run = host_tool.run(b, "pack");
+    const archive = run.addOutputFileArg(output_name);
+    run.addArg("--add-dir");
+    run.addPrefixedDirectoryArg("stdk.xcframework=", framework);
+    run.addArg("--add-file");
+    run.addPrefixedFileArg("stdk.xcframework/stdk.catalog.json=", ctx.generated.catalog);
+    run.addArg("--add-dir");
+    run.addPrefixedDirectoryArg("stdk.xcframework=", notices.getDirectory());
+    return archive;
 }
 
 fn buildSlice(b: *std.Build, ctx: *const context.Settings, slice: manifest.AppleSlice) std.Build.LazyPath {
@@ -113,49 +104,17 @@ fn archName(arch: std.Target.Cpu.Arch) []const u8 {
 }
 
 fn wrapFramework(b: *std.Build, library: std.Build.LazyPath, headers: std.Build.LazyPath, plist: std.Build.LazyPath, versioned: bool) std.Build.LazyPath {
-    const command = b.addSystemCommand(&.{
-        "sh", "-c",
-        b.fmt(
-            \\set -eu
-            \\rm -rf "$1"
-            \\if [ "$5" = versioned ]; then
-            \\    mkdir -p "$1/Versions/A/Headers" "$1/Versions/A/Modules" "$1/Versions/A/Resources"
-            \\    cp "$2" "$1/Versions/A/{s}"
-            \\    codesign --remove-signature "$1/Versions/A/{s}" 2>/dev/null || true
-            \\    cp "$3/stdk.h" "$1/Versions/A/Headers/stdk.h"
-            \\    cp "$3/module.modulemap" "$1/Versions/A/Headers/module.modulemap"
-            \\    cp "$3/module.modulemap" "$1/Versions/A/Modules/module.modulemap"
-            \\    cp "$4" "$1/Versions/A/Resources/Info.plist"
-            \\    ln -s A "$1/Versions/Current"
-            \\    ln -s Versions/Current/{s} "$1/{s}"
-            \\    ln -s Versions/Current/Headers "$1/Headers"
-            \\    ln -s Versions/Current/Modules "$1/Modules"
-            \\    ln -s Versions/Current/Resources "$1/Resources"
-            \\else
-            \\    mkdir -p "$1/Headers" "$1/Modules"
-            \\    cp "$2" "$1/{s}"
-            \\    codesign --remove-signature "$1/{s}" 2>/dev/null || true
-            \\    cp "$3/stdk.h" "$1/Headers/stdk.h"
-            \\    cp "$3/module.modulemap" "$1/Headers/module.modulemap"
-            \\    cp "$3/module.modulemap" "$1/Modules/module.modulemap"
-            \\    cp "$4" "$1/Info.plist"
-            \\fi
-            \\codesign --force --sign - "$1"
-        , .{
-            manifest.framework_binary,
-            manifest.framework_binary,
-            manifest.framework_binary,
-            manifest.framework_binary,
-            manifest.framework_binary,
-            manifest.framework_binary,
-        }),
-        "sh",
-    });
+    const command = host_tool.run(b, "wrap");
     const wrapped = command.addOutputDirectoryArg(manifest.framework_bundle);
+    command.addArg("--library");
     command.addFileArg2(library, .{});
-    command.addDirectoryArg(headers);
+    command.addArg("--headers");
+    command.addDirectoryArg2(headers, .{});
+    command.addArg("--plist");
     command.addFileArg2(plist, .{});
-    command.addArg(if (versioned) "versioned" else "flat");
+    command.addArg("--binary");
+    command.addArg(manifest.framework_binary);
+    if (versioned) command.addArg("--versioned");
     return wrapped;
 }
 

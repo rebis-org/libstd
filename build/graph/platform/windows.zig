@@ -25,5 +25,5 @@ pub fn addArchive(
         _ = stage.addCopyFile(dynamic_library.getEmittedBin(), b.fmt("libstd/bin/{s}/std.dll", .{@tagName(slice.arch)}));
         _ = stage.addCopyFile(dynamic_library.getEmittedImplib(), b.fmt("libstd/import/{s}/{s}", .{ @tagName(slice.arch), import_name }));
     }
-    return context.addZipArchive(b, distribution, stage, output_name);
+    return context.addTarArchive(b, distribution, stage, output_name);
 }

@@ -3,6 +3,7 @@ const std = @import("std");
 const manifest = @import("../plan/manifest.zig");
 const options = @import("../plan/options.zig");
 const demand = @import("demand.zig");
+const host_tool = @import("host.zig");
 const notice = @import("notice.zig");
 
 pub const Implementation = options.Implementation;
@@ -153,11 +154,12 @@ pub fn stageHeaderCatalog(stage: *std.Build.Step.WriteFile, ctx: *const Settings
     _ = stage.addCopyFile(ctx.generated.catalog, distribution.catalog);
 }
 
-pub fn addZipArchive(b: *std.Build, distribution: manifest.Distribution, stage: *std.Build.Step.WriteFile, output_name: []const u8) std.Build.LazyPath {
-    const zip = b.addSystemCommand(&.{ "zip", "-qry" });
-    const archive = zip.addOutputFileArg(output_name);
-    zip.addArg(archiveRoot(distribution));
-    zip.setCwd(stage.getDirectory());
+pub fn addTarArchive(b: *std.Build, distribution: manifest.Distribution, stage: *std.Build.Step.WriteFile, output_name: []const u8) std.Build.LazyPath {
+    const run = host_tool.run(b, "pack");
+    const archive = run.addOutputFileArg(output_name);
+    const root = archiveRoot(distribution);
+    run.addArg("--add-dir");
+    run.addPrefixedDirectoryArg(b.fmt("{s}=", .{if (std.mem.eql(u8, root, ".")) "" else root}), stage.getDirectory());
     return archive;
 }
 

@@ -57,7 +57,7 @@ pub fn expand(b: *std.Build, ctx: *context.Settings) void {
                     provider_ctx.dist_provider = provider;
                     provider_ctx.dist_libs_private = row.libraries_private;
                 }
-                const file_name = b.fmt("{s}-{s}.zip", .{ form.archive, ctx.dist_tag });
+                const file_name = b.fmt("{s}-{s}.tar.gz", .{ form.archive, ctx.dist_tag });
                 const archive = switch (comptime kindFor(form.id)) {
                     .elf => elf.addArchive(b, &provider_ctx, form, file_name, comptime osTag(form.id), comptime abiTag(form.id), comptime form.arch),
                     .pe => windows.addArchive(b, &provider_ctx, form, file_name, if (std.mem.startsWith(u8, form.id, "windows.msvc")) .msvc else .gnu, comptime form.arch),
