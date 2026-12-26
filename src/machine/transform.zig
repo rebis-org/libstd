@@ -720,8 +720,12 @@ pub fn decodeRun(format: u32, input: []const u8, output: []u8, scratch: []u8, re
         format_gzip => @call(.never_inline, GzipEngine.decode, .{ input, output, scratch, try gzipOptions(records, false, provider) }),
         format_zlib => @call(.never_inline, ZlibEngine.decode, .{ input, output, scratch, try zlibOptions(records, false, provider) }),
         format_zstd => blk: {
+            const options = try zstdOptions(records, false, provider, work);
+            if (options.dictionary == null and output.len >= @as(usize, options.window_size) + zstd_seam.block_size_max) {
+                break :blk @call(.never_inline, ZstdEngine.decodeInPlace, .{ input, output, scratch, options });
+            }
             var writer = std.Io.Writer.fixed(output);
-            try @call(.never_inline, ZstdEngine.decodeToWriter, .{ input, &writer, scratch, try zstdOptions(records, false, provider, work) });
+            try @call(.never_inline, ZstdEngine.decodeToWriter, .{ input, &writer, scratch, options });
             break :blk writer.end;
         },
         format_zstd_seekable => blk: {
