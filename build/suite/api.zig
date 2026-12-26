@@ -120,7 +120,6 @@ fn componentFormat(component: []const u8) ?Surface.Format {
     if (std.mem.eql(u8, component, "zlib")) return 2;
     if (std.mem.eql(u8, component, "lz4")) return 11;
     if (std.mem.eql(u8, component, "brotli")) return 5;
-    if (std.mem.eql(u8, component, "lz4-legacy")) return 12;
     if (std.mem.eql(u8, component, "tar")) return 19;
     return null;
 }
@@ -833,7 +832,6 @@ fn runPending(r: *harness.Runner) anyerror!void {
         .{ .component = "lz4", .verb = "decode" },
         .{ .component = "lz4", .verb = "encode" },
         .{ .component = "brotli", .verb = "decode" },
-        .{ .component = "lz4-legacy", .verb = "decode" },
         .{ .component = "tar", .verb = "encode" },
     };
     for (pairs) |pair| {

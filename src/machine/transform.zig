@@ -328,7 +328,8 @@ fn lzmaFileOptions(records: []const Record, encode: bool, input: []const u8, pro
         return .{ .codec = codec, .provider = provider };
     }
     const dict = try dictionaryOf(records, 6, 1, lzma_file_onprem.default_dictionary);
-    var codec = try lzma_file_onprem.encodeOptions(dict, input.len);
+    const properties_byte: ?u8 = if (scalar(records, 6, 6)) |value| try narrow(u8, value) else null;
+    var codec = try lzma_file_onprem.encodeOptionsWithProperties(dict, input.len, properties_byte);
     const params = try matchParams(records, true, 6);
     codec.match_finder_depth = params.depth;
     codec.lazy = params.lazy;

@@ -148,6 +148,9 @@ pub const Session = struct {
         return .{
             .name = found.name,
             .size = try chunkSize(found.entry.chunks),
+            .method = try chunkMethod(self, found.entry.chunks),
+            .encrypted = false,
+            .encoding = entry_mod.nameEncoding(found.name),
         };
     }
 
@@ -175,6 +178,29 @@ fn chunkSize(chunks: []const metadata_mod.Chunk) Exception!u64 {
     var total: u64 = 0;
     for (chunks) |chunk| total = try bounds.addU64(total, chunk.size);
     return total;
+}
+
+fn chunkMethod(session: *Session, chunks: []const metadata_mod.Chunk) Exception!?entry_mod.Method {
+    var selected: ?entry_mod.Method = null;
+    var saw_data = false;
+    for (chunks) |chunk| {
+        if (chunk.size == 0) continue;
+        saw_data = true;
+        if (chunk.block >= session.store.blocks.len) return error.DataException;
+        const mapped: ?entry_mod.Method = switch (session.store.blocks[chunk.block].compression) {
+            image.compression_none => .store,
+            image.compression_zstd => .zstd,
+            image.compression_lz4 => .lz4,
+            else => null,
+        };
+        const value = mapped orelse return null;
+        if (selected) |current| {
+            if (current != value) return null;
+        } else {
+            selected = value;
+        }
+    }
+    return if (saw_data) selected else .store;
 }
 
 fn dirEntryName(metadata: metadata_mod.Metadata, entry_index: usize) Exception![]const u8 {

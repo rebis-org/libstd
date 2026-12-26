@@ -169,6 +169,7 @@ pub fn Body(comptime c: type, comptime prefix: []const u8) type {
                 .name = name,
                 .method = stat.comp_method,
                 .flags = 0,
+                .name_encoding = .utf8,
                 .dos_time = 0,
                 .crc = stat.crc,
                 .compressed_size = std.math.cast(usize, stat.comp_size) orelse return error.ResourceException,

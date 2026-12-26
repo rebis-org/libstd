@@ -88,7 +88,7 @@ const Backend = struct {
                 .size = size,
                 .is_directory = is_directory,
                 .crc = if (raw.crc_defined != 0) raw.crc else null,
-                .coder = method.fromVendorId(raw.method) orelse .copy,
+                .coder = method.fromVendorId(raw.method),
                 .encrypted = raw.encrypted != 0,
                 .typeflag = if (is_directory) '5' else '0',
             },

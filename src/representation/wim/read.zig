@@ -3,6 +3,7 @@ const std = @import("std");
 const bounds = @import("substrate").primitive.bounds;
 const exception_prim = @import("substrate").primitive.exception;
 
+const entry_mod = @import("../entry.zig");
 const codec = @import("codec.zig");
 const metadata = @import("metadata.zig");
 const resource = @import("resource.zig");
@@ -282,10 +283,34 @@ fn inspectOrdinalExParts(parts: resource.Parts, ordinal: u64, scratch: []u8, opt
     var found = (try findEntry(parsed, ordinal, scratch[scratch.len - metadata.max_name_bytes ..])) orelse return error.DataException;
     if (resource.isZeroHash(&found.hash)) {
         found.size = 0;
+        found.method = .store;
     } else {
         found.size = try entrySizeEx(parsed, found.hash, options, carve);
+        if (blobLookup(parsed.blobs, found.hash) catch null) |blob| {
+            found.method = try blobMethod(parts, parsed, blob);
+        }
     }
     return found;
+}
+
+fn blobMethod(parts: resource.Parts, parsed: Parsed, blob: BlobEntry) Exception!?entry_mod.Method {
+    if (blob.solid) {
+        if (blob.solid_index >= parsed.solids.len) return error.DataException;
+        return wimMethod(parsed.solids[@intCast(blob.solid_index)].compression);
+    }
+    if (blob.res.flags & resource.reshdr_compressed == 0) return .store;
+    const bytes = try parts.bytes(blob.part);
+    const header = try resource.Header.read(bytes);
+    return wimMethod(header.compression);
+}
+
+fn wimMethod(compression: codec.Codec) ?entry_mod.Method {
+    return switch (compression) {
+        .store => .store,
+        .xpress => .xpress,
+        .lzx => .lzx,
+        .lzms => .lzms,
+    };
 }
 
 pub fn volumeInspectOrdinal(parts: []const []const u8, ordinal: u64, scratch: []u8, options: DecodeOptions) Exception!EntryInfo {

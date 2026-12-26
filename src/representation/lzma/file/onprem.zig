@@ -79,6 +79,14 @@ pub fn encodeOptions(dictionary: u32, unpack_size: ?u64) Exception!lzma.Options 
     };
 }
 
+pub fn encodeOptionsWithProperties(dictionary: u32, unpack_size: ?u64, properties_byte: ?u8) Exception!lzma.Options {
+    var options = try encodeOptions(dictionary, unpack_size);
+    if (properties_byte) |byte| {
+        options.properties = lzma.Properties.decode(byte, dictionary) catch return error.CallException;
+    }
+    return options;
+}
+
 pub fn inspect(input: []const u8) Exception!Header {
     return Header.parse(input);
 }

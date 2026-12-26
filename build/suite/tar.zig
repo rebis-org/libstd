@@ -87,91 +87,6 @@ fn readOrdinal(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8,
     return typed.execute(r, &plan, &source, &sink, .{ .begin_ordinal = ordinal });
 }
 
-const InfoOutcome = struct {
-    status: u32 = typed.Status.ok,
-    fault: typed.Fault = undefined,
-    meta: typed.Metadata = undefined,
-};
-
-fn openReadSession(r: *Runner, session: *typed.Session, source: *typed.Source, storage_out: *?[]u8) u32 {
-    var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return typed.Status.insufficient_capacity;
-    var attempts: usize = 0;
-    while (attempts < 64) : (attempts += 1) {
-        if (storage_out.*) |slice| {
-            r.gpa.free(slice);
-            storage_out.* = null;
-        }
-        const storage = r.gpa.alloc(u8, storage_len) catch {
-            session.fault = typed.emptyFault();
-            session.fault.cause = typed.cause.memory;
-            return typed.Status.insufficient_capacity;
-        };
-        storage_out.* = storage;
-        source.reset();
-        if (session.plan.prefix_len > 0) _ = source.seekTo(session.plan.prefix_len);
-        const status_value = session.open(storage);
-        if (status_value == typed.Status.ok) return typed.Status.ok;
-        if (status_value == typed.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity) {
-            const required = std.math.cast(usize, session.fault.required) orelse 0;
-            if (required > storage_len and attempts < 63) {
-                storage_len = required;
-                continue;
-            }
-        }
-        return status_value;
-    }
-    return typed.Status.insufficient_capacity;
-}
-
-fn readInfo(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option) InfoOutcome {
-    var out = InfoOutcome{ .fault = typed.emptyFault(), .meta = typed.emptyMetadata() };
-    var source = typed.Source.span(archive);
-    var sink = typed.Sink.counting();
-    var source_stream = source.stream();
-    var sink_stream = sink.stream();
-    var option_storage: [256]u8 = undefined;
-    const options = typed.encodeOptions(&option_storage, extra);
-    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{ .options = options }).?;
-    var session = typed.Session.init(&plan);
-    out.status = session.probe();
-    if (out.status != typed.Status.ok) {
-        out.fault = session.fault;
-        r.status = out.status;
-        r.fault = out.fault;
-        r.resolution = session.resolution;
-        r.response.byte_length = 0;
-        return out;
-    }
-    var storage: ?[]u8 = null;
-    defer if (storage) |slice| r.gpa.free(slice);
-    const open_status = openReadSession(r, &session, &source, &storage);
-    if (open_status != typed.Status.ok) {
-        out.status = open_status;
-        out.fault = session.fault;
-        r.status = out.status;
-        r.fault = out.fault;
-        r.resolution = session.resolution;
-        r.response.byte_length = 0;
-        return out;
-    }
-    var meta = typed.emptyMetadata();
-    meta.ordinal = ordinal;
-    if (name_buf.len != 0) meta.name = name_buf.ptr;
-    meta.name_capacity = name_buf.len;
-    var link_buf: [4096]u8 = undefined;
-    meta.link = &link_buf;
-    meta.link_capacity = link_buf.len;
-    out.status = session.entry(typed.op.info, &meta);
-    out.meta = meta;
-    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
-    r.status = out.status;
-    r.fault = out.fault;
-    r.resolution = session.resolution;
-    r.response.byte_length = if (out.status == typed.Status.ok) meta.size else 0;
-    _ = session.close();
-    return out;
-}
-
 fn setupTar(r: *Runner) void {
     r.profile_id = harness.ids.tar;
 }
@@ -370,7 +285,7 @@ fn tarEncErrors(r: *Runner) !void {
 }
 
 fn queryTypeflag(r: *Runner, archive: []const u8, name_buffer: []u8) !u64 {
-    const info = readInfo(r, harness.ids.tar, archive, 0, name_buffer, &.{});
+    const info = typed.readInfo(r, harness.ids.tar, archive, 0, name_buffer, &.{}, .{});
     if (info.status != abi.Status.ok) return error.TarTypeflagQueryFailed;
     if (info.meta.name_length != "plain.txt".len or !std.mem.eql(u8, name_buffer[0.."plain.txt".len], "plain.txt")) return error.TarTypeflagNameMismatch;
     return info.meta.type;

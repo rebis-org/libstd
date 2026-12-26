@@ -6,6 +6,7 @@ const contract = @import("substrate").contract;
 pub const types = @import("types.zig");
 
 pub const format_reserved: types.Format = 100;
+pub const max_format: types.Format = formats[formats.len - 1].value;
 
 pub const FormatEntry = struct { name: []const u8, macro: []const u8, value: types.Format };
 
@@ -65,7 +66,8 @@ fn familyFor(comptime descriptor: contract.Descriptor) types.Family {
     return switch (descriptor.class) {
         .volume => types.family.volume,
         .grammar => if (isTransformGrammar(descriptor.name)) types.family.transform else types.family.archive,
-        .slice, .streaming, .filter, .digest => types.family.transform,
+        .slice, .streaming, .filter => types.family.transform,
+        .digest => types.family.primitive,
     };
 }
 
@@ -112,6 +114,7 @@ fn build() Build {
         for (formats) |format| {
             const descriptor_index = findDescriptor(format.name) orelse continue;
             const descriptor = components.descriptors[descriptor_index];
+            if (descriptor.class == .digest) @compileError("digest profiles are not ABI format rows in catalog 1.");
             const family = familyFor(descriptor);
             const start = tags.len;
             for (descriptor.parameters) |parameter| {
@@ -236,8 +239,10 @@ pub const json: []const u8 = blk: {
 };
 
 comptime {
+    if (formats.len == 0) @compileError("the ABI format table is empty.");
     for (formats, 0..) |format, index_value| {
-        if (format.value != index_value) @compileError("format values must follow the ABI order.");
+        if (format.value >= format_reserved) @compileError("active formats overlap the reserved format range.");
+        if (index_value > 0 and format.value <= formats[index_value - 1].value) @compileError("format values must be strictly increasing.");
     }
     if (formats.len > format_reserved) @compileError("active formats overlap the reserved format range.");
     if (descriptors.len != rows.len) @compileError("the static descriptor table drifted from the catalog rows.");

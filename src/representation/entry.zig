@@ -5,6 +5,34 @@ const exception_prim = @import("substrate").primitive.exception;
 
 const Exception = exception_prim.Exception;
 
+pub const Method = enum {
+    store,
+    shrink,
+    implode,
+    deflate,
+    deflate64,
+    bzip2,
+    lzma,
+    lzma2,
+    xz,
+    zstd,
+    lz4,
+    lzo,
+    ppmd,
+    rar,
+    xpress,
+    lzx,
+    lzms,
+    jpeg,
+    wavpack,
+};
+
+pub const NameEncoding = enum { utf8, cp437, bytes };
+
+pub fn nameEncoding(name: []const u8) NameEncoding {
+    return if (std.unicode.utf8ValidateSlice(name)) .utf8 else .bytes;
+}
+
 pub const Flags = struct {
     name: bool = false,
     data: bool = false,
@@ -24,6 +52,7 @@ pub const Flags = struct {
     rdevminor: bool = false,
     ino: bool = false,
     nlink: bool = false,
+    encoding: bool = false,
 
     pub fn bits(self: Flags) u32 {
         var value: u32 = 0;
@@ -45,6 +74,7 @@ pub const Flags = struct {
         if (self.rdevminor) value |= 1 << 15;
         if (self.ino) value |= 1 << 16;
         if (self.nlink) value |= 1 << 17;
+        if (self.encoding) value |= 1 << 18;
         return value;
     }
 };
@@ -63,6 +93,7 @@ pub const Manifest = struct {
     method: u64 = 0,
     filter: u64 = 0,
     encrypted: bool = false,
+    encoding: u64 = 0,
     devmajor: u64 = 0,
     devminor: u64 = 0,
     rdevmajor: u64 = 0,
@@ -83,9 +114,10 @@ pub const Info = struct {
     mode: ?u64 = null,
     mtime: ?u64 = null,
     typeflag: ?u64 = null,
-    method: ?u64 = null,
+    method: ?Method = null,
     filter: ?u64 = null,
     encrypted: ?bool = null,
+    encoding: ?NameEncoding = null,
     devmajor: ?u64 = null,
     devminor: ?u64 = null,
     rdevmajor: ?u64 = null,

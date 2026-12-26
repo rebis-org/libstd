@@ -122,6 +122,7 @@ pub fn Walker(comptime Ops: type) type {
         path: PathType,
         budget: u64,
         started: bool = false,
+        include_dirs: bool = false,
 
         pub fn init(ops: *Ops, frames: []Frame, path_buf: []u8, budget: u64) Exception!Self {
             if (frames.len < max_depth + 1) return error.CapacityException;
@@ -161,10 +162,18 @@ pub fn Walker(comptime Ops: type) type {
                 try self.guard.visit();
                 switch (entry.kind) {
                     .dir => {
+                        const full_name = if (self.include_dirs) try self.path.joined(entry.name) else &.{};
                         const opened = try self.ops.openDir(entry, frame_index + 1);
                         try self.guard.enter(opened.identity);
                         try self.path.push(entry.name, frame_index);
                         self.frames[frame_index + 1] = .{ .cursor = opened.cursor, .identity = opened.identity };
+                        if (self.include_dirs and self.guard.accept(target)) {
+                            return .{
+                                .ordinal = self.guard.ordinal,
+                                .name = full_name,
+                                .entry = entry,
+                            };
+                        }
                     },
                     .file => {
                         if (!self.guard.accept(target)) continue;

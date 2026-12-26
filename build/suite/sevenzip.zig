@@ -197,36 +197,6 @@ fn readOrdinal(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8,
     return failed;
 }
 
-fn openReadSession(r: *Runner, session: *typed.Session, source: *typed.Source, storage_out: *?[]u8) u32 {
-    var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return typed.Status.insufficient_capacity;
-    var attempts: usize = 0;
-    while (attempts < 64) : (attempts += 1) {
-        if (storage_out.*) |slice| {
-            r.gpa.free(slice);
-            storage_out.* = null;
-        }
-        const storage = r.gpa.alloc(u8, storage_len) catch {
-            session.fault = typed.emptyFault();
-            session.fault.cause = typed.cause.memory;
-            return typed.Status.insufficient_capacity;
-        };
-        storage_out.* = storage;
-        source.reset();
-        if (session.plan.prefix_len > 0) _ = source.seekTo(session.plan.prefix_len);
-        const status_value = session.open(storage);
-        if (status_value == typed.Status.ok) return typed.Status.ok;
-        if (status_value == typed.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity) {
-            const required = std.math.cast(usize, session.fault.required) orelse 0;
-            if (required > storage_len and attempts < 63) {
-                storage_len = required;
-                continue;
-            }
-        }
-        return status_value;
-    }
-    return typed.Status.insufficient_capacity;
-}
-
 const CountOutcome = struct {
     status: u32 = typed.Status.ok,
     fault: typed.Fault = undefined,
@@ -251,7 +221,7 @@ fn readCount(r: *Runner, archive: []const u8, extra: []const typed.Option, confi
     if (out.status == typed.Status.ok) {
         var storage: ?[]u8 = null;
         defer if (storage) |slice| r.gpa.free(slice);
-        out.status = openReadSession(r, &session, &source, &storage);
+        out.status = typed.openReadSession(r, &session, &source, &storage);
         if (out.status == typed.Status.ok) {
             var meta = typed.emptyMetadata();
             out.status = session.entry(typed.op.count, &meta);
@@ -267,50 +237,8 @@ fn readCount(r: *Runner, archive: []const u8, extra: []const typed.Option, confi
     return out;
 }
 
-const InfoOutcome = struct {
-    status: u32 = typed.Status.ok,
-    fault: typed.Fault = undefined,
-    meta: typed.Metadata = undefined,
-};
-
-fn readInfo(r: *Runner, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option, config: PlanConfig) InfoOutcome {
-    var out = InfoOutcome{ .fault = typed.emptyFault(), .meta = typed.emptyMetadata() };
-    var source = typed.Source.span(archive);
-    var sink = typed.Sink.counting();
-    var source_stream = source.stream();
-    var sink_stream = sink.stream();
-    var option_storage: [1024]u8 = undefined;
-    const option_bytes = typed.encodeOptions(&option_storage, extra);
-    var plan = typed.profilePlan(harness.ids.sevenzip, typed.verb.read, &source_stream, &sink_stream, .{
-        .provider = config.provider,
-        .options = option_bytes,
-        .limits = config.limits,
-    }).?;
-    var session = typed.Session.init(&plan);
-    out.status = session.probe();
-    if (out.status == typed.Status.ok) {
-        var storage: ?[]u8 = null;
-        defer if (storage) |slice| r.gpa.free(slice);
-        out.status = openReadSession(r, &session, &source, &storage);
-        if (out.status == typed.Status.ok) {
-            var meta = typed.emptyMetadata();
-            meta.ordinal = ordinal;
-            if (name_buf.len != 0) meta.name = name_buf.ptr;
-            meta.name_capacity = name_buf.len;
-            var link_buf: [4096]u8 = undefined;
-            meta.link = &link_buf;
-            meta.link_capacity = link_buf.len;
-            out.status = session.entry(typed.op.info, &meta);
-            out.meta = meta;
-            _ = session.close();
-        }
-    }
-    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
-    r.status = out.status;
-    r.fault = out.fault;
-    r.resolution = session.resolution;
-    r.response.byte_length = if (out.status == typed.Status.ok) out.meta.size else 0;
-    return out;
+fn readInfo(r: *Runner, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option, config: PlanConfig) typed.InfoOutcome {
+    return typed.readInfo(r, harness.ids.sevenzip, archive, ordinal, name_buf, extra, .{ .provider = config.provider, .limits = config.limits });
 }
 
 fn setup7z(r: *Runner) void {
@@ -327,6 +255,9 @@ fn sevenZipMetadata(r: *Runner, archive: []const u8, ordinal: u64, expected_name
     if (r.response.byte_length != expected_size or info.meta.size != expected_size) return error.SevenZipMetadataSizeMismatch;
     if (info.meta.name_length != expected_name.len or !std.mem.eql(u8, name_buffer[0..expected_name.len], expected_name)) return error.SevenZipMetadataNameMismatch;
     if (info.meta.type != expected_typeflag) return error.SevenZipMetadataTypeflagMismatch;
+    const facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((info.meta.flags & facts) != facts) return error.SevenZipMetadataFactsAbsent;
+    if (info.meta.method != typed.method.store or info.meta.encrypted != 0 or info.meta.encoding != typed.encoding.utf8) return error.SevenZipMetadataFactsMismatch;
 }
 
 fn sevenZipRejectWrite(r: *Runner, entries: []const SzEntry, status: u32) !void {
@@ -490,6 +421,15 @@ fn runCoded(r: *Runner) anyerror!void {
         };
         sz_coded_archive_size = try sevenZipWrite(r, &entries, &sz_coded_archive, &.{});
         try sevenZipEntryCount(r, sz_coded_archive[0..sz_coded_archive_size], 4);
+        var coded_name: [64]u8 = undefined;
+        const coded_info = readInfo(r, sz_coded_archive[0..sz_coded_archive_size], 0, &coded_name, &.{}, .{});
+        if (coded_info.status != abi.Status.ok) return error.CodedInfoStatus;
+        const coded_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+        if ((coded_info.meta.flags & coded_facts) != coded_facts) return error.CodedInfoFactsAbsent;
+        if (coded_info.meta.method != typed.method.store or coded_info.meta.encrypted != 0 or coded_info.meta.encoding != typed.encoding.utf8) return error.CodedInfoFactsMismatch;
+        var unicode_name: [64]u8 = undefined;
+        const unicode_info = readInfo(r, sz_coded_archive[0..sz_coded_archive_size], 2, &unicode_name, &.{}, .{});
+        if (unicode_info.status != abi.Status.ok or unicode_info.meta.encoding != typed.encoding.utf8) return error.CodedInfoUnicodeEncoding;
         const datas = [_][]const u8{ &sz_small, &sz_coded_data2_buf, &sz_coded_data3_buf };
         for (0..3) |i| {
             try sevenZipReadExpected(r, sz_coded_archive[0..sz_coded_archive_size], i, &sz_coded_output, datas[i], &.{}, .{});
@@ -655,6 +595,12 @@ fn runEncrypted(r: *Runner) anyerror!void {
     const entries = [_]SzEntry{entryPlain("m.txt", &sz_enc_data)};
     const crypto_options = [_]typed.Option{typed.bytesOption(1, 1, sz_enc_password)};
     sz_enc_archive_size = try sevenZipWrite(r, &entries, &sz_enc_archive, &crypto_options);
+    var encrypted_name: [32]u8 = undefined;
+    const encrypted_info = readInfo(r, sz_enc_archive[0..sz_enc_archive_size], 0, &encrypted_name, &.{}, .{});
+    if (encrypted_info.status != abi.Status.ok) return error.EncryptedInfoStatus;
+    const encrypted_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((encrypted_info.meta.flags & encrypted_facts) != encrypted_facts) return error.EncryptedInfoFactsAbsent;
+    if (encrypted_info.meta.method != typed.method.store or encrypted_info.meta.encrypted != 1 or encrypted_info.meta.encoding != typed.encoding.utf8) return error.EncryptedInfoFactsMismatch;
     try sevenZipReadExpected(r, sz_enc_archive[0..sz_enc_archive_size], 0, &sz_enc_output, &sz_enc_data, &crypto_options, .{});
     @memset(&sz_enc_output, 0xa5);
     _ = readOrdinal(r, sz_enc_archive[0..sz_enc_archive_size], 0, &sz_enc_output, &crypto_options, .{});
@@ -686,6 +632,12 @@ fn runEncrypted(r: *Runner) anyerror!void {
     if (std.mem.find(u8, typed.detailText(&r.fault), "password_lifetime") == null) return error.EncryptedLifetimeMismatch;
     const lzma2_entries = [_]SzEntry{entryWithMethod("l2.txt", &sz_enc_data, 4)};
     const lzma2_size = try sevenZipWrite(r, &lzma2_entries, &sz_enc_archive, &crypto_options);
+    var lzma2_name: [32]u8 = undefined;
+    const lzma2_info = readInfo(r, sz_enc_archive[0..lzma2_size], 0, &lzma2_name, &.{}, .{});
+    if (lzma2_info.status != abi.Status.ok) return error.Lzma2InfoStatus;
+    const lzma2_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((lzma2_info.meta.flags & lzma2_facts) != lzma2_facts) return error.Lzma2InfoFactsAbsent;
+    if (lzma2_info.meta.method != typed.method.lzma2 or lzma2_info.meta.encrypted != 1 or lzma2_info.meta.encoding != typed.encoding.utf8) return error.Lzma2InfoFactsMismatch;
     try sevenZipReadExpected(r, sz_enc_archive[0..lzma2_size], 0, &sz_enc_output, &sz_enc_data, &crypto_options, .{});
     const fixture_data = [_][]const u8{
         &fixtures.sz_lzma2_fixture,
@@ -694,11 +646,16 @@ fn runEncrypted(r: *Runner) anyerror!void {
         &fixtures.sz_bzip2_fixture,
         &fixtures.sz_lzma_fixture,
     };
-    for (fixture_data) |fixture_bytes| {
+    const fixture_methods = [_]u64{ typed.method.lzma2, typed.method.store, typed.method.deflate, typed.method.bzip2, typed.method.lzma };
+    for (fixture_data, fixture_methods) |fixture_bytes, expected_method| {
         @memset(&sz_enc_output, 0xa5);
         _ = readOrdinal(r, fixture_bytes, 0, &sz_enc_output, &crypto_options, .{});
         try harness.requireStatus(r, abi.Status.ok);
         if (r.response.byte_length != 97) return error.EncryptedFixtureReadMismatch;
+        var fixture_name: [32]u8 = undefined;
+        const fixture_info = readInfo(r, fixture_bytes, 0, &fixture_name, &crypto_options, .{});
+        if (fixture_info.status != abi.Status.ok) return error.EncryptedFixtureInfoStatus;
+        if (fixture_info.meta.method != expected_method or fixture_info.meta.encrypted != 1 or fixture_info.meta.encoding != typed.encoding.utf8) return error.EncryptedFixtureInfoFactsMismatch;
     }
     @memset(&sz_enc_output, 0xa5);
     _ = readOrdinal(r, &fixtures.sz_copy53_fixture, 0, &sz_enc_output, &crypto_options, .{});

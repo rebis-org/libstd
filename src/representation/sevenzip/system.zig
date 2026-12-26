@@ -96,7 +96,7 @@ const Backend = struct {
                         .size = try entrySize(entry),
                         .is_directory = is_directory,
                         .crc = null,
-                        .coder = .copy,
+                        .coder = null,
                         .encrypted = c.archive_entry_is_encrypted(entry) != 0,
                         .typeflag = if (is_directory) '5' else '0',
                     },

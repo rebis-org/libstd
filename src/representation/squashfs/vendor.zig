@@ -100,7 +100,13 @@ pub fn inspectOrdinal(archive: []const u8, ordinal: u64, scratch: []u8) Exceptio
     ));
     const length = std.math.cast(usize, info.name_length) orelse return error.ResourceException;
     if (length > session.name.len) return error.InternalException;
-    return .{ .name = session.name[0..length], .size = info.size };
+    const name = session.name[0..length];
+    return .{
+        .name = name,
+        .size = info.size,
+        .encrypted = false,
+        .encoding = entry_mod.nameEncoding(name),
+    };
 }
 
 pub fn decodeOrdinal(archive: []const u8, ordinal: u64, output: []u8, scratch: []u8) Exception!usize {

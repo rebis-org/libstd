@@ -109,6 +109,9 @@ fn runAbiSurface(r: *Runner) anyerror!void {
     if (s.stream_flags.read != 1 or s.stream_flags.write != 2 or s.stream_flags.seek != 4 or s.stream_flags.size != 8 or s.stream_flags.rewind != 16 or s.stream_flags.commit != 32) return error.AbiStreamFlagVocabulary;
     if (s.kind.stream != 1 or s.kind.allocator != 2 or s.kind.plan != 3 or s.kind.limits != 12) return error.AbiKindVocabulary;
     if (s.metadata_flags.name != 1 or s.metadata_flags.link != 2 or s.metadata_flags.size != 4 or s.metadata_flags.mtime != 8 or s.metadata_flags.mode != 16 or s.metadata_flags.uid != 32 or s.metadata_flags.gid != 64 or s.metadata_flags.type != 128) return error.AbiMetadataVocabulary;
+    if (s.metadata_flags.method != 256 or s.metadata_flags.encrypted != 512 or s.metadata_flags.encoding != 1024) return error.AbiMetadataVocabulary;
+    if (s.compression_method.store != 0 or s.compression_method.deflate != 8 or s.compression_method.lzma2 != 256 or s.compression_method.rar != 259 or s.compression_method.lzms != 262) return error.AbiMethodVocabulary;
+    if (s.name_encoding.utf8 != 0 or s.name_encoding.cp437 != 1 or s.name_encoding.bytes != 2) return error.AbiEncodingVocabulary;
     if (s.abi_version != 1 or s.catalog_version != 1) return error.AbiVersionVocabulary;
     if (@hasDecl(s, "Primitive") or @hasDecl(s, "Protocol") or @hasDecl(s, "Event") or @hasDecl(s, "Action")) return error.AbiReservedTypePresent;
     if (@sizeOf(usize) == 8) {
@@ -120,7 +123,7 @@ fn runAbiSurface(r: *Runner) anyerror!void {
         if (@sizeOf(s.Resolution) != 48) return error.AbiResolutionLayout;
         if (@sizeOf(s.Progress) != 40) return error.AbiProgressLayout;
         if (@sizeOf(s.Fault) != 48) return error.AbiFaultLayout;
-        if (@sizeOf(s.Metadata) != 160) return error.AbiMetadataLayout;
+        if (@sizeOf(s.Metadata) != 176) return error.AbiMetadataLayout;
         if (@sizeOf(s.Frame) != 96) return error.AbiFrameLayout;
         if (@sizeOf(s.Descriptor) != 72) return error.AbiDescriptorLayout;
         if (@sizeOf(s.Index) != 32) return error.AbiIndexLayout;
@@ -132,6 +135,7 @@ fn runAbiSurface(r: *Runner) anyerror!void {
         if (@offsetOf(s.Plan, "reserved_size") != 152) return error.AbiPlanReservedSizeOffset;
         if (@offsetOf(s.Fault, "required") != 24 or @offsetOf(s.Fault, "available") != 32 or @offsetOf(s.Fault, "detail") != 40) return error.AbiFaultOffsets;
         if (@offsetOf(s.Metadata, "uid") != 96 or @offsetOf(s.Metadata, "sink") != 120 or @offsetOf(s.Metadata, "part_offset") != 144 or @offsetOf(s.Metadata, "part_size") != 152) return error.AbiMetadataOffsets;
+        if (@offsetOf(s.Metadata, "method") != 160 or @offsetOf(s.Metadata, "encrypted") != 164 or @offsetOf(s.Metadata, "encoding") != 168) return error.AbiMetadataOffsets;
         if (@offsetOf(s.Frame, "output") != 32 or @offsetOf(s.Frame, "callback") != 80 or @offsetOf(s.Frame, "callback_context") != 88) return error.AbiFrameOffsets;
         if (@offsetOf(s.Descriptor, "name") != 8 or @offsetOf(s.Descriptor, "option_tags") != 48 or @offsetOf(s.Descriptor, "provider_mask") != 68) return error.AbiDescriptorOffsets;
         if (@offsetOf(s.Index, "count") != 16 or @offsetOf(s.Index, "descriptors") != 24) return error.AbiIndexOffsets;
@@ -931,6 +935,14 @@ fn runMachineMalformed(r: *Runner) anyerror!void {
     bad.flags = 0x80;
     if (!machineProbeFails(&bad, Surface.cause.call)) return error.MachinePlanFlags;
     bad = plan;
+    bad.flags = Surface.plan_flags.replay;
+    if (!machineProbeFails(&bad, Surface.cause.call)) return error.MachinePlanReplayNoRewind;
+    var rewind_no_seek = source;
+    rewind_no_seek.flags = Surface.stream_flags.read | Surface.stream_flags.rewind;
+    bad = plan;
+    bad.source = &rewind_no_seek;
+    if (!machineProbeFails(&bad, Surface.cause.call)) return error.MachinePlanRewindCallback;
+    bad = plan;
     bad.options = @ptrCast(&payload);
     bad.options_size = 0;
     if (!machineProbeFails(&bad, Surface.cause.call)) return error.MachinePlanOptionsPair;
@@ -1009,6 +1021,20 @@ fn runMachineMalformed(r: *Runner) anyerror!void {
     var bad_allocator = allocator;
     bad_allocator.header.kind = Surface.kind.plan;
     if (!machineOpenFails(&plan, null, 0, &bad_allocator, Surface.cause.call)) return error.MachineOpenAllocatorKind;
+
+    var replay_source_ctx = MachineSource{ .data = &payload, .pos = payload.len };
+    var replay_sink_ctx = MachineSink{ .data = r.encoded };
+    var replay_source = machineSourceStreamSized(&replay_source_ctx);
+    var replay_sink = machineSinkStream(&replay_sink_ctx, false);
+    var replay_plan = machinePlan(Surface.family.transform, Surface.verb.encode, machine_format_gzip, &replay_source, &replay_sink);
+    replay_plan.flags = Surface.plan_flags.replay;
+    var replay_res = std.mem.zeroes(Surface.Resolution);
+    var replay_fault = std.mem.zeroes(Surface.Fault);
+    try machineProbe(&replay_plan, &replay_res, &replay_fault);
+    var replay_handle: ?*Surface.Handle = null;
+    try machineOpen(&replay_plan, r.workspace[0..@intCast(replay_res.storage_size)], &replay_handle, &replay_fault);
+    if (replay_source_ctx.pos != 0) return error.MachineReplayRewind;
+    if (stdk_control(replay_handle, Surface.op.close) != Surface.status.ok) return error.MachineReplayClose;
 
     var handle: ?*Surface.Handle = null;
     try machineOpen(&plan, r.workspace[0..@intCast(res.storage_size)], &handle, &fault);
@@ -1825,6 +1851,9 @@ fn metaEntry(name: []const u8, size: u64, typeflag: u32) Surface.Metadata {
         .part_count = 0,
         .part_offset = 0,
         .part_size = 0,
+        .method = 0,
+        .encrypted = 0,
+        .encoding = 0,
     };
 }
 
@@ -1915,8 +1944,9 @@ fn runMachineArchiveTar(r: *Runner) anyerror!void {
         return error.TarInfo;
     }
     if (meta.size != 5 or meta.name_length != 5 or !std.mem.eql(u8, name_buf[0..5], "a.txt")) return error.TarInfoFields;
-    const tar_info_flags = Surface.metadata_flags.name | Surface.metadata_flags.size | Surface.metadata_flags.mtime | Surface.metadata_flags.uid | Surface.metadata_flags.type;
+    const tar_info_flags = Surface.metadata_flags.name | Surface.metadata_flags.size | Surface.metadata_flags.mtime | Surface.metadata_flags.uid | Surface.metadata_flags.type | Surface.metadata_flags.method | Surface.metadata_flags.encrypted | Surface.metadata_flags.encoding;
     if (meta.flags != tar_info_flags) return error.TarInfoFlags;
+    if (meta.method != Surface.compression_method.store or meta.encrypted != 0 or meta.encoding != Surface.name_encoding.utf8) return error.TarMetadataFacts;
 
     var zero_uid_name: [64]u8 = undefined;
     meta = std.mem.zeroes(Surface.Metadata);
@@ -1979,7 +2009,9 @@ fn runMachineArchiveZip(r: *Runner) anyerror!void {
     meta.name_capacity = name_buf.len;
     if (stdk_entry(handle, Surface.op.info, &meta) != Surface.status.ok) return error.ZipInfo;
     if (meta.size != payload.len or meta.name_length != 5 or !std.mem.eql(u8, name_buf[0..5], "x.bin")) return error.ZipInfoFields;
-    if (meta.flags != (Surface.metadata_flags.name | Surface.metadata_flags.size | Surface.metadata_flags.type)) return error.ZipInfoFlags;
+    const zip_info_flags = Surface.metadata_flags.name | Surface.metadata_flags.size | Surface.metadata_flags.type | Surface.metadata_flags.method | Surface.metadata_flags.encrypted | Surface.metadata_flags.encoding;
+    if (meta.flags != zip_info_flags) return error.ZipInfoFlags;
+    if (meta.method != Surface.compression_method.deflate or meta.encrypted != 0 or meta.encoding != Surface.name_encoding.utf8) return error.ZipMetadataFacts;
     meta = std.mem.zeroes(Surface.Metadata);
     meta.header = .{ .structure_size = @sizeOf(Surface.Metadata), .kind = Surface.kind.metadata };
     if (stdk_entry(handle, Surface.op.begin, &meta) != Surface.status.ok) return error.ZipBegin;

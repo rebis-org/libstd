@@ -236,36 +236,6 @@ fn readParts(r: *Runner, profile: harness.Id, parts: []const []const u8, ordinal
     return executeRead(r, &plan, &source, &sink, ordinal, harness.isIdEqual(profile, harness.ids.rar));
 }
 
-fn openReadSession(r: *Runner, session: *typed.Session, source: *typed.Source, storage_out: *?[]u8) u32 {
-    var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return typed.Status.insufficient_capacity;
-    var attempts: usize = 0;
-    while (attempts < 64) : (attempts += 1) {
-        if (storage_out.*) |slice| {
-            r.gpa.free(slice);
-            storage_out.* = null;
-        }
-        const storage = r.gpa.alloc(u8, storage_len) catch {
-            session.fault = typed.emptyFault();
-            session.fault.cause = typed.cause.memory;
-            return typed.Status.insufficient_capacity;
-        };
-        storage_out.* = storage;
-        source.reset();
-        if (session.plan.prefix_len > 0) _ = source.seekTo(session.plan.prefix_len);
-        const status_value = session.open(storage);
-        if (status_value == typed.Status.ok) return typed.Status.ok;
-        if (status_value == typed.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity) {
-            const required = std.math.cast(usize, session.fault.required) orelse 0;
-            if (required > storage_len and attempts < 63) {
-                storage_len = required;
-                continue;
-            }
-        }
-        return status_value;
-    }
-    return typed.Status.insufficient_capacity;
-}
-
 const CountOutcome = struct {
     status: u32 = typed.Status.ok,
     fault: typed.Fault = undefined,
@@ -289,7 +259,7 @@ fn readCount(r: *Runner, profile: harness.Id, archive: []const u8, extra: []cons
     var storage: ?[]u8 = null;
     defer if (storage) |slice| r.gpa.free(slice);
     out.status = session.probe();
-    if (out.status == typed.Status.ok) out.status = openReadSession(r, &session, &source, &storage);
+    if (out.status == typed.Status.ok) out.status = typed.openReadSession(r, &session, &source, &storage);
     if (out.status == typed.Status.ok) {
         var meta = typed.emptyMetadata();
         out.status = session.entry(typed.op.count, &meta);
@@ -304,48 +274,8 @@ fn readCount(r: *Runner, profile: harness.Id, archive: []const u8, extra: []cons
     return out;
 }
 
-const InfoOutcome = struct {
-    status: u32 = typed.Status.ok,
-    fault: typed.Fault = undefined,
-    meta: typed.Metadata = undefined,
-};
-
-fn readInfo(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option, config: PlanConfig) InfoOutcome {
-    var out = InfoOutcome{ .fault = typed.emptyFault(), .meta = typed.emptyMetadata() };
-    var source = typed.Source.span(archive);
-    var sink = typed.Sink.counting();
-    var source_stream = source.stream();
-    var sink_stream = sink.stream();
-    var option_storage: [1024]u8 = undefined;
-    const option_bytes = typed.encodeOptions(&option_storage, extra);
-    var plan = typed.profilePlan(profile, typed.verb.read, &source_stream, &sink_stream, .{
-        .provider = config.provider,
-        .options = option_bytes,
-        .limits = config.limits,
-    }).?;
-    var session = typed.Session.init(&plan);
-    var storage: ?[]u8 = null;
-    defer if (storage) |slice| r.gpa.free(slice);
-    out.status = session.probe();
-    if (out.status == typed.Status.ok) out.status = openReadSession(r, &session, &source, &storage);
-    if (out.status == typed.Status.ok) {
-        var meta = typed.emptyMetadata();
-        meta.ordinal = ordinal;
-        if (name_buf.len != 0) meta.name = name_buf.ptr;
-        meta.name_capacity = name_buf.len;
-        var link_buf: [4096]u8 = undefined;
-        meta.link = &link_buf;
-        meta.link_capacity = link_buf.len;
-        out.status = session.entry(typed.op.info, &meta);
-        out.meta = meta;
-        _ = session.close();
-    }
-    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
-    r.status = out.status;
-    r.fault = out.fault;
-    r.resolution = session.resolution;
-    r.response.byte_length = if (out.status == typed.Status.ok) out.meta.size else 0;
-    return out;
+fn readInfo(r: *Runner, profile: harness.Id, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option, config: PlanConfig) typed.InfoOutcome {
+    return typed.readInfo(r, profile, archive, ordinal, name_buf, extra, .{ .provider = config.provider, .limits = config.limits });
 }
 
 const ManifestSlot = struct {
@@ -377,7 +307,7 @@ fn readManifest(r: *Runner, profile: harness.Id, archive: []const u8, slots: []M
     var storage: ?[]u8 = null;
     defer if (storage) |slice| r.gpa.free(slice);
     out.status = session.probe();
-    if (out.status == typed.Status.ok) out.status = openReadSession(r, &session, &source, &storage);
+    if (out.status == typed.Status.ok) out.status = typed.openReadSession(r, &session, &source, &storage);
     if (out.status == typed.Status.ok) {
         var count_meta = typed.emptyMetadata();
         out.status = session.entry(typed.op.count, &count_meta);
@@ -752,6 +682,9 @@ pub fn runInspectMetadata(r: *Runner) anyerror!void {
         } else {
             if (info.meta.uid != 0 or info.meta.mtime != 0) return error.MetadataScalarMismatch;
         }
+        const facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+        if ((info.meta.flags & facts) != facts) return error.MetadataFactsAbsent;
+        if (info.meta.method != typed.method.store or info.meta.encrypted != 0 or info.meta.encoding != typed.encoding.utf8) return error.MetadataFactsMismatch;
 
         var tiny: [2]u8 = undefined;
         const cramped = readInfo(r, profile_id, archive, query_ordinal, &tiny, &.{}, .{});
@@ -922,9 +855,20 @@ fn runIsoTree(r: *Runner) anyerror!void {
     const entries = [_]ArcEntry{ arcEntry("m1.txt", &arc_state.data1), arcEntry("sub/m2.txt", &arc_state.data2) };
     try arcQueryWrite(r, &entries);
     try arcWrite(r, &entries);
-    try arcQueryRead(r);
+    const count_outcome = readCount(r, harness.ids.iso, arc_state.archive[0..arc_state.archive_size], &.{}, .{});
+    try harness.requireStatus(r, abi.Status.ok);
+    if (count_outcome.count != 3) return error.IsoTreeCountMismatch;
     try arcReadOrdinal(r, 0, &arc_state.data1);
-    try arcReadOrdinal(r, 1, &arc_state.data2);
+    var tree_name: [64]u8 = undefined;
+    const dir_info = readInfo(r, harness.ids.iso, arc_state.archive[0..arc_state.archive_size], 1, &tree_name, &.{}, .{});
+    if (dir_info.status != abi.Status.ok) return error.IsoTreeDirInfoStatus;
+    if (dir_info.meta.name_length != 3 or !std.mem.eql(u8, tree_name[0..3], "sub")) return error.IsoTreeDirName;
+    if ((dir_info.meta.flags & typed.metadata_flags.type) == 0 or dir_info.meta.type != '5') return error.IsoTreeDirType;
+    if (dir_info.meta.size != 0) return error.IsoTreeDirSize;
+    const iso_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((dir_info.meta.flags & iso_facts) != iso_facts) return error.IsoTreeFactsAbsent;
+    if (dir_info.meta.method != typed.method.store or dir_info.meta.encrypted != 0 or dir_info.meta.encoding != typed.encoding.utf8) return error.IsoTreeFactsMismatch;
+    try arcReadOrdinal(r, 2, &arc_state.data2);
     const bin = "/usr/bin/bsdtar";
     try requireTool(bin);
     const image_path = try r.gpa.print("zig-out/oracles/iso-tree-{d}.iso", .{r.corpus_index});
@@ -978,7 +922,15 @@ fn runAge(r: *Runner) anyerror!void {
         ageWordOption(8, 1),
     };
     const x_size = try ageWrite(r, &entries, &x25519_params);
-    try ageReadBack(r, x_size, payload[0..445], &[_]typed.Option{ageBytesOption(5, age_identity)});
+    const identity_params = [_]typed.Option{ageBytesOption(5, age_identity)};
+    try ageReadBack(r, x_size, payload[0..445], &identity_params);
+    var age_name: [16]u8 = undefined;
+    const age_info = readInfo(r, harness.ids.age, arc_state.archive[0..x_size], 0, &age_name, &identity_params, .{});
+    if (age_info.status != abi.Status.ok) return error.AgeInfoStatus;
+    const age_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted;
+    if ((age_info.meta.flags & age_facts) != age_facts) return error.AgeFactsAbsent;
+    if (age_info.meta.method != typed.method.store or age_info.meta.encrypted != 1) return error.AgeFactsMismatch;
+    if ((age_info.meta.flags & (typed.metadata_flags.name | typed.metadata_flags.encoding)) != 0) return error.AgeFactsNamed;
 
     const scrypt_params = [_]typed.Option{
         typed.bytesOption(1, 1, age_password),
@@ -1063,6 +1015,11 @@ pub fn runIso(r: *Runner) anyerror!void {
     arc_state.corrupt_offset = 16 * 2048;
     try runArchiveChecked(r, harness.ids.iso, false);
     arc_state.corrupt_offset = 0;
+    var iso_name: [64]u8 = undefined;
+    const iso_first = try volumeMetadata(r, harness.ids.iso, arc_state.archive[0..arc_state.archive_size], 0, &iso_name);
+    if (iso_first.name_len != "m1.txt".len or !std.mem.eql(u8, iso_name[0..iso_first.name_len], "m1.txt")) return error.IsoInfoNameMismatch;
+    const iso_second = try volumeMetadata(r, harness.ids.iso, arc_state.archive[0..arc_state.archive_size], 1, &iso_name);
+    if (iso_second.name_len != "m2.txt".len or !std.mem.eql(u8, iso_name[0..iso_second.name_len], "m2.txt")) return error.IsoInfoNameMismatch;
     const bin = "/usr/bin/bsdtar";
     try requireTool(bin);
     const oracle_io = harness.oracle_io;
@@ -2097,8 +2054,10 @@ fn volumeDepthBoundary(r: *Runner) anyerror!void {
         r.profile_id = profile;
         const entries = [_]ArcEntry{arcEntry(deep, &data)};
         const archive = try volumeWriteArchive(r, &entries);
-        if (try volumeCount(r, archive) != 1) return error.VolumeDepthCountMismatch;
-        try volumeReadOrdinal(r, archive, 0, &data);
+        const expected_count: u64 = if (harness.isIdEqual(profile, harness.ids.iso)) 65 else 1;
+        if (try volumeCount(r, archive) != expected_count) return error.VolumeDepthCountMismatch;
+        const file_ordinal: u64 = if (harness.isIdEqual(profile, harness.ids.iso)) 64 else 0;
+        try volumeReadOrdinal(r, archive, file_ordinal, &data);
     }
 }
 fn volumeDepthOverflow(r: *Runner) anyerror!void {
@@ -2709,7 +2668,7 @@ fn ordinalSessionCheck(r: *Runner, profile: harness.Id, archive: []const u8, exp
     defer if (storage) |slice| r.gpa.free(slice);
     var status = session.probe();
     if (status != typed.Status.ok) return error.OrdinalProbeStatus;
-    status = openReadSession(r, &session, &source, &storage);
+    status = typed.openReadSession(r, &session, &source, &storage);
     if (status != typed.Status.ok) return error.OrdinalOpenStatus;
     var meta = typed.emptyMetadata();
     status = session.entry(typed.op.count, &meta);

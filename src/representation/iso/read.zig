@@ -4,6 +4,7 @@ const bounds = @import("substrate").primitive.bounds;
 const exception_prim = @import("substrate").primitive.exception;
 
 const entry_mod = @import("../entry.zig");
+const tree = @import("../tree.zig");
 const walker_mod = @import("../walker.zig");
 const wire = @import("wire.zig");
 
@@ -12,6 +13,8 @@ const Exception = exception_prim.Exception;
 const joliet_escape_1 = [3]u8{ '%', '/', '@' };
 const joliet_escape_2 = [3]u8{ '%', '/', 'C' };
 const joliet_escape_3 = [3]u8{ '%', '/', 'E' };
+
+pub const path_size: usize = tree.max_path_components * (tree.max_component_bytes + 1);
 
 const Descriptor = struct {
     root_extent: u32,
@@ -74,6 +77,7 @@ const IsoEntry = struct {
     name: []const u8 = &.{},
     extent: u32,
     size: u32,
+    encoding: entry_mod.NameEncoding = .utf8,
 };
 
 const IsoOpened = struct { cursor: IsoCursor, identity: u64 };
@@ -82,9 +86,36 @@ fn identityOf(extent: u32, size: u32) u64 {
     return (@as(u64, extent) << 32) | @as(u64, size);
 }
 
+fn trimIsoName(name: []const u8) []const u8 {
+    var end = name.len;
+    while (end > 0 and name[end - 1] >= '0' and name[end - 1] <= '9') end -= 1;
+    if (end > 0 and end < name.len and name[end - 1] == ';') {
+        end -= 1;
+    } else {
+        end = name.len;
+    }
+    while (end > 0 and name[end - 1] == '.') end -= 1;
+    return name[0..end];
+}
+
+fn decodeJolietName(self: *IsoOps, raw: []const u8) Exception![]const u8 {
+    if (raw.len % 2 != 0) return error.DataException;
+    var out: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) : (index += 2) {
+        const unit: u16 = (@as(u16, raw[index]) << 8) | raw[index + 1];
+        if (unit == 0) return error.DataException;
+        if (unit >= 0xD800 and unit <= 0xDFFF) return error.DataException;
+        const encoded = std.unicode.utf8Encode(@intCast(unit), self.name_buf[out..]) catch return error.DataException;
+        out += encoded;
+    }
+    return trimIsoName(self.name_buf[0..out]);
+}
+
 const IsoOps = struct {
     archive: []const u8,
     descriptor: Descriptor,
+    name_buf: [tree.max_name_bytes]u8 = undefined,
 
     pub const max_depth: u32 = wire.max_dir_depth;
     pub const Cursor = IsoCursor;
@@ -103,7 +134,6 @@ const IsoOps = struct {
     }
 
     pub fn nextEntry(self: *IsoOps, cursor: *IsoCursor) Exception!?IsoEntry {
-        _ = self;
         while (true) {
             if (cursor.pos >= cursor.dir.len) return null;
             const remaining = wire.sector_size - cursor.pos % wire.sector_size;
@@ -118,10 +148,14 @@ const IsoOps = struct {
             const layout_flags = wire.flag_multi_extent | wire.flag_associated;
             if (record.flags & layout_flags != 0) return error.UnsupportedException;
             if (record.is_interleaved or record.has_extended_attributes) return error.UnsupportedException;
+            const rock = record.rr_name;
+            const name = if (rock) |rock_ridge| rock_ridge else if (self.descriptor.joliet) try decodeJolietName(self, record.name) else trimIsoName(record.name);
+            const encoding: entry_mod.NameEncoding = if (rock) |rock_ridge| entry_mod.nameEncoding(rock_ridge) else .utf8;
+            if (name.len == 0) return error.DataException;
             if (record.flags & wire.flag_directory != 0) {
-                return .{ .kind = .dir, .extent = record.extent, .size = record.size };
+                return .{ .kind = .dir, .name = name, .extent = record.extent, .size = record.size, .encoding = encoding };
             }
-            return .{ .kind = .file, .extent = record.extent, .size = record.size };
+            return .{ .kind = .file, .name = name, .extent = record.extent, .size = record.size, .encoding = encoding };
         }
     }
 };
@@ -142,31 +176,43 @@ fn openDirectory(archive: []const u8, extent: u32, size: u32) Exception!IsoCurso
     return .{ .dir = dir, .pos = dot.skip + dotdot.skip, .extent = extent, .size = size };
 }
 
-fn startWalker(ops: *IsoOps, frames: []IsoWalker.Frame, archive_len: usize) Exception!IsoWalker {
+fn startWalker(ops: *IsoOps, frames: []IsoWalker.Frame, archive_len: usize, path_buf: []u8) Exception!IsoWalker {
+    if (path_buf.len < path_size) return error.CapacityException;
     const budget: u64 = @as(u64, @intCast(archive_len)) / 34 + 64;
-    return IsoWalker.init(ops, frames, &.{}, budget);
+    var walk = try IsoWalker.init(ops, frames, path_buf[0..path_size], budget);
+    walk.include_dirs = true;
+    return walk;
 }
 
-pub fn count(archive: []const u8) Exception!u64 {
+pub fn count(archive: []const u8, scratch: []u8) Exception!u64 {
     var ops = try makeOps(archive);
     var frames: [IsoWalker.max_depth + 1]IsoWalker.Frame = undefined;
-    var walk = try startWalker(&ops, &frames, archive.len);
+    var walk = try startWalker(&ops, &frames, archive.len, scratch);
     return walk.count();
 }
 
-pub fn info(archive: []const u8, ordinal: u64) Exception!entry_mod.Info {
+pub fn info(archive: []const u8, ordinal: u64, scratch: []u8) Exception!entry_mod.Info {
     var ops = try makeOps(archive);
     var frames: [IsoWalker.max_depth + 1]IsoWalker.Frame = undefined;
-    var walk = try startWalker(&ops, &frames, archive.len);
+    var walk = try startWalker(&ops, &frames, archive.len, scratch);
     const found = try walk.locate(ordinal);
-    return .{ .size = found.entry.size };
+    const directory = found.entry.kind == .dir;
+    return .{
+        .size = if (directory) 0 else found.entry.size,
+        .name = found.name,
+        .typeflag = if (directory) @as(u64, '5') else @as(u64, '0'),
+        .method = .store,
+        .encrypted = false,
+        .encoding = found.entry.encoding,
+    };
 }
 
-pub fn decode(archive: []const u8, ordinal: u64, output: []u8) Exception!usize {
+pub fn decode(archive: []const u8, ordinal: u64, output: []u8, scratch: []u8) Exception!usize {
     var ops = try makeOps(archive);
     var frames: [IsoWalker.max_depth + 1]IsoWalker.Frame = undefined;
-    var walk = try startWalker(&ops, &frames, archive.len);
+    var walk = try startWalker(&ops, &frames, archive.len, scratch);
     const found = try walk.locate(ordinal);
+    if (found.entry.kind == .dir) return error.CallException;
     const size = std.math.cast(usize, found.entry.size) orelse return error.DataException;
     if (output.len < size) return error.CapacityException;
     const offset = std.math.mul(u64, found.entry.extent, wire.sector_size) catch return error.DataException;

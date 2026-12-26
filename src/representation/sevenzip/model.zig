@@ -64,7 +64,7 @@ pub const Info = struct {
     size: u64,
     is_directory: bool,
     crc: ?u32,
-    coder: Coder,
+    coder: ?Coder,
     encrypted: bool,
     typeflag: u8 = '0',
     modification_time: u64 = 0,

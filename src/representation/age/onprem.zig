@@ -722,7 +722,11 @@ pub fn inspectCountEx(input: []const u8, options: Options, scratch: []u8) Except
 
 pub fn inspectOrdinal(input: []const u8, ordinal: u64, options: Options, scratch: []u8) Exception!entry_mod.Info {
     if (ordinal != 0) return error.DataException;
-    return .{ .size = try decodedSize(input, options, scratch) };
+    return .{
+        .size = try decodedSize(input, options, scratch),
+        .method = .store,
+        .encrypted = true,
+    };
 }
 
 pub fn decodeOrdinal(input: []const u8, ordinal: u64, output: []u8, scratch: []u8, options: Options) Exception!usize {

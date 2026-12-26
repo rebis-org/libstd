@@ -459,6 +459,9 @@ pub fn inspectOrdinal(archive: []const u8, ordinal: u64, scratch: []u8) Exceptio
         .uid = info.uid,
         .typeflag = info.typeflag,
         .link_name = info.link_name,
+        .method = if (info.stored) .store else .deflate,
+        .encrypted = false,
+        .encoding = .utf8,
     };
 }
 

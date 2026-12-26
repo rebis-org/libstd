@@ -50,6 +50,7 @@ pub const Directory = struct {
             .name = name,
             .method = header.method,
             .flags = header.flags,
+            .name_encoding = if (header.flags & model.flag_utf8 != 0) .utf8 else .cp437,
             .dos_time = header.time,
             .crc = header.crc,
             .compressed_size = std.math.cast(usize, compressed) orelse return error.ResourceException,
