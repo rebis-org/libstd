@@ -1930,6 +1930,17 @@ fn runBufferedCodec(machine: *Machine, result: *StepResult) void {
         result.failure = capacityFailure(format, bufferedRequiredTotal(machine, input.len, declared orelse 0, workspace_needed, 0), machine.total_storage_len, "stdk_advance: the buffered decode workspace does not fit the storage");
         return;
     }
+    if (declared == null and format != transform_mod.format_lzma_file and machine.buf_out_region > 0) {
+        if (transform_mod.decodeRun(format, input, output_region, scratch_region, records, provider, machine.max_work)) |produced| {
+            machine.produced_len = produced;
+            return;
+        } else |err| {
+            if (err != error.CapacityException) {
+                result.failure = codecFailure(format, err);
+                return;
+            }
+        }
+    }
     const output_needed = declared orelse blk: {
         const size = transform_mod.decodedSizeOf(format, input, scratch_region, records, provider, machine.max_work) catch |err| {
             result.failure = codecFailure(format, err);
