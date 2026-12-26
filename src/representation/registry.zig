@@ -96,7 +96,6 @@ pub const abi_formats = [_]AbiFormat{
     .{ .name = "lzma-file", .value = 9 },
     .{ .name = "xz", .value = 10 },
     .{ .name = "lz4", .value = 11 },
-    .{ .name = "lz4-legacy", .value = 12 },
     .{ .name = "ppmd", .value = 13 },
     .{ .name = "zdict", .value = 14 },
     .{ .name = "bcj", .value = 15 },

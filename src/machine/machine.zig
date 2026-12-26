@@ -256,6 +256,8 @@ fn streamProblem(s: *const abi.Stream, format: abi.Format) ?Failure {
     if ((s.flags & abi.stream_flags.write) != 0 and s.write == null) return callFailure(format, "stdk: STDK_STREAM_WRITE requires a write callback");
     if ((s.flags & abi.stream_flags.seek) != 0 and s.seek == null) return callFailure(format, "stdk: STDK_STREAM_SEEK requires a seek callback");
     if ((s.flags & abi.stream_flags.size) != 0 and s.size == null) return callFailure(format, "stdk: STDK_STREAM_SIZE requires a size callback");
+    if ((s.flags & abi.stream_flags.rewind) != 0 and (s.flags & abi.stream_flags.read) == 0) return callFailure(format, "stdk: STDK_STREAM_REWIND requires STDK_STREAM_READ");
+    if ((s.flags & abi.stream_flags.rewind) != 0 and s.seek == null) return callFailure(format, "stdk: STDK_STREAM_REWIND requires a seek callback");
     if ((s.flags & abi.stream_flags.commit) != 0 and s.commit == null) return callFailure(format, "stdk: STDK_STREAM_COMMIT requires a commit callback");
     return null;
 }
@@ -324,7 +326,7 @@ fn validatePlan(plan: *const abi.Plan) Checked {
         return .{ .fail = callFailure(format, "stdk: unknown verb value") };
     }
     if (plan.format >= catalog.format_reserved) return .{ .fail = unsupportedFailure(format, "stdk: formats 100 and above are reserved") };
-    if (plan.format >= catalog.formats.len) return .{ .fail = callFailure(format, "stdk: unknown format value") };
+    if (plan.format > catalog.max_format) return .{ .fail = callFailure(format, "stdk: unknown format value") };
     if (plan.provider > abi.provider.system) return .{ .fail = callFailure(format, "stdk: unknown provider value") };
     if ((plan.flags & ~plan_flag_mask) != 0) return .{ .fail = callFailure(format, "stdk: plan flags carry unknown bits") };
     if ((plan.options == null) != (plan.options_size == 0)) {
@@ -452,6 +454,12 @@ fn validatePlan(plan: *const abi.Plan) Checked {
         return .{ .fail = unsupportedFailure(format, "stdk: the catalog row has no machine component") };
     }
     if (validatePlanStreams(plan, false)) |failure| return .{ .fail = failure };
+    if ((plan.flags & abi.plan_flags.replay) != 0) {
+        const source = plan.source orelse return .{ .fail = callFailure(format, "stdk: STDK_PLAN_REPLAY requires a source stream") };
+        if ((source.flags & abi.stream_flags.read) == 0 or (source.flags & abi.stream_flags.rewind) == 0 or source.seek == null) {
+            return .{ .fail = callFailure(format, "stdk: STDK_PLAN_REPLAY requires a source stream with STDK_STREAM_READ and STDK_STREAM_REWIND") };
+        }
+    }
     return .{ .ok = .{
         .stepped = stepper,
         .stepped_storage_size = stepped_size,
@@ -544,6 +552,21 @@ fn streamFaultFailure(format: abi.Format, fault: abi.Fault, detail: [*:0]const u
         .required = fault.required,
         .available = fault.available,
     };
+}
+
+fn rewindPlanSource(plan: *const abi.Plan) ?Failure {
+    if ((plan.flags & abi.plan_flags.replay) == 0) return null;
+    const source = plan.source orelse return callFailure(plan.format, "stdk: STDK_PLAN_REPLAY requires a source stream");
+    if ((source.flags & abi.stream_flags.rewind) == 0 or source.seek == null) {
+        return callFailure(plan.format, "stdk: STDK_PLAN_REPLAY requires a rewindable source stream");
+    }
+    const target = std.math.cast(i64, plan.prefix_len) orelse return callFailure(plan.format, "stdk: the source rewind offset does not fit the stream seek range");
+    var fault = emptyFault();
+    var position: u64 = 0;
+    const status = source.seek.?(source.userdata, target, 0, &position, &fault);
+    if (status != abi.status.ok) return streamFaultFailure(plan.format, fault, "stdk: the source rewind failed");
+    if (position != plan.prefix_len) return callFailure(plan.format, "stdk: the source rewind did not land at the input origin");
+    return null;
 }
 
 fn peekInto(plan: *const abi.Plan, buf: []u8) ?[]u8 {
@@ -854,6 +877,7 @@ fn setupArchiveRun(machine: *Machine, resolved: *const Resolved, ws_slice: []u8)
 
 fn spoolArchive(machine: *Machine, dest: []u8) ?Failure {
     const plan = &machine.plan;
+    if (rewindPlanSource(plan)) |failure| return failure;
     const source = plan.source orelse return callFailure(plan.format, "stdk_open: the source stream is missing");
     const read = source.read orelse return callFailure(plan.format, "stdk_open: the source read callback is missing");
     var pos: usize = 0;
@@ -1316,6 +1340,10 @@ pub fn open(
             free_fn(allocator.userdata, allocated, required_size, storage_align);
             return failAt(fault, callFailure(format, "stdk_open: the allocator did not honor the probed alignment"));
         }
+        if (rewindPlanSource(plan)) |failure| {
+            free_fn(allocator.userdata, allocated, required_size, storage_align);
+            return failAt(fault, failure);
+        }
         const base: [*]u8 = @ptrCast(allocated);
         const machine: *Machine = @ptrFromInt(allocated_addr);
         if (resolved.backend == backend_buffered) {
@@ -1377,6 +1405,7 @@ pub fn open(
     if (std.math.cast(usize, required_size) == null) {
         return failAt(fault, capacityFailure(format, required_size, storage_len, "stdk_open: the probed storage does not fit this address space"));
     }
+    if (rewindPlanSource(plan)) |failure| return failAt(fault, failure);
     const storage_addr_cast = storage_addr;
     const machine2: *Machine = @ptrFromInt(storage_addr_cast);
     if (resolved.backend == backend_buffered) {
@@ -2362,6 +2391,18 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
                         return entryFail(machine, failure);
                     }
                 }
+                if ((src.flags & abi.metadata_flags.method) != 0) {
+                    metadata.method = src.method;
+                    metadata.flags |= abi.metadata_flags.method;
+                }
+                if ((src.flags & abi.metadata_flags.encrypted) != 0) {
+                    metadata.encrypted = src.encrypted;
+                    metadata.flags |= abi.metadata_flags.encrypted;
+                }
+                if ((src.flags & abi.metadata_flags.encoding) != 0) {
+                    metadata.encoding = src.encoding;
+                    metadata.flags |= abi.metadata_flags.encoding;
+                }
                 return abi.status.ok;
             }
             if (state.count > 0 and metadata.ordinal >= state.count) {
@@ -2402,6 +2443,18 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
             if (info.typeflag) |value| {
                 metadata.type = @intCast(value);
                 metadata.flags |= abi.metadata_flags.type;
+            }
+            if (info.method) |value| {
+                metadata.method = archive_mod.methodCode(value);
+                metadata.flags |= abi.metadata_flags.method;
+            }
+            if (info.encrypted) |value| {
+                metadata.encrypted = if (value) 1 else 0;
+                metadata.flags |= abi.metadata_flags.encrypted;
+            }
+            if (info.encoding) |value| {
+                metadata.encoding = archive_mod.encodingCode(value);
+                metadata.flags |= abi.metadata_flags.encoding;
             }
             return abi.status.ok;
         },

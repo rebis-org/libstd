@@ -247,6 +247,68 @@ pub fn manifestOf(metadata: *const abi.Metadata, data: []const u8, method: ?u64,
     return manifest;
 }
 
+pub fn methodCode(value: entry_mod.Method) u32 {
+    return switch (value) {
+        .store => abi.compression_method.store,
+        .shrink => abi.compression_method.shrink,
+        .implode => abi.compression_method.implode,
+        .deflate => abi.compression_method.deflate,
+        .deflate64 => abi.compression_method.deflate64,
+        .bzip2 => abi.compression_method.bzip2,
+        .lzma => abi.compression_method.lzma,
+        .lzma2 => abi.compression_method.lzma2,
+        .xz => abi.compression_method.xz,
+        .zstd => abi.compression_method.zstd,
+        .lz4 => abi.compression_method.lz4,
+        .lzo => abi.compression_method.lzo,
+        .ppmd => abi.compression_method.ppmd,
+        .rar => abi.compression_method.rar,
+        .xpress => abi.compression_method.xpress,
+        .lzx => abi.compression_method.lzx,
+        .lzms => abi.compression_method.lzms,
+        .jpeg => abi.compression_method.jpeg,
+        .wavpack => abi.compression_method.wavpack,
+    };
+}
+
+pub fn encodingCode(value: entry_mod.NameEncoding) u32 {
+    return switch (value) {
+        .utf8 => abi.name_encoding.utf8,
+        .cp437 => abi.name_encoding.cp437,
+        .bytes => abi.name_encoding.bytes,
+    };
+}
+
+fn zipMethod(raw: zip_archive.Info) ?entry_mod.Method {
+    return switch (raw.actual_method) {
+        zip_archive.method_store => .store,
+        zip_archive.method_shrink => .shrink,
+        zip_archive.method_implode => .implode,
+        zip_archive.method_deflate => .deflate,
+        zip_archive.method_deflate64 => .deflate64,
+        zip_archive.method_bzip2 => .bzip2,
+        zip_archive.method_lzma => .lzma,
+        zip_archive.method_zstd => .zstd,
+        zip_archive.method_xz => .xz,
+        zip_archive.method_jpeg => .jpeg,
+        zip_archive.method_wavpack => .wavpack,
+        zip_archive.method_ppmd => .ppmd,
+        else => null,
+    };
+}
+
+fn sevenZipMethod(coder: sevenzip_archive.Coder) ?entry_mod.Method {
+    return switch (coder) {
+        .copy => .store,
+        .deflate => .deflate,
+        .bzip2 => .bzip2,
+        .lzma => .lzma,
+        .lzma2 => .lzma2,
+        .ppmd => .ppmd,
+        .delta, .x86, .ppc, .ia64, .arm, .armt, .sparc, .arm64, .riscv, .bcj2 => null,
+    };
+}
+
 fn infoFromTar(raw: tar_archive.EntryInfo) Info {
     return .{
         .size = raw.size,
@@ -255,6 +317,9 @@ fn infoFromTar(raw: tar_archive.EntryInfo) Info {
         .uid = raw.uid,
         .typeflag = raw.typeflag,
         .link_name = raw.link_name,
+        .method = .store,
+        .encrypted = false,
+        .encoding = entry_mod.nameEncoding(raw.name),
     };
 }
 
@@ -263,7 +328,9 @@ fn infoFromZip(raw: zip_archive.Info) Info {
         .size = raw.uncompressed_size,
         .name = raw.name,
         .typeflag = raw.typeflag,
+        .method = zipMethod(raw),
         .encrypted = raw.encrypted,
+        .encoding = if (raw.flags & zip_archive.flag_utf8 != 0) .utf8 else .cp437,
     };
 }
 
@@ -273,12 +340,20 @@ fn infoFromSevenZip(raw: sevenzip_archive.Info) Info {
         .name = raw.name,
         .mtime = raw.modification_time,
         .typeflag = raw.typeflag,
+        .method = sevenZipMethod(raw.coder),
         .encrypted = raw.encrypted,
+        .encoding = .utf8,
     };
 }
 
 fn infoFromWim(raw: wim_archive.EntryInfo) Info {
-    return .{ .size = raw.size, .name = raw.name };
+    return .{
+        .size = raw.size,
+        .name = raw.name,
+        .method = raw.method,
+        .encrypted = false,
+        .encoding = .utf8,
+    };
 }
 
 fn infoFromRar(raw: rar_archive.RarInfo) Info {
@@ -286,7 +361,9 @@ fn infoFromRar(raw: rar_archive.RarInfo) Info {
         .size = raw.size,
         .name = raw.name,
         .mtime = raw.mtime,
+        .method = if (raw.method == 0) .store else .rar,
         .encrypted = raw.encrypted,
+        .encoding = if (raw.family == .rar5) .utf8 else entry_mod.nameEncoding(raw.name),
     };
 }
 
@@ -296,6 +373,9 @@ fn infoFromCpio(raw: cpio_archive.Record) Info {
         .name = raw.name,
         .mtime = raw.modification_time,
         .uid = raw.uid,
+        .method = .store,
+        .encrypted = false,
+        .encoding = entry_mod.nameEncoding(raw.name),
     };
 }
 
@@ -723,6 +803,7 @@ const codec_tar = struct {
             @memcpy(joined[prefix.len + 1 ..], name);
             var named = info;
             named.name = joined;
+            named.encoding = entry_mod.nameEncoding(joined);
             return named;
         }
 

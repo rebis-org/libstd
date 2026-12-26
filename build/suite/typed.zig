@@ -27,9 +27,11 @@ pub const State = records.State;
 pub const Stream = records.Stream;
 pub const Verb = records.Verb;
 pub const cause = records.cause;
+pub const method = records.compression_method;
 pub const family = records.family;
 pub const kind = records.kind;
 pub const metadata_flags = records.metadata_flags;
+pub const encoding = records.name_encoding;
 pub const op = records.op;
 pub const plan_flags = records.plan_flags;
 pub const provider = records.provider;
@@ -115,6 +117,9 @@ pub fn emptyMetadata() Metadata {
         .part_count = 0,
         .part_offset = 0,
         .part_size = 0,
+        .method = 0,
+        .encrypted = 0,
+        .encoding = 0,
     };
 }
 
@@ -999,6 +1004,87 @@ pub const Session = struct {
         return statusForCause(self.fault.cause);
     }
 };
+
+pub const InfoConfig = struct {
+    provider: ?u32 = null,
+    limits: LimitsSpec = .{},
+};
+
+pub const InfoOutcome = struct {
+    status: u32 = Status.ok,
+    fault: Fault = undefined,
+    meta: Metadata = undefined,
+};
+
+pub fn openReadSession(r: *harness.Runner, session: *Session, source: *Source, storage_out: *?[]u8) u32 {
+    var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return Status.insufficient_capacity;
+    var attempts: usize = 0;
+    while (attempts < 64) : (attempts += 1) {
+        if (storage_out.*) |slice| {
+            r.gpa.free(slice);
+            storage_out.* = null;
+        }
+        const storage = r.gpa.alloc(u8, storage_len) catch {
+            session.fault = emptyFault();
+            session.fault.cause = cause.memory;
+            return Status.insufficient_capacity;
+        };
+        storage_out.* = storage;
+        source.reset();
+        if (session.plan.prefix_len > 0) _ = source.seekTo(session.plan.prefix_len);
+        const status_value = session.open(storage);
+        if (status_value == Status.ok) return Status.ok;
+        if (status_value == Status.insufficient_capacity and session.fault.cause == cause.capacity) {
+            const required = std.math.cast(usize, session.fault.required) orelse 0;
+            if (required > storage_len and attempts < 63) {
+                storage_len = required;
+                continue;
+            }
+        }
+        return status_value;
+    }
+    return Status.insufficient_capacity;
+}
+
+pub fn readInfo(r: *harness.Runner, profile_id: Id, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const Option, config: InfoConfig) InfoOutcome {
+    var out = InfoOutcome{ .fault = emptyFault(), .meta = emptyMetadata() };
+    var source = Source.span(archive);
+    var sink = Sink.counting();
+    var source_stream = source.stream();
+    var sink_stream = sink.stream();
+    var option_storage: [1024]u8 = undefined;
+    const options = encodeOptions(&option_storage, extra);
+    var plan = profilePlan(profile_id, verb.read, &source_stream, &sink_stream, .{
+        .provider = config.provider,
+        .options = options,
+        .limits = config.limits,
+    }).?;
+    var session = Session.init(&plan);
+    out.status = session.probe();
+    if (out.status == Status.ok) {
+        var storage: ?[]u8 = null;
+        defer if (storage) |slice| r.gpa.free(slice);
+        out.status = openReadSession(r, &session, &source, &storage);
+        if (out.status == Status.ok) {
+            var meta = emptyMetadata();
+            meta.ordinal = ordinal;
+            if (name_buf.len != 0) meta.name = name_buf.ptr;
+            meta.name_capacity = name_buf.len;
+            var link_buf: [4096]u8 = undefined;
+            meta.link = &link_buf;
+            meta.link_capacity = link_buf.len;
+            out.status = session.entry(op.info, &meta);
+            out.meta = meta;
+            _ = session.close();
+        }
+    }
+    out.fault = if (out.status == Status.ok) emptyFault() else session.fault;
+    r.status = out.status;
+    r.fault = out.fault;
+    r.resolution = session.resolution;
+    r.response.byte_length = if (out.status == Status.ok) out.meta.size else 0;
+    return out;
+}
 
 pub const RunOptions = struct {
     workspace: ?[]u8 = null,

@@ -59,6 +59,8 @@ pub const Record = struct {
     extent: u32,
     size: u32,
     flags: u8,
+    name: []const u8,
+    rr_name: ?[]const u8,
     skip: usize,
     is_dot: bool,
     is_dotdot: bool,
@@ -73,10 +75,26 @@ pub fn parseRecord(dir: []const u8, at: usize) Exception!Record {
     const raw = dir[at..][0..length];
     const name_len = raw[32];
     if (name_len == 0 or 33 + name_len > length) return error.DataException;
+    const sua_start = 33 + name_len + (1 - (name_len & 1));
+    var rr_name: ?[]const u8 = null;
+    if (sua_start <= length) {
+        const sua = raw[sua_start..];
+        var offset: usize = 0;
+        while (offset + 4 <= sua.len) {
+            const entry_len: usize = sua[offset + 2];
+            if (entry_len < 4 or offset + entry_len > sua.len) break;
+            if (sua[offset] == 'N' and sua[offset + 1] == 'M' and entry_len >= 5 and (sua[offset + 4] & 1) == 0) {
+                rr_name = std.mem.trimEnd(u8, sua[offset + 5 .. offset + entry_len], "\x00");
+            }
+            offset += entry_len;
+        }
+    }
     return .{
         .extent = try readU32Both(raw[2..10]),
         .size = try readU32Both(raw[10..18]),
         .flags = raw[25],
+        .name = raw[33 .. 33 + name_len],
+        .rr_name = rr_name,
         .skip = length,
         .is_dot = name_len == 1 and raw[33] == 0,
         .is_dotdot = name_len == 1 and raw[33] == 1,

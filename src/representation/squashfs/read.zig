@@ -399,6 +399,37 @@ const SquashOps = struct {
 
 const SquashWalker = walker_mod.Walker(SquashOps);
 
+fn methodForCompression(compression: u16) ?entry_mod.Method {
+    return switch (compression) {
+        wire.compression_gzip => .deflate,
+        wire.compression_lzma => .lzma,
+        wire.compression_lzo => .lzo,
+        wire.compression_xz => .xz,
+        wire.compression_lz4 => .lz4,
+        wire.compression_zstd => .zstd,
+        else => null,
+    };
+}
+
+fn fileMethod(archive: []const u8, super: wire.Super, inode: wire.Inode, storage: *workspace.ReaderStorage) Exception!?entry_mod.Method {
+    var compressed = false;
+    const block_count = inode.block_list.len / 4;
+    for (0..block_count) |index| {
+        const head = wire.getU32(inode.block_list, index * 4);
+        if (head == 0) continue;
+        if (head & wire.data_uncompressed_bit == 0) compressed = true;
+    }
+    if (inode.fragment != wire.invalid32) {
+        const covered = @as(u64, @intCast(block_count)) * super.block_size;
+        if (inode.file_size > covered) {
+            const tail = try readFragmentEntry(archive, super, inode.fragment, storage);
+            if (tail.size & wire.data_uncompressed_bit == 0) compressed = true;
+        }
+    }
+    if (!compressed) return .store;
+    return methodForCompression(super.compression);
+}
+
 fn walk(archive: []const u8, scratch: []u8, target: Target) Exception!Outcome {
     const storage = try workspace.reader(scratch);
     const super = try wire.Super.parse(archive);
@@ -413,7 +444,13 @@ fn walk(archive: []const u8, scratch: []u8, target: Target) Exception!Outcome {
             const found = try walker.locate(request.ordinal);
             const inode = try readInode(bounded, super, found.entry.ref, storage);
             if (inode.kind != .file) return error.DataException;
-            const info = entry_mod.Info{ .name = found.name, .size = inode.file_size };
+            const info = entry_mod.Info{
+                .name = found.name,
+                .size = inode.file_size,
+                .method = if (request.output == null) try fileMethod(bounded, super, inode, storage) else null,
+                .encrypted = false,
+                .encoding = entry_mod.nameEncoding(found.name),
+            };
             if (request.output) |output| {
                 const size = std.math.cast(usize, inode.file_size) orelse return error.CapacityException;
                 if (output.len < size) return error.CapacityException;

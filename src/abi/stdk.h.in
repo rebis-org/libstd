@@ -28,6 +28,8 @@ extern "C" {
 
 @STDK_ABI_TYPEDEFS@
 @STDK_ABI_CONSTANTS@
+/* STDK_FAMILY_PRIMITIVE and STDK_FAMILY_PROTOCOL are reserved families:
+   they have no catalog rows and plans naming them fail with STDK_CAUSE_UNSUPPORTED. */
 @STDK_ABI_FORMATS@
 
 typedef struct stdk_header stdk_header;
@@ -151,6 +153,9 @@ struct stdk_metadata {
 	uint64_t part_count;
 	uint64_t part_offset;
 	uint64_t part_size;
+	uint32_t method;
+	uint32_t encrypted;
+	uint32_t encoding;
 };
 
 struct stdk_frame {

@@ -16,6 +16,7 @@ pub const EntryInfo = struct {
     hash: [resource.sha1_len]u8,
     ordinal: u64,
     is_dir: bool = false,
+    method: ?entry_mod.Method = null,
 };
 
 pub const dentry_disk_size: usize = 102;

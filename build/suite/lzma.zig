@@ -200,12 +200,39 @@ fn lzmaFileCases(r: *Runner) !void {
     try steps.reject(r, .{}, typed.verb.decode, &truncated_header, r.output, abi.Status.invalid_data);
 }
 
+fn lzmaFileProperties(r: *Runner) !void {
+    var input: [48]u8 = undefined;
+    corpus.fillTiled(r.corpus_index, &input);
+    setupLzma(r, harness.ids.lzma_file, 4096);
+    r.input = &input;
+    const properties = [_]steps.Option{
+        steps.scalarOption(harness.param_family_lzma, harness.lzma_dictionary, 4096),
+        steps.scalarOption(harness.param_family_lzma, 6, 146),
+    };
+    _ = steps.write(r, .{ .extra = &properties }, &input, r.encoded);
+    try harness.requireStatus(r, abi.Status.ok);
+    const encoded_len: usize = @intCast(r.response.byte_length);
+    if (encoded_len <= 13 or r.encoded[0] != 146) return error.LzmaFilePropertiesHeader;
+    var output: [48]u8 = undefined;
+    _ = steps.read(r, .{ .extra = &properties }, r.encoded[0..encoded_len], &output);
+    try harness.requireStatus(r, abi.Status.ok);
+    if (r.response.byte_length != input.len or !std.mem.eql(u8, output[0..input.len], &input)) {
+        return error.LzmaFilePropertiesRoundtrip;
+    }
+    const invalid = [_]steps.Option{
+        steps.scalarOption(harness.param_family_lzma, harness.lzma_dictionary, 4096),
+        steps.scalarOption(harness.param_family_lzma, 6, 225),
+    };
+    try steps.reject(r, .{ .extra = &invalid }, typed.verb.encode, &input, r.encoded, abi.Status.invalid_call);
+}
+
 pub fn runLzmaFile(r: *Runner) anyerror!void {
     if (harness.leafVendorSkip(r, "the lzma-file decoder binds the raw lzma leaf, which the vendor leaf implementation does not serve.")) return;
     try lzmaFileWrite(r);
     try lzmaFileRead(r);
     try lzmaFileCases(r);
     try lzmaFileForeign(r);
+    try lzmaFileProperties(r);
 }
 
 pub fn runLzmaLarge(r: *Runner) anyerror!void {

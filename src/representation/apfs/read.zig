@@ -197,9 +197,13 @@ fn Walker(comptime mode: Mode) type {
             if (self.depth > tree.max_directory_depth) return error.DataException;
             const wanted: ?u64 = if (comptime mode == .count) null else self.target;
             if (!self.guard.accept(wanted)) return false;
+            const joined = try self.state.joined(name);
             self.info = .{
                 .size = inode.size,
-                .name = try self.state.joined(name),
+                .name = joined,
+                .method = .store,
+                .encrypted = false,
+                .encoding = entry_mod.nameEncoding(joined),
             };
             if (comptime mode == .extract) {
                 if (self.output) |out| {

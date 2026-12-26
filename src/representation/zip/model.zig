@@ -74,12 +74,16 @@ pub const flag_utf8: u16 = 0x0800;
 pub const flag_masked_directory: u16 = 0x2000;
 
 pub const method_store: u16 = 0;
+pub const method_shrink: u16 = 1;
+pub const method_implode: u16 = 6;
 pub const method_deflate: u16 = 8;
 pub const method_deflate64: u16 = 9;
 pub const method_bzip2: u16 = 12;
 pub const method_lzma: u16 = 14;
 pub const method_zstd: u16 = 93;
 pub const method_xz: u16 = 95;
+pub const method_jpeg: u16 = 96;
+pub const method_wavpack: u16 = 97;
 pub const method_ppmd: u16 = 98;
 pub const method_winzip_aes: u16 = 99;
 

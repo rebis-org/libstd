@@ -99,11 +99,14 @@ fn buildForeignModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize
 
 pub fn targetForeign(b: *std.Build, ctx: *const Settings, target: std.Build.ResolvedTarget) ?Foreign {
     if (!ctx.dist_row) return ctx.foreign;
-    if (target.result.os.tag != ctx.target.result.os.tag or
-        target.result.cpu.arch != ctx.target.result.cpu.arch) return null;
     if (ctx.foreign) |surface| return surface;
-    if (ctx.demand.system.count() != 0) return null;
-    return providers.foreign(b, target, ctx.optimize, ctx.demand);
+    const surface = providers.foreign(b, target, ctx.optimize, ctx.demand);
+    if (surface == null and ctx.demand.libs.count() != 0) {
+        const triple = target.result.zigTriple(b.allocator) catch "the unknown target";
+        std.debug.print("invalid configuration: the distribution row links external closures but generated no foreign descriptors for {s}.\n", .{triple});
+        std.process.exit(1);
+    }
+    return surface;
 }
 
 pub fn attachForeign(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ctx: *const Settings) void {

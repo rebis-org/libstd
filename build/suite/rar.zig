@@ -97,6 +97,10 @@ fn readOrdinal(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8,
     return typed.execute(r, &plan, &source, &sink, .{ .begin_ordinal = ordinal });
 }
 
+fn readInfo(r: *Runner, archive: []const u8, ordinal: u64, name_buf: []u8, extra: []const typed.Option, config: PlanConfig) typed.InfoOutcome {
+    return typed.readInfo(r, harness.ids.rar, archive, ordinal, name_buf, extra, .{ .provider = config.provider, .limits = config.limits });
+}
+
 fn setupRar(r: *Runner) void {
     r.profile_id = harness.ids.rar;
 }
@@ -321,6 +325,12 @@ fn rar5ShortOutputRejected(r: *Runner) !void {
     const entry = RarEntry{ .name = "short.txt", .data = &payload, .method = 3 };
     var archive: [4096]u8 = undefined;
     const size = try rarWrite(r, entry, &archive, &.{}, .{});
+    var info_name: [32]u8 = undefined;
+    const info = readInfo(r, archive[0..size], 0, &info_name, &.{}, .{});
+    if (info.status != abi.Status.ok) return error.RarInfoStatus;
+    const rar_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((info.meta.flags & rar_facts) != rar_facts) return error.RarInfoFactsAbsent;
+    if (info.meta.method != typed.method.rar or info.meta.encrypted != 0 or info.meta.encoding != typed.encoding.utf8) return error.RarInfoFactsMismatch;
     const layout = try parseRar5File(archive[0..size]);
     if (layout.unpacked != payload.len or layout.unpacked_len != ulebLength(payload.len + 1)) return error.UnexpectedLayout;
     _ = putUleb(archive[layout.unpacked_pos..], payload.len + 1);
@@ -465,6 +475,12 @@ fn rarWriterProvider(r: *Runner) !void {
     var onprem_archive: [8192]u8 = undefined;
     const onprem_extra = [_]typed.Option{typed.bytesOption(1, 1, "provider")};
     const onprem_size = try rarWrite(r, entry, &onprem_archive, &onprem_extra, .{ .provider = 0 });
+    var info_name: [32]u8 = undefined;
+    const info = readInfo(r, onprem_archive[0..onprem_size], 0, &info_name, &.{}, .{ .provider = 0 });
+    if (info.status != abi.Status.ok) return error.RarInfoStatus;
+    const rar_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((info.meta.flags & rar_facts) != rar_facts) return error.RarInfoFactsAbsent;
+    if (info.meta.method != typed.method.rar or info.meta.encrypted != 1 or info.meta.encoding != typed.encoding.utf8) return error.RarInfoFactsMismatch;
     var offprem_archive: [8192]u8 = undefined;
     const offprem_extra = [_]typed.Option{typed.bytesOption(1, 1, "provider")};
     const offprem_size = try rarWrite(r, entry, &offprem_archive, &offprem_extra, .{ .provider = 1 });

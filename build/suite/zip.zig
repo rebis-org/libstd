@@ -215,72 +215,8 @@ fn readOrdinal(r: *Runner, archive: []const u8, ordinal: u64, destination: []u8,
     return failed;
 }
 
-const InfoOutcome = struct {
-    status: u32 = typed.Status.ok,
-    fault: typed.Fault = undefined,
-    meta: typed.Metadata = undefined,
-};
-
-fn readInfo(r: *Runner, archive: []const u8, ordinal: u64, name_buf: []u8) InfoOutcome {
-    var out = InfoOutcome{ .fault = typed.emptyFault(), .meta = typed.emptyMetadata() };
-    var source = typed.Source.span(archive);
-    var sink = typed.Sink.counting();
-    var source_stream = source.stream();
-    var sink_stream = sink.stream();
-    var plan = typed.profilePlan(harness.ids.zip, typed.verb.read, &source_stream, &sink_stream, .{}).?;
-    var session = typed.Session.init(&plan);
-    out.status = session.probe();
-    if (out.status == typed.Status.ok) {
-        var storage_len: usize = std.math.cast(usize, session.resolution.storage_size) orelse return out;
-        var storage: ?[]u8 = null;
-        defer if (storage) |slice| r.gpa.free(slice);
-        var attempts: usize = 0;
-        while (attempts < 64) : (attempts += 1) {
-            if (storage) |slice| {
-                r.gpa.free(slice);
-                storage = null;
-            }
-            storage = r.gpa.alloc(u8, storage_len) catch {
-                session.fault = typed.emptyFault();
-                session.fault.cause = typed.cause.memory;
-                out.status = typed.Status.insufficient_capacity;
-                break;
-            };
-            source.reset();
-            const open_status = session.open(storage.?);
-            if (open_status == typed.Status.ok) {
-                out.status = typed.Status.ok;
-                break;
-            }
-            out.status = open_status;
-            if (open_status == typed.Status.insufficient_capacity and session.fault.cause == typed.cause.capacity) {
-                const required = std.math.cast(usize, session.fault.required) orelse 0;
-                if (required > storage_len and attempts < 63) {
-                    storage_len = required;
-                    continue;
-                }
-            }
-            break;
-        }
-        if (out.status == typed.Status.ok) {
-            var meta = typed.emptyMetadata();
-            meta.ordinal = ordinal;
-            if (name_buf.len != 0) meta.name = name_buf.ptr;
-            meta.name_capacity = name_buf.len;
-            var link_buf: [4096]u8 = undefined;
-            meta.link = &link_buf;
-            meta.link_capacity = link_buf.len;
-            out.status = session.entry(typed.op.info, &meta);
-            out.meta = meta;
-            _ = session.close();
-        }
-    }
-    out.fault = if (out.status == typed.Status.ok) typed.emptyFault() else session.fault;
-    r.status = out.status;
-    r.fault = out.fault;
-    r.resolution = session.resolution;
-    r.response.byte_length = if (out.status == typed.Status.ok) out.meta.size else 0;
-    return out;
+fn readInfo(r: *Runner, archive: []const u8, ordinal: u64, name_buf: []u8) typed.InfoOutcome {
+    return typed.readInfo(r, harness.ids.zip, archive, ordinal, name_buf, &.{}, .{});
 }
 
 fn volumeLens(parts: []const []const u8, storage: []u8) []u8 {
@@ -389,13 +325,16 @@ fn setupZip(r: *Runner) void {
 var zip_meta_archive: [64 * 1024]u8 = undefined;
 var zip_meta_output: [1024]u8 = undefined;
 
-fn zipMetadata(r: *Runner, archive: []const u8, ordinal: u64, expected_name: []const u8, expected_size: usize, expected_typeflag: u8) !void {
+fn zipMetadata(r: *Runner, archive: []const u8, ordinal: u64, expected_name: []const u8, expected_size: usize, expected_typeflag: u8, expected_method: u64) !void {
     var name_buffer: [64]u8 = undefined;
     const info = readInfo(r, archive, ordinal, &name_buffer);
     if (info.status != abi.Status.ok) return error.ZipMetadataQueryFailed;
     if (r.response.byte_length != expected_size or info.meta.size != expected_size) return error.ZipMetadataSizeMismatch;
     if (info.meta.name_length != expected_name.len or !std.mem.eql(u8, name_buffer[0..expected_name.len], expected_name)) return error.ZipMetadataNameMismatch;
     if (info.meta.type != expected_typeflag) return error.ZipMetadataTypeflagMismatch;
+    const facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((info.meta.flags & facts) != facts) return error.ZipMetadataFactsAbsent;
+    if (info.meta.method != expected_method or info.meta.encrypted != 0 or info.meta.encoding != typed.encoding.utf8) return error.ZipMetadataFactsMismatch;
 }
 
 fn zipRejectWrite(r: *Runner, entries: []const ZipEntry, status: u32) !void {
@@ -410,8 +349,13 @@ fn runMetadata(r: *Runner) anyerror!void {
     corpus.fillTiled(r.corpus_index, &zip_small);
     const entries = [_]ZipEntry{ .{ .name = "dir/" }, entryWithMethod("a.txt", &zip_small, 0) };
     const size = try zipWriteWithCrypto(r, &entries, &zip_meta_archive, "", null, null, null);
-    try zipMetadata(r, zip_meta_archive[0..size], 0, "dir/", 0, '5');
-    try zipMetadata(r, zip_meta_archive[0..size], 1, "a.txt", zip_small.len, '0');
+    try zipMetadata(r, zip_meta_archive[0..size], 0, "dir/", 0, '5', typed.method.store);
+    try zipMetadata(r, zip_meta_archive[0..size], 1, "a.txt", zip_small.len, '0', typed.method.deflate);
+    const legacy_size = zipWrapOne(&zip_meta_archive, "legacy.txt", 0, 0, &zip_small, harness.crc32Ieee(&zip_small), @intCast(zip_small.len));
+    var legacy_name: [32]u8 = undefined;
+    const legacy = readInfo(r, zip_meta_archive[0..legacy_size], 0, &legacy_name);
+    if (legacy.status != abi.Status.ok) return error.ZipMetadataLegacyQueryFailed;
+    if (legacy.meta.method != typed.method.store or legacy.meta.encrypted != 0 or legacy.meta.encoding != typed.encoding.cp437) return error.ZipMetadataLegacyFacts;
     const zero_mode = [_]ZipEntry{.{ .name = "m0.txt", .data = &zip_small, .mode = 0 }};
     try zipRejectWrite(r, &zero_mode, abi.Status.invalid_call);
     const dir_data = [_]ZipEntry{.{ .name = "bad/", .data = &zip_small }};
@@ -629,6 +573,12 @@ fn runEncrypted(r: *Runner) anyerror!void {
     }
     const actual_method: u16 = @as(u16, extra[9]) | (@as(u16, extra[10]) << 8);
     if (actual_method != 8) return error.AesActualMethodMismatch;
+    var encrypted_name: [32]u8 = undefined;
+    const encrypted_info = readInfo(r, zip_enc_archive[0..zip_enc_archive_size], 0, &encrypted_name);
+    if (encrypted_info.status != abi.Status.ok) return error.EncryptedInfoStatus;
+    const encrypted_facts = typed.metadata_flags.method | typed.metadata_flags.encrypted | typed.metadata_flags.encoding;
+    if ((encrypted_info.meta.flags & encrypted_facts) != encrypted_facts) return error.EncryptedInfoFactsAbsent;
+    if (encrypted_info.meta.method != typed.method.deflate or encrypted_info.meta.encrypted != 1 or encrypted_info.meta.encoding != typed.encoding.utf8) return error.EncryptedInfoFactsMismatch;
     var output: [1024]u8 = undefined;
     _ = try zipReadWithPassword(r, zip_enc_archive[0..zip_enc_archive_size], 0, &output, password);
     try harness.requireStatus(r, abi.Status.ok);
