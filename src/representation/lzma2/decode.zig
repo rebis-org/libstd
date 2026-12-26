@@ -37,7 +37,7 @@ fn decodeCore(
     if (scratch.len < lzma_scratch_size + wire.max_unpacked) return error.CapacityException;
     const lzma_scratch = scratch[0..lzma_scratch_size];
     const staging = scratch[lzma_scratch_size..][0..wire.max_unpacked];
-    const SliceDecoder = lzma.DecoderOf(true);
+    const SliceDecoder = if (comptime in_place) lzma.DecoderOfMode(true, true) else lzma.DecoderOfMode(true, false);
     var decoder = if (comptime in_place)
         try SliceDecoder.initPropertiesInPlace(properties, destination, lzma_scratch)
     else

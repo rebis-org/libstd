@@ -41,6 +41,10 @@ pub fn inPlaceWorkspaceSize(properties: Properties) usize {
 }
 
 pub fn DecoderOf(comptime slice_input: bool) type {
+    return DecoderOfMode(slice_input, null);
+}
+
+pub fn DecoderOfMode(comptime slice_input: bool, comptime fixed_in_place: ?bool) type {
     const Coder = range.Decoder(slice_input);
     return struct {
         const Self = @This();
@@ -62,6 +66,11 @@ pub fn DecoderOf(comptime slice_input: bool) type {
         staging_buffer: [4096]u8 = undefined,
         staging_length: usize = 0,
         clear_dictionary: bool,
+
+        fn clearsDictionary(self: *const Self) bool {
+            if (comptime fixed_in_place) |value| return !value;
+            return self.clear_dictionary;
+        }
 
         fn create(comptime in_place: bool, properties: Properties, output: []u8, scratch: []u8) Exception!Self {
             var workspace = try io.Workspace.init(scratch.ptr, scratch.len);
@@ -119,7 +128,7 @@ pub fn DecoderOf(comptime slice_input: bool) type {
 
         pub fn resetDictionary(self: *Self) void {
             self.total_pos = 0;
-            if (self.clear_dictionary) {
+            if (self.clearsDictionary()) {
                 self.dictionary_pos = 0;
                 self.dictionary_full = false;
             } else {
@@ -136,7 +145,7 @@ pub fn DecoderOf(comptime slice_input: bool) type {
         }
 
         pub fn feedBytes(self: *Self, bytes: []const u8) Exception!void {
-            if (!self.clear_dictionary) {
+            if (!self.clearsDictionary()) {
                 const room = self.dictionary.len - self.dictionary_pos;
                 const take = @min(room, bytes.len);
                 @memcpy(self.dictionary[self.dictionary_pos..][0..take], bytes[0..take]);
@@ -166,14 +175,16 @@ pub fn DecoderOf(comptime slice_input: bool) type {
         pub fn decodeToOutput(self: *Self, output: ?[]u8, unpack_size: ?u64, marker_required: bool, allow_eopm: bool) Exception!void {
             self.output_buffer = output;
             self.output_pos = 0;
+            var range_coder = self.range_coder;
+            defer self.range_coder = range_coder;
             var remaining: ?u64 = unpack_size;
             var prev_byte: u32 = if (self.atDictionaryStart()) 0 else self.getByte(1);
             while (true) {
-                try self.range_coder.stop();
+                try range_coder.stop();
                 if (remaining) |*remaining_count| {
                     if (remaining_count.* == 0) {
                         if (!marker_required) {
-                            if (self.range_coder.isFinishedOk()) {
+                            if (range_coder.isFinishedOk()) {
                                 try self.finishOutput();
                                 return;
                             }
@@ -183,23 +194,23 @@ pub fn DecoderOf(comptime slice_input: bool) type {
                 }
                 const position_state = @as(u32, @truncate(self.total_pos)) & ((@as(u32, 1) << @intCast(self.properties.pb)) - 1);
                 const state2 = (self.state << model.num_pos_bits_max) + position_state;
-                if (self.range_coder.decodeBit(&self.probabilities.table("is_match")[state2]) == 0) {
+                if (range_coder.decodeBit(&self.probabilities.table("is_match")[state2]) == 0) {
                     if (remaining) |*remaining_count| {
                         if (remaining_count.* == 0) return error.DataException;
                     }
-                    prev_byte = try self.decodeLiteral(&self.range_coder, prev_byte);
+                    prev_byte = try self.decodeLiteral(&range_coder, prev_byte);
                     self.state = model.updateStateLiteral(self.state);
                     if (remaining) |*remaining_count| remaining_count.* -= 1;
                     continue;
                 }
                 var length: u32 = undefined;
-                if (self.range_coder.decodeBit(&self.probabilities.table("is_rep")[self.state]) == 0) {
+                if (range_coder.decodeBit(&self.probabilities.table("is_rep")[self.state]) == 0) {
                     self.state = model.updateStateMatch(self.state);
-                    length = self.decodeLength(&self.range_coder, position_state, false);
-                    const distance = self.decodeDistance(&self.range_coder, length);
+                    length = self.decodeLength(&range_coder, position_state, false);
+                    const distance = self.decodeDistance(&range_coder, length);
                     if (distance == 0xFFFFFFFF) {
-                        try self.range_coder.stop();
-                        if (!self.range_coder.isFinishedOk()) return error.DataException;
+                        try range_coder.stop();
+                        if (!range_coder.isFinishedOk()) return error.DataException;
                         if (remaining) |remaining_count| {
                             if (remaining_count != 0) return error.DataException;
                         }
@@ -211,16 +222,16 @@ pub fn DecoderOf(comptime slice_input: bool) type {
                 } else {
                     if (self.atDictionaryStart()) return error.DataException;
                     var rep_index: u2 = 0;
-                    if (self.range_coder.decodeBit(&self.probabilities.table("is_rep_g0")[self.state]) != 0) {
-                        rep_index = if (self.range_coder.decodeBit(&self.probabilities.table("is_rep_g1")[self.state]) == 0)
+                    if (range_coder.decodeBit(&self.probabilities.table("is_rep_g0")[self.state]) != 0) {
+                        rep_index = if (range_coder.decodeBit(&self.probabilities.table("is_rep_g1")[self.state]) == 0)
                             1
-                        else if (self.range_coder.decodeBit(&self.probabilities.table("is_rep_g2")[self.state]) == 0)
+                        else if (range_coder.decodeBit(&self.probabilities.table("is_rep_g2")[self.state]) == 0)
                             2
                         else
                             3;
-                    } else if (self.range_coder.decodeBit(&self.probabilities.table("is_rep0_long")[state2]) == 0) {
+                    } else if (range_coder.decodeBit(&self.probabilities.table("is_rep0_long")[state2]) == 0) {
                         self.state = model.updateStateShortRep(self.state);
-                        try self.range_coder.stop();
+                        try range_coder.stop();
                         if (!self.isDistanceValid(self.reps[0])) return error.DataException;
                         if (remaining) |*remaining_count| {
                             if (remaining_count.* == 0) return error.DataException;
@@ -232,7 +243,7 @@ pub fn DecoderOf(comptime slice_input: bool) type {
                         continue;
                     }
                     model.rotateReps(&self.reps, rep_index);
-                    length = self.decodeLength(&self.range_coder, position_state, true);
+                    length = self.decodeLength(&range_coder, position_state, true);
                     self.state = model.updateStateRep(self.state);
                 }
                 length += model.match_min_len;
@@ -244,7 +255,7 @@ pub fn DecoderOf(comptime slice_input: bool) type {
                     }
                     remaining_count.* -= length;
                 }
-                try self.range_coder.stop();
+                try range_coder.stop();
                 if (!self.isDistanceValid(self.reps[0])) return error.DataException;
                 try self.copyMatch(self.reps[0] + 1, length);
                 if (is_error) return error.DataException;
@@ -302,12 +313,12 @@ pub fn DecoderOf(comptime slice_input: bool) type {
         }
 
         inline fn appendByte(self: *Self, byte: u8) Exception!void {
-            if (!self.clear_dictionary and self.dictionary_pos >= self.dictionary.len) return error.CapacityException;
+            if (!self.clearsDictionary() and self.dictionary_pos >= self.dictionary.len) return error.CapacityException;
             self.dictionary[self.dictionary_pos] = byte;
             self.dictionary_pos += 1;
             self.total_pos += 1;
             self.decoded += 1;
-            if (self.dictionary_pos == self.dictionary.len and self.clear_dictionary) {
+            if (self.dictionary_pos == self.dictionary.len and self.clearsDictionary()) {
                 self.dictionary_pos = 0;
                 self.dictionary_full = true;
             }
@@ -315,10 +326,11 @@ pub fn DecoderOf(comptime slice_input: bool) type {
 
         fn putByte(self: *Self, byte: u8) Exception!void {
             try self.appendByte(byte);
-            try self.emit(&.{byte});
+            if (comptime fixed_in_place != true) try self.emit(&.{byte});
         }
 
         fn emit(self: *Self, bytes: []const u8) Exception!void {
+            if (comptime fixed_in_place == true) return;
             if (self.output_buffer) |output| {
                 if (self.output_pos + bytes.len > output.len) return error.CapacityException;
                 if (output.ptr != bytes.ptr) @memmove(output[self.output_pos..][0..bytes.len], bytes);
@@ -359,20 +371,20 @@ pub fn DecoderOf(comptime slice_input: bool) type {
         }
 
         fn atDictionaryStart(self: *const Self) bool {
-            if (self.clear_dictionary) return self.dictionary_pos == 0 and !self.dictionary_full;
+            if (self.clearsDictionary()) return self.dictionary_pos == 0 and !self.dictionary_full;
             return self.dictionary_pos == self.dictionary_floor;
         }
 
         fn isDistanceValid(self: *const Self, distance: u32) bool {
             const width: usize = distance;
-            if (!self.clear_dictionary) {
+            if (!self.clearsDictionary()) {
                 return self.dictionary_pos > self.dictionary_floor and width < self.dictionary_pos - self.dictionary_floor;
             }
             return width < self.dictionary_pos or self.dictionary_full;
         }
 
         fn copyMatch(self: *Self, distance: u32, length: u32) Exception!void {
-            if (!self.clear_dictionary) {
+            if (!self.clearsDictionary()) {
                 const len: usize = length;
                 if (len > self.dictionary.len - self.dictionary_pos) return error.CapacityException;
                 const start = self.dictionary_pos;
@@ -380,7 +392,9 @@ pub fn DecoderOf(comptime slice_input: bool) type {
                 self.dictionary_pos += len;
                 self.total_pos += len;
                 self.decoded += len;
-                if (self.output_buffer != null or self.output_writer != null) try self.emit(self.dictionary[start..][0..len]);
+                if (comptime fixed_in_place != true) {
+                    if (self.output_buffer != null or self.output_writer != null) try self.emit(self.dictionary[start..][0..len]);
+                }
                 return;
             }
             var remaining = length;
@@ -429,7 +443,7 @@ pub fn decodeInPlace(input: []const u8, output: []u8, scratch: []u8, options: Op
     try options.properties.validate();
     if (scratch.len < inPlaceWorkspaceSize(options.properties)) return error.CapacityException;
     if (input.len + output.len > options.max_work) return error.ResourceException;
-    var decoder = try DecoderOf(true).initPropertiesInPlace(options.properties, output, scratch);
+    var decoder = try DecoderOfMode(true, true).initPropertiesInPlace(options.properties, output, scratch);
     try decoder.resetReaderSlice(input);
     try decoder.decodeToOutput(null, options.unpack_size, options.marker_required, options.allow_eopm);
     if (options.reject_trailing and decoder.range_coder.input.position != input.len) return error.DataException;
@@ -442,7 +456,7 @@ pub fn decodedSize(input: []const u8, scratch: []u8, options: Options) Exception
     try options.properties.validate();
     if (scratch.len < workspaceSize(options.properties)) return error.CapacityException;
     if (input.len > options.max_work) return error.ResourceException;
-    var decoder = try DecoderOf(true).initProperties(options.properties, scratch);
+    var decoder = try DecoderOfMode(true, false).initProperties(options.properties, scratch);
     try decoder.resetReaderSlice(input);
     try decoder.decodeToOutput(null, options.unpack_size, options.marker_required, options.allow_eopm);
     if (options.reject_trailing and decoder.range_coder.input.position != input.len) return error.DataException;

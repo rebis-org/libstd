@@ -8,6 +8,7 @@ pub const Options = @import("options.zig").Options;
 
 pub const Decoder = decode_impl.Decoder;
 pub const DecoderOf = decode_impl.DecoderOf;
+pub const DecoderOfMode = decode_impl.DecoderOfMode;
 pub const decode = decode_impl.decode;
 pub const decodeInPlace = decode_impl.decodeInPlace;
 pub const decodeStream = decode_impl.decodeStream;
