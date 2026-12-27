@@ -144,10 +144,17 @@ jobs:
         with:
           reclaim-disk: ${{ matrix.reclaim }}
           cache: ${{ !inputs.release }}
+      - name: Restore iDroid Xcode archive
+        id: idroid_xcode
+        if: ${{ matrix.backend == 'idroid' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/idroid-xcode-cache
+          key: idroid-xcode-v1-27.3-c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
       - name: Provision macOS guest (iDroid)
         id: xcode
         if: ${{ matrix.backend == 'idroid' }}
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@main
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
         with:
           work-dir: /tmp/idroid-work
           free-disk-space: "true"
@@ -158,6 +165,15 @@ jobs:
           toolchain-tag: toolchain-xcode-27.3
           toolchain-asset: xcode-27.3-trimmed.tar.zst
           toolchain-extras-asset: ""
+          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          toolchain-cache-dir: /tmp/idroid-xcode-cache
+      - name: Save iDroid Xcode archive
+        if: ${{ matrix.backend == 'idroid' && steps.idroid_xcode.outputs.cache-hit != 'true' && !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: /tmp/idroid-xcode-cache
+          key: ${{ steps.idroid_xcode.outputs.cache-primary-key }}
       - name: Prepare iDroid cache directories
         if: ${{ matrix.backend == 'idroid' }}
         shell: bash
@@ -169,7 +185,7 @@ jobs:
         if: ${{ matrix.backend == 'idroid' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: /tmp/idroid-work/root/opt
+          path: ${{ steps.xcode.outputs.root }}/opt
           key: idroid-opt-v1-${{ hashFiles('.github/scripts/idroid/**') }}
           restore-keys: |
             idroid-opt-v1-
@@ -250,7 +266,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
-          path: /tmp/idroid-work/root/opt
+          path: ${{ steps.xcode.outputs.root }}/opt
           key: ${{ steps.idroid_tools.outputs.cache-primary-key }}
       - name: Export the provider archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -262,6 +278,11 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+      - name: Unmount iDroid guest workspace
+        if: ${{ always() && steps.xcode.outputs.cleanup != '' }}
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
 
   gate:
     name: Gate
