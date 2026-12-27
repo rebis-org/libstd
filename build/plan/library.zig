@@ -749,7 +749,10 @@ const sevenzip = struct {
             },
         },
         .sanitize_flags = &.{"-fno-sanitize=alignment"},
-        .patches = &.{"patch/7zip/Sha512.stdio.patch"},
+        .patches = &.{
+            "patch/7zip/Sha512.stdio.patch",
+            "build/providers/patches/sevenzip/CpuArch.c.patch",
+        },
         .generated = &.{
             .{
                 .destination = "stdk_sevenzip_crc64_bridge.h",
