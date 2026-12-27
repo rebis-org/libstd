@@ -16,7 +16,7 @@ runs:
   using: composite
   steps:
     - name: Reclaim runner disk
-      if: inputs.reclaim-disk == 'true'
+      if: inputs.reclaim-disk == 'true' && runner.os == 'macOS'
       shell: bash
       run: |
         df -h /

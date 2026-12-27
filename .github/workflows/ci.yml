@@ -21,6 +21,15 @@ on:
         options:
           - selective
           - full
+      macos:
+        description: "default follows CI_MACOS (idroid when unset)"
+        required: false
+        type: choice
+        default: default
+        options:
+          - default
+          - idroid
+          - apple
 
 permissions:
   actions: write
@@ -67,3 +76,4 @@ jobs:
       runtime: ${{ needs.classify.outputs.runtime == 'true' }}
       targets: ${{ needs.classify.outputs.targets == 'true' }}
       suites: ${{ needs.classify.outputs.suites }}
+      macos: ${{ inputs.macos || 'default' }}

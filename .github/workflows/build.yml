@@ -43,6 +43,11 @@ on:
         type: string
         required: false
         default: ''
+      macos:
+        description: macOS for arm64 legs; default follows CI_MACOS (idroid when unset).
+        type: string
+        required: false
+        default: default
   workflow_dispatch:
     inputs:
       release:
@@ -69,6 +74,14 @@ on:
         description: Comma-separated oracle suites (empty runs every suite).
         type: string
         default: ''
+      macos:
+        description: "default follows CI_MACOS (idroid when unset)"
+        type: choice
+        default: default
+        options:
+          - default
+          - idroid
+          - apple
 
 permissions:
   actions: write
@@ -95,6 +108,8 @@ jobs:
           SUITES: ${{ inputs.suites }}
           RELEASE: ${{ inputs.release }}
           SCOPE: ${{ inputs.scope }}
+          MACOS_BACKEND: ${{ inputs.macos }}
+          MACOS_BACKEND_VAR: ${{ vars.CI_MACOS }}
         run: bash .github/scripts/ci.sh plan
 
   verify:
@@ -129,11 +144,48 @@ jobs:
         with:
           reclaim-disk: ${{ matrix.reclaim }}
           cache: ${{ !inputs.release }}
+      - name: Provision macOS guest (iDroid)
+        id: xcode
+        if: ${{ matrix.backend == 'idroid' }}
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@main
+        with:
+          work-dir: /tmp/idroid-work
+          free-disk-space: "true"
+          enable-network: "true"
+          mount-workspace: "true"
+          prepare-swiftpm: "false"
+          toolchain-mode: release
+          toolchain-tag: toolchain-xcode-27.3
+          toolchain-asset: xcode-27.3-trimmed.tar.zst
+          toolchain-extras-asset: ""
+      - name: Prepare iDroid cache directories
+        if: ${{ matrix.backend == 'idroid' }}
+        shell: bash
+        env:
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+        run: mkdir -p "$IDROID_ROOT/opt" "$IDROID_ROOT/work/zig-global-cache" "$IDROID_ROOT/private/tmp"
+      - id: idroid_tools
+        name: Restore iDroid guest toolchain
+        if: ${{ matrix.backend == 'idroid' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/idroid-work/root/opt
+          key: idroid-opt-v1-${{ hashFiles('.github/scripts/idroid/**') }}
+          restore-keys: |
+            idroid-opt-v1-
+      - name: Install iDroid guest tools
+        if: ${{ matrix.backend == 'idroid' }}
+        shell: bash
+        env:
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+        run: python3 .github/scripts/idroid
       - uses: ./.github/actions/host/cache
         if: ${{ matrix.profile != '' }}
         with:
           phase: restore
           profile: ${{ matrix.profile }}
+          backend: ${{ matrix.backend }}
+          rootfs: ${{ steps.xcode.outputs.root }}
           impl: ${{ matrix.impl }}
           portable: ${{ matrix.portable }}
           leaf_impl: ${{ matrix.leaf }}
@@ -149,12 +201,57 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ${{ matrix.apt }}
       - name: Run the verification leg
+        if: ${{ matrix.backend != 'idroid' }}
         shell: bash
         run: bash .github/scripts/ci.sh job
+      - name: Run the verification leg (iDroid)
+        if: ${{ matrix.backend == 'idroid' }}
+        shell: bash
+        env:
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
+        run: |
+          "$IDROID_RUNNER" \
+            --root "$IDROID_ROOT" \
+            --ikernel "$IDROID_IKERNEL" \
+            --timeout 19800 \
+            -- \
+            /usr/bin/env \
+              KIND="${KIND:-}" \
+              IMPL="${IMPL:-}" \
+              LEAF="${LEAF:-}" \
+              GRAMMAR="${GRAMMAR:-}" \
+              PORTABLE="${PORTABLE:-}" \
+              DIST_PROVIDER="${DIST_PROVIDER:-}" \
+              UBSAN_SHARD="${UBSAN_SHARD:-}" \
+              SUITE_SET="${SUITE_SET:-}" \
+              STRICT="${STRICT:-}" \
+              SUITES="${SUITES:-}" \
+              GITHUB_WORKSPACE=/work/workspace \
+              HOME=/var/root \
+              ZIG_GLOBAL_CACHE_DIR=/work/zig-global-cache \
+              PATH="/opt/zig:/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/opt/homebrew/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+              GIT_CONFIG_COUNT=3 \
+              GIT_CONFIG_KEY_0=url.https://github.com/rebis-org/.insteadof \
+              GIT_CONFIG_VALUE_0=https://git.savannah.gnu.org/git/ \
+              GIT_CONFIG_KEY_1=url.https://github.com/rebis-org/.insteadof \
+              GIT_CONFIG_VALUE_1=git://git.sv.gnu.org/ \
+              GIT_CONFIG_KEY_2=safe.directory \
+              GIT_CONFIG_VALUE_2='*' \
+              /bin/bash -c 'cd /work/workspace && exec bash .github/scripts/ci.sh job'
       - uses: ./.github/actions/host/cache
         if: ${{ matrix.profile != '' }}
         with:
           phase: save
+          backend: ${{ matrix.backend }}
+      - name: Save iDroid guest toolchain
+        if: ${{ matrix.backend == 'idroid' && steps.idroid_tools.outputs.cache-hit != 'true' && !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: /tmp/idroid-work/root/opt
+          key: ${{ steps.idroid_tools.outputs.cache-primary-key }}
       - name: Export the provider archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ matrix.dist_provider != '' && (inputs.release || inputs.scope == 'publish') }}

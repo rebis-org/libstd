@@ -7,6 +7,14 @@ on:
         description: Run the CI before publishing.
         type: boolean
         default: true
+      macos:
+        description: "default follows CI_MACOS (idroid when unset)"
+        type: choice
+        default: default
+        options:
+          - default
+          - idroid
+          - apple
 
 permissions: {}
 
@@ -28,6 +36,7 @@ jobs:
       providers: true
       runtime: ${{ inputs.ci || false }}
       targets: ${{ inputs.ci || false }}
+      macos: ${{ inputs.macos || 'default' }}
 
   publish:
     name: Publish

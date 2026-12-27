@@ -47,9 +47,24 @@ case "${1:-}" in
     zig run build/tool/select.zig -- --check --tracked "$tracked"
     ;;
   plan)
-    matrix="$(jq -c --arg full "${FULL:-false}" --arg providers "${PROVIDERS:-false}" --arg runtime "${RUNTIME:-false}" --arg targets "${TARGETS:-false}" --arg suites "${SUITES:-}" --arg release "${RELEASE:-false}" --arg scope "${SCOPE:-}" '
+    backend="${MACOS_BACKEND:-default}"
+    if [ "$backend" = default ]; then
+      backend="${MACOS_BACKEND_VAR:-idroid}"
+    fi
+    case "$backend" in
+      idroid|apple) ;;
+      *) echo "unknown macOS backend: '$backend'" >&2; exit 1 ;;
+    esac
+    echo "macOS backend: $backend" >&2
+    matrix="$(jq -c --arg full "${FULL:-false}" --arg providers "${PROVIDERS:-false}" --arg runtime "${RUNTIME:-false}" --arg targets "${TARGETS:-false}" --arg suites "${SUITES:-}" --arg release "${RELEASE:-false}" --arg scope "${SCOPE:-}" --arg backend "$backend" '
       . as $root
-      | ($root.providers | map({
+      | def with_backend:
+          if $backend == "idroid" and (.runner == "xcode-27" or .runner == "macos-26") then
+            . + {runner: "ubuntu-24.04-arm", backend: "idroid"}
+          else
+            . + {backend: "apple"}
+          end;
+      ($root.providers | map({
           category: "providers",
           name: ("Provider distributions (" + . + ")"),
           runner: "xcode-27",
@@ -61,7 +76,7 @@ case "${1:-}" in
           reclaim: true,
           kind: "dist"
         })) as $distributions
-      | ($root.jobs + $distributions) as $jobs
+      | ($root.jobs + $distributions | map(with_backend)) as $jobs
       | def wanted:
           if .category == "always" then true
           elif .category == "targets" then ($targets == "true")
@@ -72,6 +87,7 @@ case "${1:-}" in
           end;
         {include: [ $jobs[] | select(wanted) | . + {
           profile: (.profile // ""),
+          backend: (.backend // ""),
           impl: (.impl // ""),
           leaf: (.leaf // ""),
           grammar: (.grammar // ""),
