@@ -109,6 +109,7 @@ pub const Row = struct {
     family: Family,
     integration: Integration,
     symbols: []const []const u8,
+    public_api: bool = true,
 };
 
 const zlib_symbols = struct {
@@ -185,9 +186,9 @@ pub const system_table = [_]Row{
     .{ .profile = .gzip, .family = .apple, .integration = .zlib, .symbols = zlib_symbols.inflate },
     .{ .profile = .zlib, .family = .apple, .integration = .zlib, .symbols = zlib_symbols.inflate },
     .{ .profile = .bzip2, .family = .apple, .integration = .bzip2, .symbols = bzip2_symbols },
-    .{ .profile = .lzma, .family = .apple, .integration = .liblzma, .symbols = liblzma_symbols },
-    .{ .profile = .lzma2, .family = .apple, .integration = .liblzma, .symbols = liblzma_symbols },
-    .{ .profile = .sevenzip, .family = .apple, .integration = .libarchive, .symbols = libarchive_symbols },
+    .{ .profile = .lzma, .family = .apple, .integration = .liblzma, .symbols = liblzma_symbols, .public_api = false },
+    .{ .profile = .lzma2, .family = .apple, .integration = .liblzma, .symbols = liblzma_symbols, .public_api = false },
+    .{ .profile = .sevenzip, .family = .apple, .integration = .libarchive, .symbols = libarchive_symbols, .public_api = false },
     .{ .profile = .adler32, .family = .linux_gnu, .integration = .zlib, .symbols = zlib_symbols.adler32 },
     .{ .profile = .crc32, .family = .linux_gnu, .integration = .zlib, .symbols = zlib_symbols.crc32 },
     .{ .profile = .deflate, .family = .linux_gnu, .integration = .zlib, .symbols = zlib_symbols.deflate },

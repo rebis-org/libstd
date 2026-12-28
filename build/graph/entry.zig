@@ -102,10 +102,10 @@ fn uniformCapabilities(comptime impl: Implementation) [capabilities.len]Implemen
     return choices;
 }
 
-fn systemIntegrations(comptime family: system.Family) std.EnumSet(system.Integration) {
+fn publicSystemIntegrations(comptime family: system.Family) std.EnumSet(system.Integration) {
     var set: std.EnumSet(system.Integration) = .empty;
     for (system.system_table) |row| {
-        if (row.family == family) set.insert(row.integration);
+        if (row.family == family and row.public_api) set.insert(row.integration);
     }
     return set;
 }
@@ -191,7 +191,7 @@ fn mergeableRow(b: *std.Build, comptime form: manifest.Distribution) DistPlan {
     provider_options.addOption(Implementation, "leaf_impl", leaf_impl);
     provider_options.addOption(Implementation, "grammar_impl", grammar_impl);
     const darwin_system: std.EnumSet(system.Integration) = if (comptime std.mem.startsWith(u8, form.id, "darwin."))
-        systemIntegrations(.apple)
+        publicSystemIntegrations(.apple)
     else
         .empty;
     graph_options.putSystemLayers(provider_options, darwin_system, false, false, false);
