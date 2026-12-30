@@ -1599,6 +1599,18 @@ fn optBytes(buf: []u8, pos: *usize, tag: u32, value: []const u8) void {
     pos.* = aligned;
 }
 
+fn optChainOpen(buf: []u8, pos: *usize, tag: u32) void {
+    std.mem.writeInt(u32, buf[pos.*..][0..4], tag, .little);
+    std.mem.writeInt(u32, buf[pos.* + 4 ..][0..4], 2, .little);
+    pos.* += 8;
+}
+
+fn optChainClose(buf: []u8, pos: *usize) void {
+    std.mem.writeInt(u32, buf[pos.*..][0..4], 0, .little);
+    std.mem.writeInt(u32, buf[pos.* + 4 ..][0..4], 0, .little);
+    pos.* += 8;
+}
+
 fn bufferedPlan(
     verb: Surface.Verb,
     format: Surface.Format,
@@ -1863,8 +1875,10 @@ fn archiveWrite(r: *Runner, format: Surface.Format, metas: []Surface.Metadata, d
     var source = machineSourceStreamSized(&source_ctx);
     var sink = machineSinkStream(&sink_ctx, true);
     var plan = machinePlan(Surface.family.archive, Surface.verb.write, format, &source, &sink);
-    plan.manifest = &metas[0];
-    plan.manifest_count = metas.len;
+    if (metas.len > 0) {
+        plan.manifest = &metas[0];
+        plan.manifest_count = metas.len;
+    }
     if (options.len > 0) {
         plan.options = @ptrCast(&options[0]);
         plan.options_size = options.len;
@@ -2156,6 +2170,126 @@ fn runMachineArchiveProbe(r: *Runner) anyerror!void {
     if (stdk_control(handle, Surface.op.close) != Surface.status.ok) return error.ArchiveProbeClose;
 }
 
+fn runMachineHardening(r: *Runner) anyerror!void {
+    if (harness.grammarOffpremSkip(r, "the offprem tar implementation serves only the zero uid and gid encode subset.")) return;
+    var payload: [64]u8 = undefined;
+    harness.xorshiftFill(&payload, 0x5eed5eed5eed5eed);
+    var source_ctx = MachineSource{ .data = &payload };
+    var sink_ctx = MachineSink{ .data = r.output };
+    var source = machineSourceStream(&source_ctx);
+    var sink = machineSinkStream(&sink_ctx, true);
+    var plan = machinePlan(Surface.family.transform, Surface.verb.decode, machine_format_gzip, &source, &sink);
+
+    var overlay: [@sizeOf(Surface.Plan) + @sizeOf(Surface.Fault)]u8 align(8) = @splat(0xa5);
+    @memcpy(overlay[0..@sizeOf(Surface.Plan)], std.mem.asBytes(&plan));
+    const aliased_plan: *const Surface.Plan = @ptrCast(@alignCast(&overlay[0]));
+    const aliased_fault: *Surface.Fault = @ptrCast(@alignCast(&overlay[@sizeOf(Surface.Plan) - 8]));
+    var res = std.mem.zeroes(Surface.Resolution);
+    if (stdk_probe(aliased_plan, &res, aliased_fault) != Surface.status.fail) return error.HardeningFaultOverlapAccepted;
+    if (!std.mem.eql(u8, overlay[0..@sizeOf(Surface.Plan)], std.mem.asBytes(&plan))) return error.HardeningFaultOverlapWritten;
+
+    var handle: ?*Surface.Handle = null;
+    const fault_in_storage: *Surface.Fault = @ptrCast(@alignCast(&r.workspace[64]));
+    @memset(r.workspace[64..][0..@sizeOf(Surface.Fault)], 0xa5);
+    var fault_snapshot: [@sizeOf(Surface.Fault)]u8 = undefined;
+    @memcpy(&fault_snapshot, r.workspace[64..][0..@sizeOf(Surface.Fault)]);
+    if (stdk_open(&plan, @ptrCast(&r.workspace[0]), 4096, null, &handle, fault_in_storage) != Surface.status.fail) return error.HardeningFaultStorageAccepted;
+    if (handle != null) return error.HardeningFaultStorageHandle;
+    if (!std.mem.eql(u8, r.workspace[64..][0..@sizeOf(Surface.Fault)], &fault_snapshot)) return error.HardeningFaultStorageWritten;
+
+    var metas = [_]Surface.Metadata{metaEntry("a.txt", 5, '0')};
+    var write_ctx = MachineSource{ .data = "hello" };
+    var write_sink_ctx = MachineSink{ .data = r.output };
+    var write_source = machineSourceStreamSized(&write_ctx);
+    var write_sink = machineSinkStream(&write_sink_ctx, true);
+    var write_plan = machinePlan(Surface.family.archive, Surface.verb.write, machine_format_tar, &write_source, &write_sink);
+    write_plan.manifest = &metas[0];
+    write_plan.manifest_count = 1;
+    metas[0].name_length = metas[0].name_capacity + 1;
+    if (!machineProbeFails(&write_plan, Surface.cause.call)) return error.HardeningManifestNameLength;
+
+    metas[0] = metaEntry("a.txt", 5, '0');
+    var link_buf: [4]u8 = undefined;
+    metas[0].link = &link_buf;
+    metas[0].link_capacity = link_buf.len;
+    metas[0].link_length = link_buf.len + 1;
+    metas[0].flags |= Surface.metadata_flags.link;
+    if (!machineProbeFails(&write_plan, Surface.cause.call)) return error.HardeningManifestLinkLength;
+
+    metas[0] = metaEntry("a.txt", 5, '0');
+    var chain_opts: [96]u8 = undefined;
+    var cpos: usize = 0;
+    optChainOpen(&chain_opts, &cpos, optTag(2, 5));
+    optChainClose(&chain_opts, &cpos);
+    write_plan.options = @ptrCast(&chain_opts[0]);
+    write_plan.options_size = cpos;
+    var fault = std.mem.zeroes(Surface.Fault);
+    try machineProbe(&write_plan, &res, &fault);
+
+    cpos = 0;
+    optChainOpen(&chain_opts, &cpos, optTag(2, 5));
+    optScalar(&chain_opts, &cpos, optTag(2, 1), 0);
+    optScalar(&chain_opts, &cpos, optTag(2, 1), 0);
+    optChainClose(&chain_opts, &cpos);
+    write_plan.options_size = cpos;
+    try machineProbe(&write_plan, &res, &fault);
+
+    cpos = 0;
+    optScalar(&chain_opts, &cpos, optTag(2, 1), 0);
+    optScalar(&chain_opts, &cpos, optTag(2, 1), 0);
+    write_plan.options_size = cpos;
+    if (!machineProbeFails(&write_plan, Surface.cause.call)) return error.HardeningDuplicatePeer;
+
+    var read_metas = [_]Surface.Metadata{metaEntry("a.txt", 5, '0')};
+    const encoded_len = try archiveWrite(r, machine_format_tar, &read_metas, "hello", &.{});
+    var read_ctx = MachineSource{ .data = r.encoded[0..encoded_len] };
+    var read_sink_ctx = MachineSink{ .data = r.output };
+    var read_source = machineSourceStreamSized(&read_ctx);
+    var read_sink = machineSinkStream(&read_sink_ctx, true);
+    var read_plan = machinePlan(Surface.family.archive, Surface.verb.read, machine_format_tar, &read_source, &read_sink);
+    try machineProbe(&read_plan, &res, &fault);
+    try machineOpen(&read_plan, r.workspace[0..@intCast(res.storage_size)], &handle, &fault);
+
+    var meta = std.mem.zeroes(Surface.Metadata);
+    meta.header = .{ .structure_size = @sizeOf(Surface.Metadata), .kind = Surface.kind.metadata };
+    meta.ordinal = 99;
+    meta.flags = 0x7777;
+    meta.name_length = 12345;
+    meta.link_length = 54321;
+    if (stdk_entry(handle, Surface.op.info, &meta) != Surface.status.fail) return error.HardeningInfoOrdinalAccepted;
+    if (meta.flags != 0x7777 or meta.name_length != 12345 or meta.link_length != 54321) return error.HardeningInfoMutatedOnFailure;
+    meta = std.mem.zeroes(Surface.Metadata);
+    meta.header = .{ .structure_size = @sizeOf(Surface.Metadata), .kind = Surface.kind.metadata };
+    meta.ordinal = 99;
+    meta.flags = 0x7777;
+    meta.name_length = 12345;
+    meta.link_length = 54321;
+    if (stdk_entry(handle, Surface.op.begin, &meta) != Surface.status.fail) return error.HardeningBeginOrdinalAccepted;
+    if (meta.flags != 0x7777 or meta.name_length != 12345 or meta.link_length != 54321) return error.HardeningBeginMutatedOnFailure;
+    if (stdk_control(handle, Surface.op.close) != Surface.status.ok) return error.HardeningReadClose;
+
+    const empty_len = try archiveWrite(r, machine_format_tar, &.{}, "", &.{});
+    read_ctx = MachineSource{ .data = r.encoded[0..empty_len] };
+    read_sink_ctx = MachineSink{ .data = r.output };
+    read_source = machineSourceStreamSized(&read_ctx);
+    read_sink = machineSinkStream(&read_sink_ctx, true);
+    read_plan = machinePlan(Surface.family.archive, Surface.verb.read, machine_format_tar, &read_source, &read_sink);
+    try machineProbe(&read_plan, &res, &fault);
+    try machineOpen(&read_plan, r.workspace[0..@intCast(res.storage_size)], &handle, &fault);
+    meta = std.mem.zeroes(Surface.Metadata);
+    meta.header = .{ .structure_size = @sizeOf(Surface.Metadata), .kind = Surface.kind.metadata };
+    if (stdk_entry(handle, Surface.op.count, &meta) != Surface.status.ok or meta.count != 0) return error.HardeningEmptyCount;
+    meta = std.mem.zeroes(Surface.Metadata);
+    meta.header = .{ .structure_size = @sizeOf(Surface.Metadata), .kind = Surface.kind.metadata };
+    meta.flags = 0x7777;
+    if (stdk_entry(handle, Surface.op.info, &meta) != Surface.status.fail) return error.HardeningEmptyInfoAccepted;
+    if (meta.flags != 0x7777) return error.HardeningEmptyInfoMutated;
+    meta = std.mem.zeroes(Surface.Metadata);
+    meta.header = .{ .structure_size = @sizeOf(Surface.Metadata), .kind = Surface.kind.metadata };
+    if (stdk_entry(handle, Surface.op.begin, &meta) != Surface.status.fail) return error.HardeningEmptyBeginAccepted;
+    if (stdk_control(handle, Surface.op.close) != Surface.status.ok) return error.HardeningEmptyClose;
+}
+
 pub const scenarios = harness.scenarios("boundary", &.{}, &.{
     .{
         .name = "boundary zstd failed in-place decode",
@@ -2364,6 +2498,13 @@ pub const scenarios = harness.scenarios("boundary", &.{}, &.{
     .{
         .name = "boundary machine archive probe negotiation",
         .run = runMachineArchiveProbe,
+        .workspace_size = 4 << 20,
+        .output_size = 8192,
+        .encoded_size = 65536,
+    },
+    .{
+        .name = "boundary machine hardening checks",
+        .run = runMachineHardening,
         .workspace_size = 4 << 20,
         .output_size = 8192,
         .encoded_size = 65536,

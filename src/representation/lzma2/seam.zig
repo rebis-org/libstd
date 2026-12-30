@@ -12,7 +12,7 @@ pub const Options = onprem.Options;
 fn decodePredicate(r: seam.Record, provider: Provider) bool {
     return switch (r.implementation) {
         .system => provider == .system and r.system_linked,
-        .vendor => provider == .vendor or provider == .onprem,
+        .vendor => provider == .vendor,
         .mergeable => provider != .system or r.system_linked,
         .offprem => provider == .offprem,
         .onprem => provider == .onprem,

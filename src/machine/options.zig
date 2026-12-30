@@ -40,6 +40,16 @@ const Cursor = struct {
     }
 };
 
+fn hasPeerTag(records: []const Record, count: usize, tag: u32) bool {
+    var index: usize = 0;
+    while (index < count) {
+        const record = records[index];
+        if (record.tag == tag) return true;
+        index += if (record.kind == kind_chain) 1 + record.chain.len else 1;
+    }
+    return false;
+}
+
 fn parseInto(cursor: *Cursor, out: []Record, depth: usize) ParseError!struct { count: usize, terminated: bool } {
     var count: usize = 0;
     while (cursor.pos < cursor.buf.len) {
@@ -48,10 +58,11 @@ fn parseInto(cursor: *Cursor, out: []Record, depth: usize) ParseError!struct { c
         const kind = try cursor.word();
         if (tag == 0) {
             if (kind != 0 or depth == 0) return error.MalformedOptions;
-            if (cursor.pos != align8(start)) return error.MalformedOptions;
+            if (start % 8 != 0) return error.MalformedOptions;
             return .{ .count = count, .terminated = true };
         }
         if (count >= out.len) return error.TooManyOptions;
+        if (depth == 0 and hasPeerTag(out, count, tag)) return error.DuplicateOption;
         var record: Record = .{ .tag = tag, .kind = kind };
         switch (kind) {
             kind_scalar => {
@@ -77,9 +88,6 @@ fn parseInto(cursor: *Cursor, out: []Record, depth: usize) ParseError!struct { c
                 continue;
             },
             else => return error.MalformedOptions,
-        }
-        for (out[0..count]) |previous| {
-            if (previous.tag == tag) return error.DuplicateOption;
         }
         out[count] = record;
         count += 1;

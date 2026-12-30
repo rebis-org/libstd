@@ -48,7 +48,10 @@ const checksum = substrate.primitive.checksum;
 pub const Exception = substrate.primitive.exception.Exception;
 const options_impl = bzip2_seam.record.implementation;
 const bzip2_system_linked = bzip2_seam.record.system_linked;
+const lzma_impl = lzma_seam.record.implementation;
 const lzma_system_linked = lzma_seam.record.system_linked;
+const lzma2_impl = lzma2_seam.record.implementation;
+const lzma2_system_linked = lzma2_seam.record.system_linked;
 pub const Record = opts_mod.Record;
 
 pub const format_deflate: u32 = 0;
@@ -75,6 +78,10 @@ pub fn isBufferedFormat(format: u32) bool {
         format_deflate, format_gzip, format_zlib, format_zstd, format_zstd_seekable, format_brotli, format_bzip2, format_lzma, format_lzma2, format_lzma_file, format_xz, format_lz4, format_ppmd, format_zdict, format_bcj, format_bcj2, format_delta, format_lzo => true,
         else => false,
     };
+}
+
+pub fn decodeOutputSlack(format: u32) usize {
+    return if (format == format_zstd) zstd_seam.block_size_max else 0;
 }
 
 fn tag(family: u32, ordinal: u32) u32 {
@@ -605,8 +612,8 @@ pub fn decodedSizeOf(format: u32, input: []const u8, scratch: []u8, records: []c
         format_zstd_seekable => ZstdSeekEngine.decodedSize(input, scratch, .{ .codec = try zstdSeekOptions(records, provider) }),
         format_brotli => BrotliEngine.decodedSize(input, scratch, try brotliOptions(records, false)),
         format_bzip2 => bzip2DecodedSize(input, scratch, records, provider, work),
-        format_lzma => LzmaEngine.decodedSize(input, scratch, try lzmaOptions(records, false, work)),
-        format_lzma2 => Lzma2Engine.decodedSize(input, scratch, try lzma2Options(records, false, work)),
+        format_lzma => lzma_seam.decodedSize(provider, input, scratch, try lzmaOptions(records, false, work)),
+        format_lzma2 => lzma2_seam.decodedSize(provider, input, scratch, try lzma2Options(records, false, work)),
         format_lzma_file => LzmaFileEngine.decodedSize(input, scratch, try lzmaFileOptions(records, false, input, provider)),
         format_xz => XzEngine.decodedSize(input, scratch, try xzOptions(records, false, provider)),
         format_lz4 => Lz4Engine.decodedSize(input, scratch, try lz4Options(records, false, provider, work)),
@@ -659,7 +666,7 @@ pub fn encodeRun(format: u32, input: []const u8, output: []u8, scratch: []u8, ex
         },
         format_brotli => @call(.never_inline, BrotliEngine.encode, .{ input, output, scratch, try brotliOptions(records, true) }),
         format_bzip2 => @call(.never_inline, bzip2EncodeRun, .{ input, output, scratch, records, provider, work }),
-        format_lzma => @call(.never_inline, lzmaEncodeRun, .{ input, output, scratch, records, work }),
+        format_lzma => @call(.never_inline, lzmaEncodeRun, .{ input, output, scratch, records, provider, work }),
         format_lzma2 => @call(.never_inline, lzma2EncodeRun, .{ input, output, scratch, records, provider, work }),
         format_lzma_file => @call(.never_inline, LzmaFileEngine.encode, .{ input, output, scratch, try lzmaFileOptions(records, true, input, provider) }),
         format_xz => @call(.never_inline, XzEngine.encode, .{ input, output, scratch, try xzOptions(records, true, provider) }),
@@ -687,24 +694,27 @@ fn bzip2EncodeRun(input: []const u8, output: []u8, scratch: []u8, records: []con
     return Bzip2Engine.encode(input, output, scratch, options);
 }
 
-fn lzmaEncodeRun(input: []const u8, output: []u8, scratch: []u8, records: []const Record, work: u64) Exception!usize {
+fn lzmaEncodeRun(input: []const u8, output: []u8, scratch: []u8, records: []const Record, provider: Provider, work: u64) Exception!usize {
     const options = try lzmaOptions(records, true, work);
-    if (comptime (options_impl == .system)) {
+    if (comptime (lzma_impl == .system)) {
         if (comptime lzma_system_linked) return LzmaSystemEngine.encode(input, output, scratch, options);
         return error.UnsupportedException;
+    }
+    if (comptime (lzma_impl == .mergeable and lzma_system_linked)) {
+        if (provider == .system) return LzmaSystemEngine.encode(input, output, scratch, options);
     }
     return LzmaEngine.encode(input, output, scratch, options);
 }
 
 fn lzma2EncodeRun(input: []const u8, output: []u8, scratch: []u8, records: []const Record, provider: Provider, work: u64) Exception!usize {
     const options = try lzma2Options(records, true, work);
-    if (comptime (options_impl == .system)) {
-        if (comptime lzma_system_linked) return Lzma2SystemEngine.encode(input, output, scratch, options);
+    if (comptime (lzma2_impl == .system)) {
+        if (comptime lzma2_system_linked) return Lzma2SystemEngine.encode(input, output, scratch, options);
         return error.UnsupportedException;
     }
-    if (comptime options_impl == .vendor) return Lzma2VendorEngine.encode(input, output, scratch, options);
-    if (comptime options_impl == .mergeable) {
-        if (comptime lzma_system_linked) {
+    if (comptime lzma2_impl == .vendor) return Lzma2VendorEngine.encode(input, output, scratch, options);
+    if (comptime lzma2_impl == .mergeable) {
+        if (comptime lzma2_system_linked) {
             if (provider == .system) return Lzma2SystemEngine.encode(input, output, scratch, options);
         }
         if (provider == .vendor) return Lzma2VendorEngine.encode(input, output, scratch, options);
@@ -735,7 +745,7 @@ pub fn decodeRun(format: u32, input: []const u8, output: []u8, scratch: []u8, re
         },
         format_brotli => @call(.never_inline, BrotliEngine.decode, .{ input, output, scratch, try brotliOptions(records, false) }),
         format_bzip2 => @call(.never_inline, bzip2DecodeRun, .{ input, output, scratch, records, provider, work }),
-        format_lzma => @call(.never_inline, lzmaDecodeRun, .{ input, output, scratch, records, work }),
+        format_lzma => @call(.never_inline, lzmaDecodeRun, .{ input, output, scratch, records, provider, work }),
         format_lzma2 => @call(.never_inline, lzma2DecodeRun, .{ input, output, scratch, records, provider, work }),
         format_lzma_file => @call(.never_inline, LzmaFileEngine.decodeInPlace, .{ input, output, scratch, try lzmaFileOptions(records, false, input, provider) }),
         format_xz => @call(.never_inline, XzEngine.decode, .{ input, output, scratch, try xzOptions(records, false, provider) }),
@@ -764,29 +774,14 @@ fn bzip2DecodeRun(input: []const u8, output: []u8, scratch: []u8, records: []con
     return Bzip2Engine.decode(input, output, scratch, options);
 }
 
-fn lzmaDecodeRun(input: []const u8, output: []u8, scratch: []u8, records: []const Record, work: u64) Exception!usize {
+fn lzmaDecodeRun(input: []const u8, output: []u8, scratch: []u8, records: []const Record, provider: Provider, work: u64) Exception!usize {
     const options = try lzmaOptions(records, false, work);
-    if (comptime (options_impl == .system)) {
-        if (comptime lzma_system_linked) return LzmaSystemEngine.decode(input, output, scratch, options);
-        return error.UnsupportedException;
-    }
-    return LzmaEngine.decode(input, output, scratch, options);
+    return lzma_seam.decode(provider, input, output, scratch, options);
 }
 
 fn lzma2DecodeRun(input: []const u8, output: []u8, scratch: []u8, records: []const Record, provider: Provider, work: u64) Exception!usize {
     const options = try lzma2Options(records, false, work);
-    if (comptime (options_impl == .system)) {
-        if (comptime lzma_system_linked) return Lzma2SystemEngine.decode(input, output, scratch, options);
-        return error.UnsupportedException;
-    }
-    if (comptime options_impl == .vendor) return Lzma2VendorEngine.decode(input, output, scratch, options);
-    if (comptime options_impl == .mergeable) {
-        if (comptime lzma_system_linked) {
-            if (provider == .system) return Lzma2SystemEngine.decode(input, output, scratch, options);
-        }
-        if (provider == .vendor) return Lzma2VendorEngine.decode(input, output, scratch, options);
-    }
-    return Lzma2Engine.decode(input, output, scratch, options);
+    return lzma2_seam.decode(provider, input, output, scratch, options);
 }
 
 pub fn checkOptions(format: u32, encode: bool, records: []const Record, provider: Provider, work: u64) Exception!void {

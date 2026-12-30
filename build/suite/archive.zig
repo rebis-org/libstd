@@ -1523,11 +1523,11 @@ pub fn runRar(r: *Runner) anyerror!void {
     const service_count = readCount(r, harness.ids.rar, &rar_fixture_service, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (service_count.count != 0) return error.RarServiceEntryCountMismatch;
-    try expectReadStatus(r, harness.ids.rar, &rar_fixture_service, 0, r.output, &.{}, abi.Status.invalid_data, .{});
+    try expectReadStatus(r, harness.ids.rar, &rar_fixture_service, 0, r.output, &.{}, abi.Status.invalid_call, .{});
     const unknown_count = readCount(r, harness.ids.rar, &rar_fixture_unknown, &.{}, .{});
     try harness.requireStatus(r, abi.Status.ok);
     if (unknown_count.count != 0) return error.RarUnknownEntryCountMismatch;
-    try expectReadStatus(r, harness.ids.rar, &rar_fixture_unknown, 0, r.output, &.{}, abi.Status.invalid_data, .{});
+    try expectReadStatus(r, harness.ids.rar, &rar_fixture_unknown, 0, r.output, &.{}, abi.Status.invalid_call, .{});
     _ = readCount(r, harness.ids.rar, &rar_fixture, &.{}, .{ .limits = typed.uniformLimits(rar_fixture.len - 1) });
     try harness.requireStatus(r, abi.Status.resource_limit);
     var small_output: [1]u8 = @splat(0xa5);

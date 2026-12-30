@@ -30,6 +30,18 @@ const stream_flag_mask: u32 = abi.stream_flags.read |
 
 const plan_flag_mask: u32 = abi.plan_flags.bounded | abi.plan_flags.replay;
 
+const metadata_flag_mask: u32 = abi.metadata_flags.name |
+    abi.metadata_flags.link |
+    abi.metadata_flags.size |
+    abi.metadata_flags.mtime |
+    abi.metadata_flags.mode |
+    abi.metadata_flags.uid |
+    abi.metadata_flags.gid |
+    abi.metadata_flags.type |
+    abi.metadata_flags.method |
+    abi.metadata_flags.encrypted |
+    abi.metadata_flags.encoding;
+
 const RunState = enum(u8) { open, done, failed, closed };
 
 pub const backend_stepped: u8 = 0;
@@ -206,14 +218,16 @@ fn emptyFault() abi.Fault {
     };
 }
 
-fn resetFault(raw: ?*align(1) abi.Fault, out: *?*abi.Fault) bool {
+fn faultPointer(raw: ?*align(1) abi.Fault, out: *?*abi.Fault) bool {
     out.* = null;
     const pointer = raw orelse return true;
     if (@intFromPtr(pointer) % @alignOf(abi.Fault) != 0) return false;
-    const fault: *abi.Fault = @ptrFromInt(@intFromPtr(pointer));
-    fault.* = emptyFault();
-    out.* = fault;
+    out.* = @ptrFromInt(@intFromPtr(pointer));
     return true;
+}
+
+fn clearFault(fault: ?*abi.Fault) void {
+    if (fault) |value| value.* = emptyFault();
 }
 
 fn failAt(fault: ?*abi.Fault, failure: Failure) abi.Status {
@@ -334,6 +348,11 @@ fn validatePlan(plan: *const abi.Plan) Checked {
     }
     if ((plan.manifest == null) != (plan.manifest_count == 0)) {
         return .{ .fail = callFailure(format, "stdk: plan manifest pointer and count are not paired") };
+    }
+    if (plan.manifest) |manifest_ptr| {
+        if (@intFromPtr(manifest_ptr) % @alignOf(abi.Metadata) != 0) {
+            return .{ .fail = callFailure(format, "stdk: plan manifest is misaligned") };
+        }
     }
     if ((plan.prefix == null) != (plan.prefix_len == 0)) {
         return .{ .fail = callFailure(format, "stdk: plan prefix pointer and length are not paired") };
@@ -667,7 +686,9 @@ fn bufferedSizes(plan: *const abi.Plan, resolved: *const Resolved) CheckedSizes 
             determined = transform_mod.decodedSizeOf(format, peek, scratch_buf[0..workspace_len], records, provider, resolved.max_work) catch null;
         }
         if (determined) |value| {
-            output_len = value;
+            output_len = std.math.add(usize, value, transform_mod.decodeOutputSlack(format)) catch {
+                return .{ .fail = resourceFailure(format, value, std.math.maxInt(usize), "stdk: the decoded size does not fit this address space") };
+            };
         } else {
             prefix_needed = if (peek.len >= input_len) 0 else @intCast(input_len);
         }
@@ -766,8 +787,50 @@ fn archiveSizes(plan: *const abi.Plan, resolved: *const Resolved) CheckedArchive
             const manifest_ptr: [*]const abi.Metadata = @ptrCast(plan.manifest.?);
             break :blk manifest_ptr[0..manifest_count];
         };
+        const plan_addr: u64 = @intCast(@intFromPtr(plan));
+        const manifest_addr: u64 = if (manifest_count == 0) 0 else @intCast(@intFromPtr(plan.manifest.?));
+        const manifest_bytes: u64 = std.math.mul(u64, @intCast(manifest_count), @sizeOf(abi.Metadata)) catch {
+            return .{ .fail = resourceFailure(format, @intCast(manifest_count), std.math.maxInt(u64), "stdk: manifest does not fit this address space") };
+        };
         var total: u64 = 0;
         for (manifest) |meta_entry| {
+            if (meta_entry.header.structure_size < @sizeOf(abi.Metadata)) {
+                return .{ .fail = callFailure(format, "stdk: manifest metadata structure_size is smaller than stdk_metadata") };
+            }
+            if (meta_entry.header.kind != abi.kind.metadata) {
+                return .{ .fail = callFailure(format, "stdk: manifest metadata kind is not STDK_METADATA") };
+            }
+            if ((meta_entry.flags & ~metadata_flag_mask) != 0) {
+                return .{ .fail = callFailure(format, "stdk: manifest metadata flags carry unknown bits") };
+            }
+            if ((meta_entry.flags & abi.metadata_flags.name) != 0) {
+                if (meta_entry.name == null or std.math.cast(usize, meta_entry.name_length) == null) {
+                    return .{ .fail = callFailure(format, "stdk: manifest metadata name is missing or out of range") };
+                }
+                if (meta_entry.name_length > meta_entry.name_capacity) {
+                    return .{ .fail = callFailure(format, "stdk: manifest metadata name length exceeds its capacity") };
+                }
+                const name_addr: u64 = @intCast(@intFromPtr(meta_entry.name.?));
+                if (addressesOverlap(name_addr, meta_entry.name_capacity, plan_addr, @sizeOf(abi.Plan)) or
+                    addressesOverlap(name_addr, meta_entry.name_capacity, manifest_addr, manifest_bytes))
+                {
+                    return .{ .fail = callFailure(format, "stdk: manifest metadata name overlaps the plan or manifest") };
+                }
+            }
+            if ((meta_entry.flags & abi.metadata_flags.link) != 0) {
+                if (meta_entry.link == null or std.math.cast(usize, meta_entry.link_length) == null) {
+                    return .{ .fail = callFailure(format, "stdk: manifest metadata link is missing or out of range") };
+                }
+                if (meta_entry.link_length > meta_entry.link_capacity) {
+                    return .{ .fail = callFailure(format, "stdk: manifest metadata link length exceeds its capacity") };
+                }
+                const link_addr: u64 = @intCast(@intFromPtr(meta_entry.link.?));
+                if (addressesOverlap(link_addr, meta_entry.link_capacity, plan_addr, @sizeOf(abi.Plan)) or
+                    addressesOverlap(link_addr, meta_entry.link_capacity, manifest_addr, manifest_bytes))
+                {
+                    return .{ .fail = callFailure(format, "stdk: manifest metadata link overlaps the plan or manifest") };
+                }
+            }
             if ((meta_entry.flags & abi.metadata_flags.size) == 0) {
                 return .{ .fail = callFailure(format, "stdk: manifest entries require STDK_METADATA_SIZE on write plans") };
             }
@@ -778,6 +841,9 @@ fn archiveSizes(plan: *const abi.Plan, resolved: *const Resolved) CheckedArchive
         spool_len = std.math.cast(usize, total) orelse {
             return .{ .fail = resourceFailure(format, total, @intCast(std.math.maxInt(usize)), "stdk: manifest data does not fit this address space") };
         };
+        if (plan.prefix_len > spool_len) {
+            return .{ .fail = callFailure(format, "stdk: plan prefix is longer than the source") };
+        }
         if (plan.source) |source| {
             if ((source.flags & abi.stream_flags.size) != 0 and source.size != null) {
                 var fault = emptyFault();
@@ -798,13 +864,24 @@ fn archiveSizes(plan: *const abi.Plan, resolved: *const Resolved) CheckedArchive
             if (len > largest) largest = @intCast(len);
         }
     }
-    const ws_len = archive_mod.probeWorkspace(format, spool_len, largest);
+    const ws_len = archive_mod.probeWorkspace(format, spool_len, largest) catch {
+        return .{ .fail = resourceFailure(format, @intCast(spool_len), @intCast(std.math.maxInt(usize)), "stdk: the storage requirement does not fit this address space") };
+    };
     const spool_off = storage_offset;
-    const ws_off = std.mem.alignForward(usize, spool_off + spool_len, 8);
-    const total = std.mem.alignForward(usize, ws_off + ws_len, 8);
-    if (total < ws_off) {
-        return .{ .fail = resourceFailure(format, std.math.maxInt(u64), std.math.maxInt(u64), "stdk: the storage requirement does not fit this address space") };
+    const spool_end = std.math.add(usize, spool_off, spool_len) catch {
+        return .{ .fail = resourceFailure(format, @intCast(spool_len), @intCast(std.math.maxInt(usize)), "stdk: the storage requirement does not fit this address space") };
+    };
+    if (spool_end > std.math.maxInt(usize) - 7) {
+        return .{ .fail = resourceFailure(format, @intCast(spool_len), @intCast(std.math.maxInt(usize)), "stdk: the storage requirement does not fit this address space") };
     }
+    const ws_off = std.mem.alignForward(usize, spool_end, 8);
+    const ws_end = std.math.add(usize, ws_off, ws_len) catch {
+        return .{ .fail = resourceFailure(format, @intCast(ws_len), @intCast(std.math.maxInt(usize)), "stdk: the storage requirement does not fit this address space") };
+    };
+    if (ws_end > std.math.maxInt(usize) - 7) {
+        return .{ .fail = resourceFailure(format, @intCast(ws_len), @intCast(std.math.maxInt(usize)), "stdk: the storage requirement does not fit this address space") };
+    }
+    const total = std.mem.alignForward(usize, ws_end, 8);
     return .{ .ok = .{ .spool_len = spool_len, .ws_len = ws_len, .total = total, .parts_lens = parts_lens, .parts_count = parts_count } };
 }
 
@@ -883,7 +960,12 @@ fn spoolArchive(machine: *Machine, dest: []u8) ?Failure {
     var pos: usize = 0;
     if (machine.prefix_pending) {
         machine.prefix_pending = false;
-        const prefix_len: usize = @intCast(plan.prefix_len);
+        const prefix_len = std.math.cast(usize, plan.prefix_len) orelse {
+            return callFailure(plan.format, "stdk_open: the source prefix does not fit this address space");
+        };
+        if (prefix_len > dest.len) {
+            return callFailure(plan.format, "stdk_open: the source prefix is longer than the declared input");
+        }
         @memcpy(dest[0..prefix_len], plan.prefix.?[0..prefix_len]);
         pos = prefix_len;
     }
@@ -905,7 +987,7 @@ fn spoolArchive(machine: *Machine, dest: []u8) ?Failure {
             }
             continue;
         }
-        pending_streak = 0;
+        if (length != 0) pending_streak = 0;
         pos += @intCast(length);
         if (length > 0) {
             if (chargeConsumed(machine, length)) |failure| return failure;
@@ -913,7 +995,7 @@ fn spoolArchive(machine: *Machine, dest: []u8) ?Failure {
         if (state == abi.state.end and pos < dest.len) {
             return .{ .cause = abi.cause.data, .detail = detailOf("stdk_open: the source ended before the declared size"), .format = plan.format };
         }
-        if (length == 0 and state == abi.state.more) {
+        if (length == 0) {
             pending_streak += 1;
             if (pending_streak > 128) {
                 return .{ .cause = abi.cause.io, .detail = detailOf("stdk_open: the source made no progress during open"), .format = plan.format };
@@ -995,9 +1077,17 @@ fn initArchivePhase(machine: *Machine, resolved: *const Resolved, sizes: *const 
                 if (size > widest) widest = size;
             }
             state.run.core.workspace_state.cursor = state.cursor_mark;
-            const needed = state.cursor_mark + widest;
+            const needed = std.math.add(usize, state.cursor_mark, widest) catch {
+                return .{ .fail = resourceFailure(plan.format, @intCast(widest), machine.total_storage_len, "stdk_open: the archive workspace does not fit this address space") };
+            };
             if (needed > ws_slice.len) {
-                return .{ .capacity = @intCast(machine.arc_ws_off + needed) };
+                const with_decode = std.math.add(usize, needed, sizes.ws_len) catch {
+                    return .{ .fail = resourceFailure(plan.format, @intCast(needed), machine.total_storage_len, "stdk_open: the archive workspace does not fit this address space") };
+                };
+                const required = std.math.add(usize, machine.arc_ws_off, with_decode) catch {
+                    return .{ .fail = resourceFailure(plan.format, @intCast(with_decode), machine.total_storage_len, "stdk_open: the archive workspace does not fit this address space") };
+                };
+                return .{ .capacity = @intCast(required) };
             }
         }
         return .ok;
@@ -1053,8 +1143,20 @@ fn initArchivePhase(machine: *Machine, resolved: *const Resolved, sizes: *const 
     };
     const ws_used = @max(state.tracker, state.run.core.workspace_state.cursor);
     const storage_total: usize = @intCast(machine.total_storage_len);
+    if (machine.arc_ws_off > storage_total or ws_used > storage_total - machine.arc_ws_off) {
+        return .{ .fail = resourceFailure(plan.format, @intCast(ws_used), machine.total_storage_len, "stdk_open: the archive workspace exceeds the caller storage") };
+    }
     if (planned_usize > storage_total - machine.arc_ws_off - ws_used) {
-        const required = std.mem.alignForward(usize, machine.arc_ws_off + ws_used + planned_usize, 8);
+        const fixed_end = std.math.add(usize, machine.arc_ws_off, ws_used) catch {
+            return .{ .fail = resourceFailure(plan.format, @intCast(planned_usize), machine.total_storage_len, "stdk_open: the archive output size does not fit this address space") };
+        };
+        const planned_end = std.math.add(usize, fixed_end, planned_usize) catch {
+            return .{ .fail = resourceFailure(plan.format, @intCast(planned_usize), machine.total_storage_len, "stdk_open: the archive output size does not fit this address space") };
+        };
+        if (planned_end > std.math.maxInt(usize) - 7) {
+            return .{ .fail = resourceFailure(plan.format, @intCast(planned_usize), machine.total_storage_len, "stdk_open: the archive output size does not fit this address space") };
+        }
+        const required = std.mem.alignForward(usize, planned_end, 8);
         return .{ .capacity = @intCast(required) };
     }
     const output_off = std.mem.alignBackward(usize, storage_total - planned_usize, 8);
@@ -1171,6 +1273,9 @@ fn openArchive(
     if (storage_len < sizes.total) {
         return failAt(fault, capacityFailure(format, @intCast(sizes.total), storage_len, "stdk_open: caller storage is smaller than the probed requirement"));
     }
+    if (std.math.cast(usize, storage_len) == null) {
+        return failAt(fault, callFailure(format, "stdk_open: caller storage length does not fit this address space"));
+    }
     if (addressesOverlapAny(storage_addr, storage_len, plan, out, fault)) {
         return failAt(fault, callFailure(format, "stdk_open: storage overlaps another argument"));
     }
@@ -1183,6 +1288,9 @@ fn openArchive(
         if (addressesOverlap(storage_addr, storage_len, @intFromPtr(sink), @sizeOf(abi.Stream))) {
             return failAt(fault, callFailure(format, "stdk_open: storage overlaps the sink stream"));
         }
+    }
+    if (manifestOverlapsStorage(plan, storage_addr, storage_len)) {
+        return failAt(fault, callFailure(format, "stdk_open: storage overlaps the manifest"));
     }
     const machine: *Machine = @ptrFromInt(storage_addr);
     initArchiveHeader(machine, plan, storage_addr, storage_len, resolved);
@@ -1204,6 +1312,27 @@ fn openArchive(
     }
 }
 
+fn manifestOverlapsStorage(plan: *const abi.Plan, storage_addr: usize, storage_len: u64) bool {
+    if (plan.manifest == null) return false;
+    const count = std.math.cast(usize, plan.manifest_count) orelse return true;
+    if (count == 0) return false;
+    const manifest: []const abi.Metadata = blk: {
+        const manifest_ptr: [*]const abi.Metadata = @ptrCast(plan.manifest.?);
+        break :blk manifest_ptr[0..count];
+    };
+    const manifest_bytes = std.math.mul(u64, @intCast(count), @sizeOf(abi.Metadata)) catch return true;
+    if (addressesOverlap(@intFromPtr(plan.manifest.?), manifest_bytes, storage_addr, storage_len)) return true;
+    for (manifest) |meta_entry| {
+        if (meta_entry.name) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), meta_entry.name_capacity, storage_addr, storage_len)) return true;
+        }
+        if (meta_entry.link) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), meta_entry.link_capacity, storage_addr, storage_len)) return true;
+        }
+    }
+    return false;
+}
+
 fn addressesOverlapAny(storage_addr: usize, storage_len: u64, plan: *const abi.Plan, out: *?*abi.Handle, fault: ?*abi.Fault) bool {
     if (addressesOverlap(storage_addr, storage_len, @intFromPtr(plan), @sizeOf(abi.Plan))) return true;
     if (addressesOverlap(storage_addr, storage_len, @intFromPtr(out), @sizeOf(?*abi.Handle))) return true;
@@ -1215,21 +1344,23 @@ fn addressesOverlapAny(storage_addr: usize, storage_len: u64, plan: *const abi.P
 
 pub fn probe(raw_plan: ?*align(1) const abi.Plan, raw_out: ?*align(1) abi.Resolution, raw_fault: ?*align(1) abi.Fault) abi.Status {
     var fault: ?*abi.Fault = null;
-    if (!resetFault(raw_fault, &fault)) return abi.status.fail;
+    if (!faultPointer(raw_fault, &fault)) return abi.status.fail;
+    if (fault) |value| {
+        const fault_addr = @intFromPtr(value);
+        if (raw_plan) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), @sizeOf(abi.Plan), fault_addr, @sizeOf(abi.Fault))) return abi.status.fail;
+        }
+        if (raw_out) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), @sizeOf(abi.Resolution), fault_addr, @sizeOf(abi.Fault))) return abi.status.fail;
+        }
+    }
+    clearFault(fault);
     const plan = alignedConst(abi.Plan, raw_plan) orelse return failAt(fault, callFailure(0, "stdk_probe: plan is null or misaligned"));
     const out = aligned(abi.Resolution, raw_out) orelse return failAt(fault, callFailure(0, "stdk_probe: out is null or misaligned"));
     const plan_addr = @intFromPtr(plan);
     const out_addr = @intFromPtr(out);
     if (addressesOverlap(plan_addr, @sizeOf(abi.Plan), out_addr, @sizeOf(abi.Resolution))) {
         return failAt(fault, callFailure(0, "stdk_probe: out overlaps the plan"));
-    }
-    if (fault) |value| {
-        const fault_addr = @intFromPtr(value);
-        if (addressesOverlap(plan_addr, @sizeOf(abi.Plan), fault_addr, @sizeOf(abi.Fault)) or
-            addressesOverlap(out_addr, @sizeOf(abi.Resolution), fault_addr, @sizeOf(abi.Fault)))
-        {
-            return failAt(fault, callFailure(0, "stdk_probe: fault overlaps another argument"));
-        }
     }
     switch (validatePlan(plan)) {
         .fail => |failure| return failAt(fault, failure),
@@ -1276,21 +1407,29 @@ pub fn open(
     raw_fault: ?*align(1) abi.Fault,
 ) abi.Status {
     var fault: ?*abi.Fault = null;
-    if (!resetFault(raw_fault, &fault)) return abi.status.fail;
+    if (!faultPointer(raw_fault, &fault)) return abi.status.fail;
+    if (fault) |value| {
+        const fault_addr = @intFromPtr(value);
+        if (raw_plan) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), @sizeOf(abi.Plan), fault_addr, @sizeOf(abi.Fault))) return abi.status.fail;
+        }
+        if (raw_out) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), @sizeOf(?*abi.Handle), fault_addr, @sizeOf(abi.Fault))) return abi.status.fail;
+        }
+        if (storage) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), storage_len, fault_addr, @sizeOf(abi.Fault))) return abi.status.fail;
+        }
+        if (raw_alloc) |pointer| {
+            if (addressesOverlap(@intFromPtr(pointer), @sizeOf(abi.Allocator), fault_addr, @sizeOf(abi.Fault))) return abi.status.fail;
+        }
+    }
+    clearFault(fault);
     const out = aligned(?*abi.Handle, raw_out) orelse return failAt(fault, callFailure(0, "stdk_open: out is null or misaligned"));
     const plan = alignedConst(abi.Plan, raw_plan) orelse return failAt(fault, callFailure(0, "stdk_open: plan is null or misaligned"));
     const plan_addr = @intFromPtr(plan);
     const out_addr = @intFromPtr(out);
     if (addressesOverlap(plan_addr, @sizeOf(abi.Plan), out_addr, @sizeOf(?*abi.Handle))) {
         return failAt(fault, callFailure(0, "stdk_open: out overlaps the plan"));
-    }
-    if (fault) |value| {
-        const fault_addr = @intFromPtr(value);
-        if (addressesOverlap(plan_addr, @sizeOf(abi.Plan), fault_addr, @sizeOf(abi.Fault)) or
-            addressesOverlap(out_addr, @sizeOf(?*abi.Handle), fault_addr, @sizeOf(abi.Fault)))
-        {
-            return failAt(fault, callFailure(0, "stdk_open: fault overlaps another argument"));
-        }
     }
     const resolved = switch (validatePlan(plan)) {
         .fail => |failure| return failAt(fault, failure),
@@ -1380,6 +1519,9 @@ pub fn open(
     }
     if (storage_len < required_size) {
         return failAt(fault, capacityFailure(format, required_size, storage_len, "stdk_open: caller storage is smaller than the probed requirement"));
+    }
+    if (std.math.cast(usize, storage_len) == null) {
+        return failAt(fault, callFailure(format, "stdk_open: caller storage length does not fit this address space"));
     }
     if (addressesOverlap(storage_addr, storage_len, plan_addr, @sizeOf(abi.Plan))) {
         return failAt(fault, callFailure(format, "stdk_open: storage overlaps the plan"));
@@ -1977,8 +2119,12 @@ fn runBufferedCodec(machine: *Machine, result: *StepResult) void {
         };
         break :blk size;
     };
-    if (machine.buf_out_region < output_needed) {
-        result.failure = capacityFailure(format, bufferedRequiredTotal(machine, input.len, output_needed, workspace_needed, 0), machine.total_storage_len, "stdk_advance: the buffered decode output does not fit the storage");
+    const output_allocation = std.math.add(usize, output_needed, transform_mod.decodeOutputSlack(format)) catch {
+        result.failure = resourceFailure(format, output_needed, std.math.maxInt(usize), "stdk_advance: the buffered decode output does not fit this address space");
+        return;
+    };
+    if (machine.buf_out_region < output_allocation) {
+        result.failure = capacityFailure(format, bufferedRequiredTotal(machine, input.len, output_allocation, workspace_needed, 0), machine.total_storage_len, "stdk_advance: the buffered decode output does not fit the storage");
         return;
     }
     if (format == transform_mod.format_lzma_file) {
@@ -2317,12 +2463,12 @@ pub fn entry(raw_handle: ?*align(1) abi.Handle, op: abi.Op, raw_metadata: ?*alig
         storeFailure(machine, callFailure(machine.plan.format, "stdk_entry: metadata kind is not STDK_METADATA"));
         return abi.status.fail;
     }
-    if (machine.backend == backend_archive) {
-        return archiveEntry(machine, op, metadata);
-    }
-    if (addressesOverlap(@intFromPtr(metadata), @sizeOf(abi.Metadata), machine.total_storage_addr, machine.total_storage_len)) {
+    if (metadataOverlapsStorage(machine, metadata)) {
         storeFailure(machine, callFailure(machine.plan.format, "stdk_entry: metadata overlaps the handle storage"));
         return abi.status.fail;
+    }
+    if (machine.backend == backend_archive) {
+        return archiveEntry(machine, op, metadata);
     }
     storeFailure(machine, unsupportedFailure(machine.plan.format, "stdk_entry: the transform machine has no entries"));
     return abi.status.fail;
@@ -2331,6 +2477,20 @@ pub fn entry(raw_handle: ?*align(1) abi.Handle, op: abi.Op, raw_metadata: ?*alig
 fn entryFail(machine: *Machine, failure: Failure) abi.Status {
     storeFailure(machine, failure);
     return abi.status.fail;
+}
+
+fn metadataOverlapsStorage(machine: *const Machine, metadata: *const abi.Metadata) bool {
+    if (addressesOverlap(@intFromPtr(metadata), @sizeOf(abi.Metadata), machine.total_storage_addr, machine.total_storage_len)) return true;
+    if (metadata.name) |pointer| {
+        if (addressesOverlap(@intFromPtr(pointer), metadata.name_capacity, machine.total_storage_addr, machine.total_storage_len)) return true;
+    }
+    if (metadata.link) |pointer| {
+        if (addressesOverlap(@intFromPtr(pointer), metadata.link_capacity, machine.total_storage_addr, machine.total_storage_len)) return true;
+    }
+    if (metadata.sink) |sink| {
+        if (addressesOverlap(@intFromPtr(sink), @sizeOf(abi.Stream), machine.total_storage_addr, machine.total_storage_len)) return true;
+    }
+    return false;
 }
 
 fn fillInfoName(machine: *Machine, metadata: *abi.Metadata, text: []const u8, dest: ?[*]u8, capacity: u64, length_field: *u64, flag: u32) ?Failure {
@@ -2358,6 +2518,9 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
                 if (metadata.ordinal >= machine.plan.manifest_count) {
                     return entryFail(machine, callFailure(format, "stdk_entry: ordinal is out of range"));
                 }
+                metadata.flags = 0;
+                metadata.name_length = 0;
+                metadata.link_length = 0;
                 const src = &state.manifest[@intCast(metadata.ordinal)];
                 metadata.size = src.size;
                 if ((src.flags & abi.metadata_flags.size) != 0) metadata.flags |= abi.metadata_flags.size;
@@ -2405,7 +2568,7 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
                 }
                 return abi.status.ok;
             }
-            if (state.count > 0 and metadata.ordinal >= state.count) {
+            if (metadata.ordinal >= state.count) {
                 return entryFail(machine, callFailure(format, "stdk_entry: ordinal is out of range"));
             }
             state.run.core.workspace_state.cursor = state.cursor_mark;
@@ -2416,6 +2579,9 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
                 }
                 return entryFail(machine, arcFailure(machine, err));
             };
+            metadata.flags = 0;
+            metadata.name_length = 0;
+            metadata.link_length = 0;
             metadata.size = info.size;
             metadata.flags |= abi.metadata_flags.size;
             if (info.name) |name| {
@@ -2462,7 +2628,7 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
             if (write_side) {
                 return entryFail(machine, callFailure(format, "stdk_entry: BEGIN is not valid on a write handle"));
             }
-            if (state.count > 0 and metadata.ordinal >= state.count) {
+            if (metadata.ordinal >= state.count) {
                 return entryFail(machine, callFailure(format, "stdk_entry: ordinal is out of range"));
             }
             const sink = metadata.sink orelse machine.plan.sink orelse {
@@ -2491,14 +2657,19 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
             if (info.ready) |span| {
                 const joined = state.parts;
                 var joined_len: usize = 0;
-                for (joined) |part| joined_len += part.len;
+                for (joined) |part| joined_len = std.math.add(usize, joined_len, part.len) catch {
+                    return entryFail(machine, resourceFailure(format, @intCast(joined_len), machine.total_storage_len, "stdk_entry: the ready span is out of range"));
+                };
                 const off = std.math.cast(usize, span.offset) orelse {
                     return entryFail(machine, callFailure(format, "stdk_entry: the ready span is out of range"));
                 };
                 const len = std.math.cast(usize, span.len) orelse {
                     return entryFail(machine, callFailure(format, "stdk_entry: the ready span is out of range"));
                 };
-                if (state.parts.len != 1 or off + len > joined_len) {
+                const end = std.math.add(usize, off, len) catch {
+                    return entryFail(machine, callFailure(format, "stdk_entry: the ready span is out of range"));
+                };
+                if (state.parts.len != 1 or end > joined_len) {
                     return entryFail(machine, callFailure(format, "stdk_entry: the ready span is out of range"));
                 }
                 machine.entry_src = state.archive[off..][0..len];
@@ -2523,6 +2694,9 @@ fn archiveEntry(machine: *Machine, op: abi.Op, metadata: *abi.Metadata) abi.Stat
             machine.entry_pos = 0;
             machine.entry_committed = false;
             machine.entry_sink = sink;
+            metadata.flags = 0;
+            metadata.name_length = 0;
+            metadata.link_length = 0;
             metadata.count = state.count;
             metadata.size = info.size;
             metadata.flags |= abi.metadata_flags.size;
