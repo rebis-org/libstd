@@ -43,6 +43,11 @@ fn checkValue(kind: u32, body: []const u8, library: ?*const descriptor.Library) 
             if (body.len < @sizeOf(u64)) return diagnostics.value_truncated;
             const length = std.mem.readInt(u64, body[0..8], .little);
             if (length > @as(u64, @intCast(body.len - @sizeOf(u64)))) return diagnostics.value_truncated;
+            if (kind == string_kind) {
+                if (length == 0) return diagnostics.value_string;
+                const bytes = body[@sizeOf(u64)..][0..@intCast(length)];
+                if (bytes[bytes.len - 1] != 0) return diagnostics.value_string;
+            }
         },
         structure_kind => {
             if (body.len < 16) return diagnostics.value_truncated;

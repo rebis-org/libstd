@@ -4,6 +4,7 @@ const seam = @import("seam");
 
 const lzma = @import("../lzma/onprem.zig");
 const transform = @import("../transform.zig");
+const decode_impl = @import("decode.zig");
 const onprem = @import("onprem.zig");
 
 pub const Options = struct {
@@ -22,11 +23,11 @@ fn decode(input: []const u8, output: []u8, scratch: []u8, options: Options) tran
 }
 
 fn decodeWorkspaceSize(options: Options) usize {
-    return onprem.decodeWorkspaceSize(options.codec.dictionary_size);
+    return decode_impl.workspaceSizeForProvider(options.provider, options.codec.dictionary_size, true);
 }
 
 fn decodeWorkspaceSizeFor(input: []const u8, options: Options) usize {
-    return onprem.decodeWorkspaceSize(streamDictionary(input, options));
+    return decode_impl.workspaceSizeForInput(input, options.provider, streamDictionary(input, options), true);
 }
 
 fn encode(input: []const u8, output: []u8, scratch: []u8, options: Options) transform.Exception!usize {

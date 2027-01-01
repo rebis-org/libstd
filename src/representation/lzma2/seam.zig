@@ -12,7 +12,7 @@ pub const Options = onprem.Options;
 fn decodePredicate(r: seam.Record, provider: Provider) bool {
     return switch (r.implementation) {
         .system => provider == .system and r.system_linked,
-        .vendor => provider == .vendor or provider == .onprem,
+        .vendor => provider == .vendor,
         .mergeable => provider != .system or r.system_linked,
         .offprem => provider == .offprem,
         .onprem => provider == .onprem,
@@ -56,4 +56,34 @@ pub fn decodeStream(provider: Provider, reader: *std.Io.Reader, writer: *std.Io.
 
 pub fn decodedSize(provider: Provider, input: []const u8, scratch: []u8, options: Options) Exception!usize {
     return record.serveFixed(provider, onprem, offprem, vendor, system, "decodedSize", .{ input, scratch, options });
+}
+
+pub fn decodeWorkspaceSize(provider: Provider, decoded_size: ?usize, options: Options) usize {
+    if (!record.served(provider)) return 0;
+    return switch (provider) {
+        .onprem => onprem.decodeWorkspaceSize(options.dictionary_size),
+        .offprem => offprem.decodeWorkspaceSize(decoded_size, options),
+        .vendor => vendor.decodeWorkspaceSize(options.dictionary_size),
+        .system => system.decodeWorkspaceSize(options.dictionary_size),
+    };
+}
+
+pub fn decodeInPlaceWorkspaceSize(provider: Provider, decoded_size: ?usize, options: Options) usize {
+    if (!record.served(provider)) return 0;
+    return switch (provider) {
+        .onprem => onprem.decodeInPlaceWorkspaceSize(options.dictionary_size),
+        .offprem => offprem.decodeInPlaceWorkspaceSize(decoded_size, options),
+        .vendor => vendor.decodeInPlaceWorkspaceSize(options.dictionary_size),
+        .system => system.decodeInPlaceWorkspaceSize(options.dictionary_size),
+    };
+}
+
+pub fn decodeStreamWorkspaceSize(provider: Provider, decoded_size: ?usize, options: Options) usize {
+    if (!record.served(provider)) return 0;
+    return switch (provider) {
+        .onprem => onprem.decodeWorkspaceSize(options.dictionary_size),
+        .offprem => offprem.decodeStreamWorkspaceSize(decoded_size, options),
+        .vendor => vendor.decodeWorkspaceSize(options.dictionary_size),
+        .system => system.decodeWorkspaceSize(options.dictionary_size),
+    };
 }

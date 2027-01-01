@@ -227,7 +227,7 @@ pub fn decode(coder: Coder, attributes: []const u8, packed_entries: []const u8, 
             const dictionary = lzma2.dictionarySizeFromProperties(try readLzma2Prop(attributes));
             if (dictionary < lzma.dictionary_min or dictionary > lzma.dictionary_max) return error.UnsupportedException;
             const options: lzma2.Options = .{ .dictionary_size = dictionary, .properties = lzma2.defaultProperties(dictionary), .max_work = limits.codec_work };
-            const scratch = try workspace.take(u8, lzma2.decodeWorkspaceSize(dictionary));
+            const scratch = try workspace.take(u8, lzma2_seam.decodeWorkspaceSize(provider, output.len, options));
             const decoded = try lzma2_seam.decode(provider, packed_entries, output, scratch, options);
             if (decoded != output.len) return error.DataException;
             return decoded;
@@ -250,9 +250,9 @@ pub fn decodeAllocated(coder: Coder, attributes: []const u8, packed_entries: []c
             const dictionary = lzma2.dictionarySizeFromProperties(try readLzma2Prop(attributes));
             if (dictionary < lzma.dictionary_min or dictionary > lzma.dictionary_max) return error.UnsupportedException;
             const options: lzma2.Options = .{ .dictionary_size = dictionary, .properties = lzma2.defaultProperties(dictionary), .max_work = limits.codec_work };
-            const scratch = try workspace.take(u8, lzma2.decodeWorkspaceSize(dictionary));
-            const decoded_size = try lzma2_seam.decodedSize(provider, packed_entries, scratch, options);
+            const decoded_size = try lzma2_seam.decodedSize(provider, packed_entries, &.{}, options);
             if (decoded_size > limits.decoded_bytes) return error.ResourceException;
+            const scratch = try workspace.take(u8, lzma2_seam.decodeWorkspaceSize(provider, decoded_size, options));
             const buffer = try workspace.take(u8, decoded_size);
             const decoded = try lzma2_seam.decode(provider, packed_entries, buffer, scratch, options);
             return buffer[0..decoded];

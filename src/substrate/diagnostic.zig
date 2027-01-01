@@ -1,7 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
-pub const has_libc: bool = builtin.os.tag != .freestanding and switch (builtin.target.abi) {
+pub const has_libc: bool = builtin.os.tag != .freestanding and builtin.link_libc and switch (builtin.target.abi) {
     .android, .androideabi, .ohos, .ohoseabi, .msvc, .itanium => false,
     else => true,
 };

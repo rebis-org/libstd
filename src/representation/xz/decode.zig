@@ -17,6 +17,50 @@ pub fn decodeInPlaceWorkspaceSize(dictionary_size: u32) usize {
     return lzma2.decodeInPlaceWorkspaceSize(dictionary_size) +| wire.workspace_headroom;
 }
 
+fn optionsFor(dictionary_size: u32) lzma2.Options {
+    return .{
+        .dictionary_size = dictionary_size,
+        .properties = lzma2.defaultProperties(dictionary_size),
+        .max_work = std.math.maxInt(u64),
+    };
+}
+
+fn blockWorkspace(input: []const u8, provider: lzma2_seam.Provider, in_place: bool) ?usize {
+    var blocks = wire.Blocks.init(input);
+    var greatest: usize = 0;
+    var seen = false;
+    while (blocks.next() catch return null) |block| {
+        const dictionary = lzma2.dictionarySizeFromProperties(block.header.filters.lzma2Props());
+        if (dictionary < lzma.dictionary_min or dictionary > lzma.dictionary_max) return null;
+        const decoded = std.math.cast(usize, block.record.uncompressed_size) orelse return null;
+        const options = optionsFor(dictionary);
+        const needed = if (in_place)
+            lzma2_seam.decodeInPlaceWorkspaceSize(provider, decoded, options)
+        else
+            lzma2_seam.decodeStreamWorkspaceSize(provider, decoded, options);
+        greatest = @max(greatest, needed);
+        seen = true;
+    }
+    return if (seen) greatest else null;
+}
+
+pub fn workspaceSizeForProvider(provider: lzma2_seam.Provider, dictionary_size: u32, in_place: bool) usize {
+    const options = optionsFor(dictionary_size);
+    const needed = if (in_place)
+        lzma2_seam.decodeInPlaceWorkspaceSize(provider, null, options)
+    else
+        lzma2_seam.decodeStreamWorkspaceSize(provider, null, options);
+    return needed +| wire.workspace_headroom;
+}
+
+pub fn workspaceSizeForInput(input: []const u8, provider: lzma2_seam.Provider, dictionary_size: u32, in_place: bool) usize {
+    const scanned_dict = streamMaxDictionary(input) catch dictionary_size;
+    const dictionary = @max(dictionary_size, scanned_dict);
+    const exact = blockWorkspace(input, provider, in_place) orelse
+        workspaceSizeForProvider(provider, dictionary, in_place);
+    return exact +| wire.workspace_headroom;
+}
+
 pub fn workspaceSize(dictionary_size: u32, lane_count: u8) usize {
     return decodeWorkspaceSize(dictionary_size) *| @as(usize, lane_count);
 }
@@ -59,16 +103,12 @@ pub fn decodeBlock(
     const dictionary_size = lzma2.dictionarySizeFromProperties(block.header.filters.lzma2Props());
     if (dictionary_size < lzma.dictionary_min or dictionary_size > lzma.dictionary_max)
         return error.UnsupportedException;
+    const options = optionsFor(dictionary_size);
     const needed = if (in_place)
-        lzma2.decodeInPlaceWorkspaceSize(dictionary_size)
+        lzma2_seam.decodeInPlaceWorkspaceSize(provider, output.len, options)
     else
-        lzma2.decodeWorkspaceSize(dictionary_size);
+        lzma2_seam.decodeStreamWorkspaceSize(provider, output.len, options);
     if (scratch.len < needed) return error.CapacityException;
-    const options: lzma2.Options = .{
-        .dictionary_size = dictionary_size,
-        .properties = lzma2.defaultProperties(dictionary_size),
-        .max_work = std.math.maxInt(u64),
-    };
     if (in_place) {
         const result = try lzma2_seam.decodeInPlace(
             provider,
@@ -186,7 +226,7 @@ pub fn decodeLanes(
     const per_lane = if (stream.max_dictionary == 0)
         0
     else
-        decodeWorkspaceSize(stream.max_dictionary);
+        workspaceSizeForInput(input, provider, stream.max_dictionary, false);
     const lane_bytes = std.math.mul(usize, per_lane, @as(usize, lane_options.lanes)) catch {
         return error.CapacityException;
     };

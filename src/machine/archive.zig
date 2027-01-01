@@ -1181,7 +1181,7 @@ const codec_rar = struct {
             try validateAlgorithm(running);
             _ = try validateHeaderEncode(running);
             const header_scratch = if (running.credentials != null)
-                try running.core.workspace_state.take(u8, @min(rar_header_scratch_size, volumesLargest(archive, tail) + 16))
+                try running.core.workspace_state.take(u8, @min(rar_header_scratch_size, volumesLargest(archive, tail) +| 16))
             else
                 try running.core.workspace_state.take(u8, 0);
             return .{
@@ -1557,7 +1557,7 @@ pub fn writeVolumeEmit(state: *State, output: []u8, volume_size: u64, extent: Ex
     };
 }
 
-pub fn probeWorkspace(format: abi.Format, archive_total: usize, largest_part: usize) usize {
+pub fn probeWorkspace(format: abi.Format, archive_total: usize, largest_part: usize) Exception!usize {
     const mib = 1024 * 1024;
     return switch (format) {
         fmt_tar, fmt_cpio, fmt_iso => 256 * 1024,
@@ -1566,9 +1566,13 @@ pub fn probeWorkspace(format: abi.Format, archive_total: usize, largest_part: us
         fmt_pkg => @max(pkg_archive.scratch_size, 256 * 1024),
         fmt_wim => @max(archive_total / 4, 256 * 1024),
         fmt_age => @max(@min(archive_total, 2 * mib), 256 * 1024),
-        fmt_zip => @max(archive_total, 256 * 1024) + 16 * mib,
-        fmt_sevenzip => archive_total + mib,
-        fmt_rar => @min(rar_header_scratch_size, largest_part + 16) + rar_archive.rar4_name_stage_max + 16 * mib,
+        fmt_zip => std.math.add(usize, @max(archive_total, 256 * 1024), 16 * mib) catch return error.ResourceException,
+        fmt_sevenzip => std.math.add(usize, archive_total, mib) catch return error.ResourceException,
+        fmt_rar => blk: {
+            const header_scratch = @min(rar_header_scratch_size, largest_part +| 16);
+            const with_name = std.math.add(usize, header_scratch, rar_archive.rar4_name_stage_max) catch return error.ResourceException;
+            break :blk std.math.add(usize, with_name, 16 * mib) catch return error.ResourceException;
+        },
         fmt_apfs => @max(apfs_archive.scratch_size, 256 * 1024),
         fmt_dwarfs => @max(dwarfs_archive.scratch_size, 256 * 1024),
         fmt_squashfs => @max(squashfs_seam.scratchSize(squashfs_seam.default_provider), 256 * 1024),

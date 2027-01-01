@@ -37,6 +37,7 @@ pub const adapter_absent = fixed(abi.cause.unsupported, "foreign: the function h
 pub const argument_frame = fixed(abi.cause.call, "foreign: the argument frame is malformed.");
 pub const argument_tag = fixed(abi.cause.call, "foreign: the argument tag is unknown.");
 pub const value_truncated = fixed(abi.cause.call, "foreign: the argument value is truncated.");
+pub const value_string = fixed(abi.cause.call, "foreign: the argument string is not null-terminated.");
 pub const value_kind = fixed(abi.cause.call, "foreign: the argument value kind is unknown.");
 pub const value_unsupported = fixed(abi.cause.call, "foreign: the argument value kind is not callable.");
 pub const unknown_parameter = fixed(abi.cause.call, "foreign: the argument parameter ordinal is unknown.");

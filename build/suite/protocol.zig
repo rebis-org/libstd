@@ -315,7 +315,7 @@ fn surfaceCallback(context: ?*anyopaque, token: u64, args: ?[*]const u8, args_le
     return Surface.status.fail;
 }
 
-fn foreignSurfaceBoundary(provider_mask: u32, zlib_version: u32, compress: u32, deflate_end: u32, deflate_init: u32, zstream_layout: u32, version_argument: []const u8) !void {
+fn foreignSurfaceBoundary(provider_mask: u32, zlib_version: u32, compress: u32, deflate_end: u32, deflate_init: u32, zstream_layout: u32, gz_header_layout: u32, version_argument: []const u8) !void {
     var version_output: [16]u8 = @splat(0);
     var version_diagnostic: [128]u8 = @splat(0);
     var version_frame = Surface.Frame{
@@ -359,6 +359,14 @@ fn foreignSurfaceBoundary(provider_mask: u32, zlib_version: u32, compress: u32, 
     if (outcome.diagnostic_length == 0 or outcome.diagnostic_length > diagnostic.len) return error.SurfaceUnalignedDiagnostic;
     if (outcome.output_length != 0) return error.SurfaceUnalignedOutput;
 
+    var wrong_layout_tlv = ForeignFrame{};
+    wrong_layout_tlv.structure(0, gz_header_layout, base + 64, 0, &.{});
+    @memset(diagnostic[0..], 0);
+    outcome = surfaceCall(1, deflate_end, wrong_layout_tlv.data[0..wrong_layout_tlv.len], output[0..], diagnostic[0..], workspace[0..]);
+    if (outcome.status != Surface.status.fail or outcome.cause != Surface.cause.call) return error.SurfaceWrongLayout;
+    if (outcome.diagnostic_length == 0 or outcome.diagnostic_length > diagnostic.len) return error.SurfaceWrongLayoutDiagnostic;
+    if (std.mem.find(u8, diagnostic[0..@intCast(outcome.diagnostic_length)], "layout does not describe") == null) return error.SurfaceWrongLayoutDiagnosticText;
+
     var null_tlv = ForeignFrame{};
     null_tlv.handle(0, 0);
     outcome = surfaceCall(1, deflate_end, null_tlv.data[0..null_tlv.len], output[0..], diagnostic[0..], workspace[0..]);
@@ -378,6 +386,17 @@ fn foreignSurfaceBoundary(provider_mask: u32, zlib_version: u32, compress: u32, 
     if (outcome.status != Surface.status.fail or outcome.cause != Surface.cause.call) return error.SurfaceConstArgumentStatus;
     if (outcome.diagnostic_length == 0) return error.SurfaceConstArgumentDiagnostic;
     if (!std.mem.eql(u8, saved[0..const_tlv.len], const_tlv.data[0..const_tlv.len])) return error.SurfaceConstArgumentWritten;
+
+    var string_tlv = ForeignFrame{};
+    var string_body: [16]u8 = undefined;
+    std.mem.writeInt(u64, string_body[0..8], 3, .little);
+    @memcpy(string_body[8..11], "abc");
+    string_tlv.argument(2, 2, string_body[0..11]);
+    @memset(diagnostic[0..], 0);
+    outcome = surfaceCall(1, compress, string_tlv.data[0..string_tlv.len], output[0..], diagnostic[0..], workspace[0..]);
+    if (outcome.status != Surface.status.fail or outcome.cause != Surface.cause.call) return error.SurfaceStringUnterminated;
+    if (outcome.diagnostic_length == 0 or outcome.diagnostic_length > diagnostic.len) return error.SurfaceStringDiagnostic;
+    if (std.mem.find(u8, diagnostic[0..@intCast(outcome.diagnostic_length)], "not null-terminated") == null) return error.SurfaceStringDiagnosticText;
 
     surface_callback_status = Surface.cause.resource;
     surface_callback_token = 0;
@@ -578,7 +597,8 @@ fn foreignBoundary() !void {
     end_frame.structure(0, zstream_layout, base + 128, 1, &.{});
     const end_outcome = foreignCall(provider, 1, deflate_end, end_frame.data[0..end_frame.len], output[0..], workspace[0..], null);
     if (end_outcome.status != abi.Status.ok) return error.ForeignDeflateEndStatus;
-    try foreignSurfaceBoundary(provider_mask, zlib_version, compress, deflate_end, deflate_init, zstream_layout, version_argument);
+    const gz_header_layout = jsonIdFor(section[0..@intCast(section_length)], "gz_header") orelse return error.ForeignGzHeaderMissing;
+    try foreignSurfaceBoundary(provider_mask, zlib_version, compress, deflate_end, deflate_init, zstream_layout, gz_header_layout, version_argument);
 }
 
 const ZlibForeign = struct {

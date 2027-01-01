@@ -190,6 +190,7 @@ fn textFor(err: anyerror) []const u8 {
         error.NoWorkspace => "foreign: the call carries no workspace for its structures.",
         error.MisalignedAddress => "foreign: an argument address is not aligned for its type.",
         error.UnknownFlags => "foreign: a structure flag bit is unknown.",
+        error.LayoutMismatch => "foreign: the structure layout does not describe the parameter type.",
         error.UnknownField => "foreign: a structure field ordinal is unknown.",
         error.DuplicateField => "foreign: a structure field appears more than once.",
         error.UnsupportedType => "foreign: the parameter type is not callable through the foreign surface.",
@@ -751,6 +752,7 @@ fn encodeOutStruct(comptime T: type) EncodeFn {
 }
 
 fn scalarValue(comptime T: type, value: T) u64 {
+    if (@typeInfo(T).int.bits > 64) @compileError("scalarValue supports integer types of at most 64 bits.");
     const signed = @typeInfo(T).int.signedness == .signed;
     if (signed) {
         const widened: i64 = value;
@@ -776,20 +778,41 @@ fn writeReturnItem(writer: [*]u8, position: *usize, kind: u32, value: u64) void 
     writeU64(writer, position, value);
 }
 
+fn layoutMatches(comptime T: type, layout: descriptor.Layout) bool {
+    if (!layout.availability.available) return false;
+    if (layout.size != @sizeOf(T) or layout.alignment != @alignOf(T)) return false;
+    const info = @typeInfo(T).@"struct";
+    if (layout.fields.len != info.field_names.len) return false;
+    inline for (info.field_names, 0..) |name, index| {
+        const described = layout.fields[index];
+        if (!std.mem.eql(u8, described.name, name)) return false;
+        if (described.offset != @offsetOf(T, name)) return false;
+        if (described.size < @sizeOf(@FieldType(T, name))) return false;
+        if (described.bit_offset != 0 or described.bit_width != 0) return false;
+    }
+    return true;
+}
+
 fn decodeStructPointer(comptime T: type, context: *Invocation, body: []const u8, comptime index: usize, out: *OutList) !T {
     const Child = @typeInfo(T).pointer.child;
     if (body.len < 16) return error.Truncated;
-    const layout = std.mem.readInt(u32, body[0..4], .little);
+    const layout_id = std.mem.readInt(u32, body[0..4], .little);
     const address = try wireAddress(std.mem.readInt(u64, body[4..12], .little));
     const flags = std.mem.readInt(u32, body[12..16], .little);
     if (address == 0) return error.MissingAddress;
     if (flags & ~@as(u32, 1) != 0) return error.UnknownFlags;
+    if (context.library.layouts.len != 0) {
+        const layout = for (context.library.layouts) |candidate| {
+            if (candidate.id == layout_id) break candidate;
+        } else return error.LayoutMismatch;
+        if (!layoutMatches(Child, layout)) return error.LayoutMismatch;
+    }
     try requireWorkspace(context, address, @sizeOf(Child));
     try requireAlignment(@alignOf(Child), address);
     const base: [*]u8 = @ptrFromInt(address);
     if (flags & 1 == 0) @memset(base[0..@sizeOf(Child)], 0);
     try fillStruct(Child, base, body[16..]);
-    try out.record(.{ .parameter = index, .layout = layout, .address = address, .encode = encodeOutStruct(Child) });
+    try out.record(.{ .parameter = index, .layout = layout_id, .address = address, .encode = encodeOutStruct(Child) });
     return @ptrFromInt(address);
 }
 
@@ -800,7 +823,7 @@ fn encodeResult(comptime T: type, context: *Invocation, value: T, out: []const O
         .void => {},
         .int => writeReturnItem(&buffer, &position, scalar_kind, scalarValue(T, value)),
         .bool => writeReturnItem(&buffer, &position, scalar_kind, @intFromBool(value)),
-        .@"enum" => writeReturnItem(&buffer, &position, scalar_kind, @intCast(@backingInt(value))),
+        .@"enum" => writeReturnItem(&buffer, &position, scalar_kind, scalarValue(@typeInfo(T).@"enum".tag_type, @backingInt(value))),
         .pointer => writeReturnItem(&buffer, &position, handle_kind, @intFromPtr(value)),
         .optional => {
             const Child = @typeInfo(T).optional.child;

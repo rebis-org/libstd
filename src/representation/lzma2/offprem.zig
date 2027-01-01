@@ -3,6 +3,7 @@ const std = @import("std");
 const exception_prim = @import("substrate").primitive.exception;
 const spanguard = @import("substrate").primitive.spanguard;
 
+const lzma_model = @import("../lzma/model.zig");
 const model = @import("model.zig");
 const onprem = @import("onprem.zig");
 const wire = @import("wire.zig");
@@ -13,6 +14,34 @@ pub const InPlaceResult = onprem.InPlaceResult;
 pub const Options = onprem.Options;
 
 pub const in_place_result = true;
+
+const literal_prob_bytes = lzma_model.literal_probs_count * lzma_model.max_literal_context_count * @sizeOf(lzma_model.Prob);
+const initial_literal_prob_bytes = lzma_model.literal_probs_count * @sizeOf(lzma_model.Prob);
+const table_bytes_bound = literal_prob_bytes + initial_literal_prob_bytes;
+const initial_capacity = @max(1, std.atomic.cache_line / @sizeOf(u8));
+
+fn growthCapacity(minimum: usize) usize {
+    return (minimum +| (minimum / 2)) +| initial_capacity;
+}
+
+fn spanWorkspaceSize(decoded_len: usize) usize {
+    const tables = table_bytes_bound +| @alignOf(usize);
+    return tables +| growthCapacity(decoded_len) +| growthCapacity(decoded_len);
+}
+
+pub fn decodeWorkspaceSize(decoded_size: ?usize, options: Options) usize {
+    const decoded = decoded_size orelse return onprem.decodeWorkspaceSize(options.dictionary_size);
+    return spanWorkspaceSize(decoded);
+}
+
+pub fn decodeInPlaceWorkspaceSize(decoded_size: ?usize, options: Options) usize {
+    return decodeWorkspaceSize(decoded_size, options);
+}
+
+pub fn decodeStreamWorkspaceSize(decoded_size: ?usize, options: Options) usize {
+    const decoded = decoded_size orelse return onprem.decodeWorkspaceSize(options.dictionary_size);
+    return spanWorkspaceSize(decoded) +| growthCapacity(decoded +| 1);
+}
 
 fn decompress(reader: *std.Io.Reader, sink: *std.Io.Writer.Allocating) Exception!u64 {
     const allocator = sink.allocator;

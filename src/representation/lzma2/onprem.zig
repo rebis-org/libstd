@@ -26,5 +26,6 @@ pub const Scan = wire.Scan;
 pub const dictionarySizeFromProperties = wire.dictionarySize;
 pub const propertiesFromDictionarySize = wire.propertyFor;
 pub const scan = wire.scan;
+pub const scanReader = wire.scanReader;
 
 pub const in_place_result = true;

@@ -160,21 +160,23 @@ pub fn propertyFor(dictionary_size: u32) u8 {
 
 pub const Scan = struct { decoded: usize, consumed: usize };
 
-pub fn scan(input: []const u8, max_work: u64) Exception!Scan {
-    const input_len: u64 = @intCast(input.len);
-    if (input_len > max_work) return error.ResourceException;
-    var reader = std.Io.Reader.fixed(input);
+pub fn scanReader(reader: *std.Io.Reader, input_len: usize, max_work: u64) Exception!usize {
+    const input_work: u64 = @intCast(input_len);
+    if (input_work > max_work) return error.ResourceException;
     var parser = Parser{};
     var total: u64 = 0;
-    while (try parser.next(&reader)) |chunk| {
+    while (try parser.next(reader)) |chunk| {
         total = std.math.add(u64, total, chunk.unpacked) catch return error.ResourceException;
-        try skip(&reader, chunk.payloadSize());
-        if (exceedsWork(input_len, total, max_work)) return error.ResourceException;
+        try skip(reader, chunk.payloadSize());
+        if (exceedsWork(input_work, total, max_work)) return error.ResourceException;
     }
-    return .{
-        .decoded = std.math.cast(usize, total) orelse return error.ResourceException,
-        .consumed = reader.seek,
-    };
+    return std.math.cast(usize, total) orelse return error.ResourceException;
+}
+
+pub fn scan(input: []const u8, max_work: u64) Exception!Scan {
+    var reader = std.Io.Reader.fixed(input);
+    const decoded = try scanReader(&reader, input.len, max_work);
+    return .{ .decoded = decoded, .consumed = reader.seek };
 }
 
 pub fn decodedSize(input: []const u8, max_work: u64) Exception!usize {
