@@ -121,11 +121,13 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
-      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_COUNT: "3"
       GIT_CONFIG_KEY_0: url.https://github.com/rebis-org/.insteadof
       GIT_CONFIG_VALUE_0: https://git.savannah.gnu.org/git/
       GIT_CONFIG_KEY_1: url.https://github.com/rebis-org/.insteadof
       GIT_CONFIG_VALUE_1: git://git.sv.gnu.org/
+      GIT_CONFIG_KEY_2: url.https://github.com/.insteadof
+      GIT_CONFIG_VALUE_2: "git@github.com:"
       KIND: ${{ matrix.kind }}
       IMPL: ${{ matrix.impl }}
       LEAF: ${{ matrix.leaf }}
@@ -139,7 +141,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          submodules: false
+      - name: Check out the submodules
+        shell: bash
+        run: bash .github/scripts/submodules.sh
       - uses: ./.github/actions/prepare
         with:
           reclaim-disk: ${{ matrix.reclaim }}

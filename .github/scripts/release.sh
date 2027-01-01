@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s nullglob
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 manifest="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ci.json"
 
 case "${1:-}" in
@@ -66,23 +67,6 @@ case "${1:-}" in
     tag="$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
     assets=(release/*.tar.gz)
     [[ "${#assets[@]}" -gt 0 ]] || { echo "no archives staged for the release" >&2; exit 1; }
-
-    retry() {
-      local attempts="$1" delay="$2"
-      shift 2
-      local i
-      for ((i = 1; i <= attempts; i++)); do
-        if "$@"; then
-          return 0
-        fi
-        if ((i < attempts)); then
-          echo "retrying in ${delay}s: $*" >&2
-          sleep "$delay"
-          delay=$((delay * 2))
-        fi
-      done
-      return 1
-    }
 
     release_exists() {
       local found

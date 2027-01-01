@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 manifest="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ci.json"
 
 case "${1:-}" in
@@ -14,7 +15,7 @@ case "${1:-}" in
     if [ "$forced" != true ]; then
       case "${EVENT:-}" in
         pull_request)
-          git fetch --no-tags origin "+refs/heads/${BASE_REF:?}:refs/remotes/origin/${BASE_REF:?}"
+          retry 5 2 git fetch --no-tags origin "+refs/heads/${BASE_REF:?}:refs/remotes/origin/${BASE_REF:?}"
           git diff --name-only "origin/$BASE_REF" HEAD > "$changed"
           ;;
         push)
@@ -29,7 +30,7 @@ case "${1:-}" in
           if [ "${GITHUB_REF:-}" = refs/heads/main ]; then
             base="$(git rev-parse --verify -q "HEAD^" || true)"
           else
-            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+            retry 5 2 git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
             base="$(git merge-base origin/main HEAD || true)"
           fi
           if [ -n "$base" ]; then

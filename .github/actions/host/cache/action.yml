@@ -111,7 +111,6 @@ runs:
           echo "brew=$brew"
           echo "pkg=$pkg"
           echo "config=$config"
-          echo "formulae=$formulae"
         } >> "$GITHUB_OUTPUT"
     - id: global
       name: Restore the Zig global cache
@@ -181,34 +180,21 @@ runs:
       with:
         path: zig-out/benchmark/build
         key: vendor-build-${{ steps.keys.outputs.os_label }}-${{ runner.arch }}-${{ steps.keys.outputs.zig }}-${{ steps.keys.outputs.vendor }}-${{ steps.keys.outputs.brew }}-${{ steps.keys.outputs.pkg }}-${{ hashFiles('build/graph/references.zig') }}-${{ inputs.impl }}-${{ inputs.portable }}-${{ inputs.sanitizer }}${{ inputs.ubsan_shard }}${{ inputs.variant != '' && format('-{0}', inputs.variant) || '' }}
+    - id: refs
+      name: Restore the reference sources
+      if: inputs.phase == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          .cache/range-v3
+          .cache/date_include
+        key: refs-${{ steps.keys.outputs.os_label }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/provision.sh') }}
     - name: Provision the reference toolchains
       if: inputs.phase == 'restore'
       shell: bash
       env:
         BACKEND: ${{ inputs.backend }}
-        FORMULAE: ${{ steps.keys.outputs.formulae }}
-      run: |
-        if [ "$BACKEND" != idroid ]; then
-          missing=()
-          for formula in $FORMULAE; do
-            brew list --versions "$formula" >/dev/null 2>&1 || missing+=("$formula")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            brew install "${missing[@]}"
-          fi
-        fi
-        rm -rf .cache/range-v3
-        git init -q .cache/range-v3
-        git -C .cache/range-v3 remote add origin https://github.com/ericniebler/range-v3.git
-        git -C .cache/range-v3 fetch -q --depth 1 origin 5ba39112d2eafbb3c851a16a537f29b445022998
-        git -C .cache/range-v3 checkout -q FETCH_HEAD
-        rm -rf .cache/date-src .cache/date_include
-        git init -q .cache/date-src
-        git -C .cache/date-src remote add origin https://github.com/HowardHinnant/date.git
-        git -C .cache/date-src fetch -q --depth 1 origin 43d052df84ab7ed0abfde93c6cc0074da042bdc5
-        git -C .cache/date-src checkout -q FETCH_HEAD
-        mkdir -p .cache/date_include/date
-        cp .cache/date-src/include/date/date.h .cache/date_include/date/date.h
+      run: bash .github/scripts/provision.sh
     - id: ubsan
       name: Restore the UBSan cache
       if: inputs.phase == 'restore' && inputs.profile == 'suite' && inputs.sanitizer == 'ubsan'
@@ -237,6 +223,9 @@ runs:
         VENDOR_KEY: ${{ steps.vendor_build.outputs.cache-primary-key }}
         VENDOR_HIT: ${{ steps.vendor_build.outputs.cache-hit }}
         VENDOR_OUTCOME: ${{ steps.vendor_build.outcome }}
+        REFS_KEY: ${{ steps.refs.outputs.cache-primary-key }}
+        REFS_HIT: ${{ steps.refs.outputs.cache-hit }}
+        REFS_OUTCOME: ${{ steps.refs.outcome }}
         BREW_KEY: ${{ steps.brew.outputs.cache-primary-key }}
         BREW_HIT: ${{ steps.brew.outputs.cache-hit }}
         BREW_OUTCOME: ${{ steps.brew.outcome }}
@@ -255,6 +244,7 @@ runs:
         project="$(enabled "$CANONICAL" "$PROJECT_OUTCOME" "$PROJECT_HIT")"
         ubsan="$(enabled "$CANONICAL" "$UBSAN_OUTCOME" "$UBSAN_HIT")"
         vendor="$(enabled true "$VENDOR_OUTCOME" "$VENDOR_HIT")"
+        refs="$(enabled true "$REFS_OUTCOME" "$REFS_HIT")"
         brew="$(enabled true "$BREW_OUTCOME" "$BREW_HIT")"
         gomod="$(enabled true "$GOMOD_OUTCOME" "$GOMOD_HIT")"
         {
@@ -268,6 +258,8 @@ runs:
           echo "HOST_UBSAN_ENABLED=$ubsan"
           echo "HOST_VENDOR_KEY=$VENDOR_KEY"
           echo "HOST_VENDOR_ENABLED=$vendor"
+          echo "HOST_REFS_KEY=$REFS_KEY"
+          echo "HOST_REFS_ENABLED=$refs"
           echo "HOST_BREW_KEY=$BREW_KEY"
           echo "HOST_BREW_ENABLED=$brew"
           echo "HOST_GOMOD_KEY=$GOMOD_KEY"
@@ -287,6 +279,15 @@ runs:
       with:
         path: .zig-cache
         key: ${{ env.HOST_PROJECT_KEY }}
+    - name: Save the reference sources
+      if: inputs.phase == 'save' && env.HOST_REFS_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: |
+          .cache/range-v3
+          .cache/date_include
+        key: ${{ env.HOST_REFS_KEY }}
     - name: Save the UBSan cache
       if: inputs.phase == 'save' && env.HOST_UBSAN_ENABLED == 'true' && !cancelled() && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
